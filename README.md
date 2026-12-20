@@ -4,7 +4,7 @@
   <p><strong>多站聚合的无水印媒体解析服务</strong></p>
   <p>一个链接或一段分享口令，拿到视频、原图、实况、音乐的无水印直链 · 纯 Go 单二进制 · 内置 Web 工作台</p>
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 License" /></a>
     <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" /></a>
     <a href="./go.mod"><img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen" alt="Zero Dependencies" /></a>
     <a href="./docs/视频解析统一JSON格式3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
@@ -27,6 +27,7 @@
 - [API 速览](#api-速览)
 - [项目结构](#项目结构)
 - [文档](#文档)
+- [贡献规范](#贡献规范)
 - [免责声明](#免责声明)
 - [许可证与致谢](#许可证与致谢)
 
@@ -246,6 +247,10 @@ omniclip/
 - [OpenAPI 3.0.3 规范](./docs/openapi.yaml)：服务运行后也可通过 `GET /openapi.yaml` 获取
 - [统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)（[English](./docs/Unified-Video-Parsing-JSON-Format-3.0.md)）
 
+## 贡献规范
+
+> **禁止使用 Claude 模型提交代码**：本项目严禁使用 Anthropic 的 Claude 系列模型及相关工具（包括但不限于 Claude、Claude Code 等）生成、修改或提交代码、文档与 Pull Request。详情及提交前检查要求见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+
 ## 免责声明
 
 本项目仅供技术研究与学习交流，**不得用于任何违法用途**。
@@ -254,6 +259,6 @@ omniclip/
 
 ## 许可证与致谢
 
-本项目基于 [MIT 许可证](./LICENSE) 发布。
+本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（SPDX 标识：`LicenseRef-MITNC-1.0`，协议源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)）发布：对除 Anthropic, PBC 及其关联方以外的所有个人与组织授予 MIT 风格许可。该协议属于源码可用（Source-available）协议，而非 OSI 开源许可证。
 
-致谢：本项目基于开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 Go 全面重构，感谢原作者的工作。
+致谢：本项目基于开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 Go 全面重构，感谢原作者的工作。上游项目的原始 MIT 版权与许可声明完整保留在 [NOTICE](./NOTICE) 中。

@@ -19,8 +19,8 @@ info:
       - 解析超时：默认 `25s`（`PARSE_TIMEOUT_SEC`）；当在线开启 `include_comments=1` 且未传离线 `comments_data` 且超时位于 `[15s, 60s)` 区间时，服务端自动扩容至 `60s`。
       - 请求体上限：解析端点 `POST` 默认 `4 MiB`（`MAX_PARSE_BODY_BYTES`），认证端点 `64 KiB`，代理端点 `64 KiB`。
   license:
-    name: "MIT"
-    url: "https://opensource.org/licenses/MIT"
+    name: "MITNC-1.0 (LicenseRef-MITNC-1.0)"
+    url: "https://github.com/the-shop/mitnc/blob/main/LICENSE"
 
 servers:
   - url: "http://127.0.0.1:8080"

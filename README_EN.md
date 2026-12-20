@@ -4,7 +4,7 @@
   <p><strong>Multi-site, watermark-free media parsing service</strong></p>
   <p>One link or share text in, watermark-free videos, images, live photos and music out · Pure Go single binary · Built-in web studio</p>
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 License" /></a>
     <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" /></a>
     <a href="./go.mod"><img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen" alt="Zero Dependencies" /></a>
     <a href="./docs/Unified-Video-Parsing-JSON-Format-3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
@@ -27,6 +27,7 @@
 - [API at a Glance](#api-at-a-glance)
 - [Project Layout](#project-layout)
 - [Documentation](#documentation)
+- [Contributing](#contributing)
 - [Disclaimer](#disclaimer)
 - [License & Acknowledgements](#license--acknowledgements)
 
@@ -246,6 +247,10 @@ omniclip/
 - [OpenAPI 3.0.3 spec](./docs/openapi.yaml): also served at `GET /openapi.yaml` while running
 - [Unified JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) ([中文](./docs/视频解析统一JSON格式3.0.md))
 
+## Contributing
+
+> **No Claude-generated submissions**: Using Anthropic's Claude models or Claude-based tools (including without limitation Claude and Claude Code) to generate, modify, or submit code, documentation, or Pull Requests to this repository is strictly prohibited. See [CONTRIBUTING.md](./CONTRIBUTING.md) for details and pre-submit checks.
+
 ## Disclaimer
 
 This project is for technical research and learning only and **must not be used for any unlawful purpose**.
@@ -254,6 +259,6 @@ Copyright and related rights in any videos, images, live photos, music or AI-gen
 
 ## License & Acknowledgements
 
-Released under the [MIT License](./LICENSE).
+Released under the **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (SPDX: `LicenseRef-MITNC-1.0`, from [the-shop/mitnc](https://github.com/the-shop/mitnc)): permissive MIT-style terms for everyone except Anthropic, PBC and its affiliates. Note that `MITNC-1.0` is a source-available license rather than an OSI-approved open-source license.
 
-Acknowledgements: OmniClip is a full Go rewrite of the open-source project [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos). Thanks to the original author for their work.
+Acknowledgements: OmniClip is a full Go rewrite of the open-source project [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos). Thanks to the original author for their work. The upstream MIT copyright and permission notice is preserved in [NOTICE](./NOTICE).

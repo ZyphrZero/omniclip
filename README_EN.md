@@ -236,7 +236,6 @@ omniclip/
 │   ├── webui/             # Embedded web studio (served at /ui)
 │   ├── ssrf/              # SSRF protection
 │   └── httpx/             # HTTP client helpers
-├── tools/xhsapp/          # Archived Xiaohongshu app API research prototype (not used in production parsing)
 ├── docs/                  # Usage guide, OpenAPI spec, JSON 3.0 spec
 └── download_whitelist.txt # Optional proxy CDN whitelist
 ```

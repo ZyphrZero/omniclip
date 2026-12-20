@@ -236,7 +236,6 @@ omniclip/
 │   ├── webui/             # 内嵌 Web 工作台（入口 /ui）
 │   ├── ssrf/              # SSRF 防护
 │   └── httpx/             # HTTP 客户端封装
-├── tools/xhsapp/          # 小红书 App 接口研究原型（已归档，未接入生产解析链路）
 ├── docs/                  # 使用手册、OpenAPI 规范、JSON 3.0 规范
 └── download_whitelist.txt # 可选的代理 CDN 白名单
 ```

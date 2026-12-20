@@ -1,0 +1,259 @@
+<div align="center">
+  <img src="./internal/webui/static/favicon.svg" width="72" height="72" alt="OmniClip" />
+  <h1>OmniClip · 聚影</h1>
+  <p><strong>多站聚合的无水印媒体解析服务</strong></p>
+  <p>一个链接或一段分享口令，拿到视频、原图、实况、音乐的无水印直链 · 纯 Go 单二进制 · 内置 Web 工作台</p>
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" /></a>
+    <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" /></a>
+    <a href="./go.mod"><img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen" alt="Zero Dependencies" /></a>
+    <a href="./docs/视频解析统一JSON格式3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
+  </p>
+  <p>
+    <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
+  </p>
+</div>
+
+---
+
+## 目录
+
+- [简介](#简介)
+- [核心特性](#核心特性)
+- [支持平台](#支持平台)
+- [快速开始](#快速开始)
+- [Web 工作台](#web-工作台)
+- [配置](#配置)
+- [API 速览](#api-速览)
+- [项目结构](#项目结构)
+- [文档](#文档)
+- [免责声明](#免责声明)
+- [许可证与致谢](#许可证与致谢)
+
+## 简介
+
+OmniClip（聚影）把 13 个内容平台的解析能力聚合到同一个服务里。粘贴任意平台的分享口令、短链、网页链接或作品 ID，服务会自动识别平台，返回无水印的视频、原图图集、实况（Live Photo）、AI 生成原画、高音质音乐及评论区媒体，所有平台的结果都使用同一套 [统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)。
+
+整个服务只用 Go 标准库编写，编译后是一个独立可执行文件，前端工作台也内嵌其中，下载即可运行。
+
+## 核心特性
+
+- **多站聚合，一个入口**：`/api/v1/parse` 自动从整段分享文案中提取链接并识别平台；也可以用 `/api/v1/parse/{platform}` 指定平台，或用批量接口一次解析多条混排链接。
+- **无水印原画优先**：优先获取原画 / 原图，提供多码率备选流（`video_backup`）、实况图静态图与视频配对、网易云 7 档音质与双语歌词。
+- **评论区媒体提取**：抖音、小红书支持一并提取评论、二级回复，以及评论区里的无水印图片和实况。
+- **Web 扫码登录**：通过本机 Chrome / Edge / Chromium 完成抖音、小红书扫码登录，会话安全持久化并自动复用于主页拉取和评论提取，接口不会返回 Cookie 明文。
+- **内置 Web 工作台**：访问 `/ui` 即可使用单作品解析、批量解析、抖音主页多选下载、扫码会话管理等全部功能，无需另行部署前端。
+- **防盗链流式代理**：`/api/v1/proxy` 自动匹配平台 `Referer`，支持 `Range/206` 拖动播放、`HEAD` 探测和附件下载。
+- **安全加固**：SSRF 防护（公网 IP 校验 + 建连锁定防 DNS 重绑定）、受控短链展开、平台 Cookie 按主域隔离、TLS 1.2+ 严格校验、响应体大小上限、可选 API Key 鉴权与按 IP 限流。
+- **零依赖单二进制**：`go.mod` 不含任何第三方库，支持 `CGO_ENABLED=0` 静态编译，可直接放入 `scratch` / `distroless` 容器。
+
+## 支持平台
+
+| 平台 | 路由（常用别名） | 可解析内容 | 凭证 |
+| --- | --- | --- | --- |
+| 抖音 | `douyin`（`dy`、`iesdouyin`） | 视频 / 图集 / 实况、原画直链、多码率、播放量统计、评论与评论媒体 | 免登录；评论可用扫码会话 |
+| 抖音主页 | `douyinhome`（`douyin-home`、`dyzy`） | 作者主页作品分页拉取（支持抖音号、主页分享链接、`sec_uid`） | 需扫码会话或 `DOUYIN_COOKIE` |
+| 小红书 / RedNote | `xiaohongshu`（`xhs`、`rednote`） | 视频 / 原图 / 实况、多编码备选流、离线 `initial_state` 直解、评论与评论媒体 | 免登录；可选扫码会话 |
+| 哔哩哔哩 | `bilibili`（`bili`、`b23`） | 视频、分 P 与合集信息（`?p=N`） | 免登录；Cookie 可解锁高码率 |
+| 快手 | `kuaishou`（`ks`） | 视频 / 图集 | 免登录 |
+| 微博 | `weibo`（`wb`） | 视频（4K~360P 多画质）/ 图文 / 实况 | 免登录（自动访客握手） |
+| 今日头条 | `toutiao` | 视频 / 微头条图集 | 免登录 |
+| 豆包 AI | `doubao` | 对话原图、无水印原画视频（`mode=video/duihua`） | 对话免凭证；直接视频分享需凭证 |
+| 即梦 AI | `jimeng`（`dreamina`） | AI 生成视频 / 图集 | 免登录 |
+| 网易云音乐 | `netease`（`wyy`、`music163`） | 音乐直链、7 档音质 `level`、双语歌词 | 免登录；Cookie 可解锁无损 / 母带 |
+| 皮皮虾 | `pipixia`（`ppx`） | 视频 / 图集 | 免登录 |
+| 皮皮搞笑 | `pipigx`（`ippzone`） | 视频 / 图文 | 免登录 |
+| 最右 | `zuiyou`（`izuiyou`） | 视频 / 图文 / 语音信息 | 免登录 |
+
+> 所有可选凭证均通过环境变量、请求头或扫码会话注入，源码中不包含任何硬编码凭证。
+
+## 快速开始
+
+只需要 **Go 1.27+**，无需安装其他依赖或 C 编译器。
+
+```bash
+# 运行测试
+go vet ./...
+go test -count=1 ./...
+
+# 直接运行（默认监听 :8080）
+go run ./cmd/omniclip
+```
+
+启动后打开 <http://127.0.0.1:8080/ui> 即可使用 Web 工作台。
+
+编译为单个可执行文件（前端资源会通过 `go:embed` 自动打包进去）：
+
+```bash
+# Linux amd64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/omniclip ./cmd/omniclip
+
+# Windows amd64
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
+
+# macOS Apple Silicon
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/omniclip ./cmd/omniclip
+```
+
+<details>
+<summary>Windows PowerShell 写法</summary>
+
+```powershell
+$env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"
+go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
+```
+
+</details>
+
+服务收到 `SIGINT` / `SIGTERM` 时会优雅停机，等进行中的请求处理完再退出。
+
+## Web 工作台
+
+内置工作台入口为 `/ui`，页面本身无需 API Key 即可打开，如果服务端启用了鉴权，可以在页面里输入密钥（仅保存在当前标签页）。
+
+| 模块 | 功能 |
+| --- | --- |
+| 单作品解析 | 自动识别平台；视频多码率切换、图集全屏预览与批量下载、实况大图播放、音乐歌词同步、评论区媒体；高级参数按「评论提取 / 画质与格式 / 平台专属」分组 |
+| 批量解析 | 粘贴混排文本，先预提取去重并勾选，再分批并发解析；支持导出 JSON、复制全部直链 |
+| 抖音主页 | 输入抖音号、主页链接或 `sec_uid` 分页拉取作品；支持勾选、Shift 连选、全选后批量下载或复制直链 |
+| 扫码会话 | 抖音、小红书扫码登录，查看与清除持久化会话 |
+| 密钥与凭证 | 配置 API Key 与临时平台 Cookie（仅存于当前标签页） |
+
+支持深色 / 浅色主题，可用 `/ui?tab=batch`、`?tab=douyinhome`、`?tab=auth` 直接打开对应模块。
+
+## 配置
+
+所有配置都通过环境变量完成，均为可选项。
+
+### 服务
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `LISTEN_ADDR`（或 `ADDR`） | `:8080` | 完整监听地址，优先于 `PORT` |
+| `PORT` | `8080` | 监听端口 |
+| `API_KEY` | 空（不鉴权） | 设置后需通过 `X-API-Key`、`Authorization: Bearer` 或 `?key=` 访问 |
+| `PARSE_TIMEOUT_SEC` | `25` | 单次解析超时；开启评论提取时自动放宽至 60 秒 |
+| `AUTH_TIMEOUT_SEC` | `30` | 扫码登录相关请求超时 |
+| `PROXY_TIMEOUT_SEC` | `300` | 单次代理传输最长时间 |
+| `MAX_PARSE_BODY_BYTES` | `4194304` | 解析接口请求体上限（4 MiB） |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | 按 IP 限流，`RATE_LIMIT_RPS=0` 关闭 |
+| `TRUST_PROXY_HEADERS` | `false` | 部署在可信反向代理后时设为 `true`，读取 `X-Forwarded-For` |
+| `PROXY_WHITELIST_FILE` | 空 | 代理目标域名白名单文件，例如 `./download_whitelist.txt` |
+| `PROXY_ALLOWED_SUFFIXES` | 空 | 逗号分隔的代理允许域名后缀 |
+| `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | 日志级别与格式（`json` / `text`） |
+
+### 平台凭证
+
+单次请求也可以用请求头 `X-Platform-Cookie`、`X-Rednote-Cookie`、`X-Tt-Token-Supplement` 临时覆盖。Cookie 只会发送给对应平台经过校验的 HTTPS 主域，短链展开阶段不发送。
+
+| 变量 | 平台 | 说明 |
+| --- | --- | --- |
+| `DOUYIN_COOKIE` | 抖音 / 抖音主页 | 主页拉取与评论提取的备用登录态（优先级：请求 Cookie > 扫码会话 > 此变量） |
+| `XIAOHONGSHU_COOKIE` / `REDNOTE_COOKIE` | 小红书 / RedNote | 两个域名的 Cookie 严格隔离 |
+| `BILIBILI_COOKIE` | 哔哩哔哩 | 含 `SESSDATA` 时解锁 1080P+ |
+| `NETEASE_COOKIE` | 网易云音乐 | 含 `MUSIC_U` 时解锁无损 / Hi-Res / 母带 |
+| `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` | 豆包 | 直接视频分享二选一；对话分享无需配置 |
+| `WEIBO_COOKIE`、`KUAISHOU_COOKIE`、`TOUTIAO_COOKIE`、`JIMENG_COOKIE` | 对应平台 | 可选备用 Cookie |
+
+### 扫码登录与浏览器
+
+扫码登录通过标准库实现的 CDP 客户端驱动本机浏览器，不需要 Node.js 或 Playwright；普通单作品解析不会启动浏览器。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `DOUYIN_SESSION_DIR` | `<UserConfigDir>/omniclip/douyin` | 抖音会话保存目录（目录 `0700`、文件 `0600`） |
+| `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | 小红书会话保存目录 |
+| `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | 自动探测 | 指定浏览器可执行文件路径 |
+| `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | 浏览器代理：`direct`、`system` 或代理 URL |
+
+## API 速览
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET\|POST /api/v1/parse` | 聚合解析，自动识别平台 |
+| `GET\|POST /api/v1/parse/{platform}` | 指定平台解析 |
+| `POST /api/v1/parse/batch` | 批量解析（单次最多 10 条；`extract_only` 仅提取链接，最多 50 条） |
+| `GET /api/v1/platforms` | 已注册平台列表 |
+| `GET /api/v1/proxy` | 防盗链流式代理（`dl=1` 触发下载） |
+| `/api/v1/auth/{platform}/qrcode/create\|image\|status` | 扫码登录流程 |
+| `GET /api/v1/auth/{platform}/session`、`POST /api/v1/auth/{platform}/logout` | 查询 / 清除登录会话 |
+| `GET /healthz` | 健康检查 |
+| `GET /openapi.yaml` | OpenAPI 3.0.3 规范，可导入 Swagger UI / Apifox / Postman |
+
+```bash
+# 聚合解析：直接粘贴整段分享文案
+curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "复制打开抖音，看看【作品】https://v.douyin.com/xxxx/"}'
+
+# 批量解析
+curl -X POST "http://127.0.0.1:8080/api/v1/parse/batch" \
+  -H "Content-Type: application/json" \
+  -d '{"urls": ["https://v.douyin.com/xxxx/", "https://b23.tv/BV1xx411c7mD"]}'
+
+# 指定参数：B 站分 P、网易云音质
+curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2"
+curl "http://127.0.0.1:8080/api/v1/parse/netease?url=https://music.163.com/song?id=186016&level=lossless"
+```
+
+响应示例（节选）：
+
+```json
+{
+  "code": 200,
+  "msg": "解析成功",
+  "data": {
+    "type": "video",
+    "title": "示例视频标题",
+    "author": { "name": "示例作者", "id": "author_001", "avatar": "https://example.com/avatar.jpg" },
+    "cover": "https://example.com/cover.jpg",
+    "url": "https://example.com/original_video.mp4",
+    "quality": "original",
+    "duration": 15.25,
+    "images": [],
+    "live_photo": [],
+    "video_backup": [{ "label": "1080p", "url": "https://example.com/video_1080p.mp4", "codec": "h265" }],
+    "extra": { "statistics": { "play_count": 125800, "digg_count": 3200 } }
+  }
+}
+```
+
+业务失败时 `data` 固定为空数组，例如 `{"code":400,"msg":"请输入有效的链接","data":[]}`。完整字段定义见 [统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)。
+
+## 项目结构
+
+```text
+omniclip/
+├── cmd/omniclip/          # 程序入口：配置加载、平台注册、HTTP 服务与优雅停机
+├── internal/
+│   ├── contract/          # 统一 JSON 格式 3.0 契约
+│   ├── registry/          # 解析器注册与聚合分发
+│   ├── shareurl/          # 平台域名白名单、凭证主域边界、短链展开
+│   ├── platforms/         # 13 个平台解析实现（均有离线单元测试）
+│   ├── proxy/             # 防盗链流式代理
+│   ├── server/            # 中间件与 REST 路由
+│   ├── webui/             # 内嵌 Web 工作台（入口 /ui）
+│   ├── ssrf/              # SSRF 防护
+│   └── httpx/             # HTTP 客户端封装
+├── tools/xhsapp/          # 小红书 App 接口研究原型（已归档，未接入生产解析链路）
+├── docs/                  # 使用手册、OpenAPI 规范、JSON 3.0 规范
+└── download_whitelist.txt # 可选的代理 CDN 白名单
+```
+
+## 文档
+
+- [使用手册](./docs/USAGE.md)：部署、完整环境变量、全部路由与调用示例
+- [OpenAPI 3.0.3 规范](./docs/openapi.yaml)：服务运行后也可通过 `GET /openapi.yaml` 获取
+- [统一 JSON 格式 3.0](./docs/视频解析统一JSON格式3.0.md)（[English](./docs/Unified-Video-Parsing-JSON-Format-3.0.md)）
+
+## 免责声明
+
+本项目仅供技术研究与学习交流，**不得用于任何违法用途**。
+
+通过本项目解析得到的视频、图片、实况、音乐及 AI 生成内容，其著作权及相关权益归原平台和作品权利人所有。使用者应自行确保已获得必要授权，并在合法合规的范围内使用；因使用本项目产生的任何后果由使用者自行承担。如权利人认为存在侵权，请联系处理。
+
+## 许可证与致谢
+
+本项目基于 [MIT 许可证](./LICENSE) 发布。
+
+致谢：本项目基于开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 Go 全面重构，感谢原作者的工作。

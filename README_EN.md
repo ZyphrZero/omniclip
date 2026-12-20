@@ -1,0 +1,259 @@
+<div align="center">
+  <img src="./internal/webui/static/favicon.svg" width="72" height="72" alt="OmniClip" />
+  <h1>OmniClip · 聚影</h1>
+  <p><strong>Multi-site, watermark-free media parsing service</strong></p>
+  <p>One link or share text in, watermark-free videos, images, live photos and music out · Pure Go single binary · Built-in web studio</p>
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" /></a>
+    <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" /></a>
+    <a href="./go.mod"><img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen" alt="Zero Dependencies" /></a>
+    <a href="./docs/Unified-Video-Parsing-JSON-Format-3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
+  </p>
+  <p>
+    <a href="./README.md">简体中文</a> · <strong>English</strong>
+  </p>
+</div>
+
+---
+
+## Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Supported Platforms](#supported-platforms)
+- [Quick Start](#quick-start)
+- [Web Studio](#web-studio)
+- [Configuration](#configuration)
+- [API at a Glance](#api-at-a-glance)
+- [Project Layout](#project-layout)
+- [Documentation](#documentation)
+- [Disclaimer](#disclaimer)
+- [License & Acknowledgements](#license--acknowledgements)
+
+## Overview
+
+OmniClip (聚影, "gathering clips") aggregates parsers for 13 content platforms behind a single service. Paste a share text, short link, web URL or work ID from any supported platform and the service detects the platform automatically, returning watermark-free videos, original-quality image galleries, live photos, AI-generated originals, high-quality music and comment-section media. Every platform responds in the same [Unified JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md).
+
+The whole service is written with the Go standard library only and compiles into one self-contained executable, with the web studio embedded inside it.
+
+## Features
+
+- **Many sites, one entry point**: `/api/v1/parse` extracts the link from a whole share text and detects the platform; `/api/v1/parse/{platform}` targets a platform explicitly, and the batch endpoint parses many mixed links at once.
+- **Original quality first**: original videos and images are preferred, with multi-bitrate fallback streams (`video_backup`), paired still image + video for live photos, and 7 NetEase quality levels with bilingual lyrics.
+- **Comment-section media**: for Douyin and Xiaohongshu, comments, replies and the watermark-free images / live photos posted in comments can be extracted too.
+- **Web QR login**: log in to Douyin and Xiaohongshu by scanning a QR code through the local Chrome / Edge / Chromium. Sessions are persisted securely and reused for profile fetching and comment extraction; raw cookies are never returned by the API.
+- **Built-in web studio**: open `/ui` for single parsing, batch parsing, Douyin profile multi-select download and session management, with no separate frontend deployment.
+- **Anti-hotlink streaming proxy**: `/api/v1/proxy` sets the right platform `Referer` automatically and supports `Range/206` seeking, `HEAD` probing and attachment downloads.
+- **Hardened by default**: SSRF protection (public-IP validation, IP pinning at dial time against DNS rebinding), controlled short-link expansion, per-domain cookie isolation, strict TLS 1.2+, response size limits, optional API key auth and per-IP rate limiting.
+- **Zero-dependency single binary**: no third-party modules in `go.mod`; builds statically with `CGO_ENABLED=0` and runs in `scratch` / `distroless` containers.
+
+## Supported Platforms
+
+| Platform | Route (common aliases) | Content | Credentials |
+| --- | --- | --- | --- |
+| Douyin | `douyin` (`dy`, `iesdouyin`) | Video / gallery / live photo, original-quality link, multi-bitrate, play counts, comments & comment media | None; comments can use a QR session |
+| Douyin profile | `douyinhome` (`douyin-home`, `dyzy`) | Paginated author works (Douyin ID, profile share link or `sec_uid`) | QR session or `DOUYIN_COOKIE` |
+| Xiaohongshu / RedNote | `xiaohongshu` (`xhs`, `rednote`) | Video / original images / live photo, multi-codec streams, offline `initial_state` parsing, comments & comment media | None; optional QR session |
+| Bilibili | `bilibili` (`bili`, `b23`) | Video, multi-part and collection info (`?p=N`) | None; cookie unlocks higher bitrates |
+| Kuaishou | `kuaishou` (`ks`) | Video / gallery | None |
+| Weibo | `weibo` (`wb`) | Video (4K–360P) / images / live photo | None (automatic visitor handshake) |
+| Toutiao | `toutiao` | Video / image posts | None |
+| Doubao AI | `doubao` | Chat images, watermark-free original video (`mode=video/duihua`) | None for chat shares; direct video shares need credentials |
+| Jimeng AI | `jimeng` (`dreamina`) | AI-generated video / images | None |
+| NetEase Cloud Music | `netease` (`wyy`, `music163`) | Audio link, 7 quality `level`s, bilingual lyrics | None; cookie unlocks lossless / master |
+| Pipixia | `pipixia` (`ppx`) | Video / gallery | None |
+| Pipigx | `pipigx` (`ippzone`) | Video / image posts | None |
+| Zuiyou | `zuiyou` (`izuiyou`) | Video / image posts / voice metadata | None |
+
+> All optional credentials are injected via environment variables, request headers or QR sessions; nothing is hard-coded in the source.
+
+## Quick Start
+
+Only **Go 1.27+** is required: no other dependencies and no C compiler.
+
+```bash
+# Run the tests
+go vet ./...
+go test -count=1 ./...
+
+# Run directly (listens on :8080 by default)
+go run ./cmd/omniclip
+```
+
+Then open <http://127.0.0.1:8080/ui> to use the web studio.
+
+Build a single executable (frontend assets are bundled automatically via `go:embed`):
+
+```bash
+# Linux amd64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/omniclip ./cmd/omniclip
+
+# Windows amd64
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
+
+# macOS Apple Silicon
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/omniclip ./cmd/omniclip
+```
+
+<details>
+<summary>Windows PowerShell</summary>
+
+```powershell
+$env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"
+go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
+```
+
+</details>
+
+On `SIGINT` / `SIGTERM` the server shuts down gracefully, finishing in-flight requests before exiting.
+
+## Web Studio
+
+The built-in studio lives at `/ui`. The page itself opens without an API key; if server-side auth is enabled, enter the key in the page (it is kept only in the current browser tab).
+
+| Module | What it does |
+| --- | --- |
+| Single parse | Automatic platform detection; video stream switching, full-screen gallery with bulk download, live photo playback, synced lyrics, comment media; advanced options grouped into "Comments / Quality & format / Platform-specific" |
+| Batch parse | Paste mixed text, pre-extract and de-duplicate links, pick the ones you want, then parse in concurrent chunks; export JSON or copy all direct links |
+| Douyin profile | Fetch works by Douyin ID, profile link or `sec_uid`; select with checkboxes, Shift-range or select-all, then bulk download or copy links |
+| QR sessions | Douyin and Xiaohongshu QR login; inspect and clear persisted sessions |
+| Keys & credentials | Set the API key and temporary platform cookies (kept only in the current tab) |
+
+Dark and light themes are supported, and `/ui?tab=batch`, `?tab=douyinhome` or `?tab=auth` opens a module directly.
+
+## Configuration
+
+Everything is configured through environment variables, and all of them are optional.
+
+### Server
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LISTEN_ADDR` (or `ADDR`) | `:8080` | Full listen address; takes precedence over `PORT` |
+| `PORT` | `8080` | Listen port |
+| `API_KEY` | empty (no auth) | When set, clients must send `X-API-Key`, `Authorization: Bearer` or `?key=` |
+| `PARSE_TIMEOUT_SEC` | `25` | Per-parse timeout; raised to 60 s automatically when comment extraction is on |
+| `AUTH_TIMEOUT_SEC` | `30` | Timeout for QR login requests |
+| `PROXY_TIMEOUT_SEC` | `300` | Maximum duration of one proxied transfer |
+| `MAX_PARSE_BODY_BYTES` | `4194304` | Request body limit for parse endpoints (4 MiB) |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | Per-IP rate limit; `RATE_LIMIT_RPS=0` disables it |
+| `TRUST_PROXY_HEADERS` | `false` | Set to `true` behind a trusted reverse proxy to honor `X-Forwarded-For` |
+| `PROXY_WHITELIST_FILE` | empty | Proxy target domain whitelist file, e.g. `./download_whitelist.txt` |
+| `PROXY_ALLOWED_SUFFIXES` | empty | Comma-separated allowed proxy domain suffixes |
+| `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | Log level and format (`json` / `text`) |
+
+### Platform credentials
+
+A single request can override these with the `X-Platform-Cookie`, `X-Rednote-Cookie` or `X-Tt-Token-Supplement` headers. Cookies are only sent to the matching platform's verified HTTPS main domains, never during short-link expansion.
+
+| Variable | Platform | Description |
+| --- | --- | --- |
+| `DOUYIN_COOKIE` | Douyin / Douyin profile | Fallback login for profile fetching and comments (priority: request cookie > QR session > this variable) |
+| `XIAOHONGSHU_COOKIE` / `REDNOTE_COOKIE` | Xiaohongshu / RedNote | Strictly isolated per domain |
+| `BILIBILI_COOKIE` | Bilibili | With `SESSDATA`, unlocks 1080P+ |
+| `NETEASE_COOKIE` | NetEase Cloud Music | With `MUSIC_U`, unlocks lossless / Hi-Res / master |
+| `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` | Doubao | Either one for direct video shares; not needed for chat shares |
+| `WEIBO_COOKIE`, `KUAISHOU_COOKIE`, `TOUTIAO_COOKIE`, `JIMENG_COOKIE` | Respective platform | Optional fallback cookies |
+
+### QR login & browser
+
+QR login drives the local browser through a CDP client built on the standard library, with no Node.js or Playwright required. Regular single parsing never starts a browser.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DOUYIN_SESSION_DIR` | `<UserConfigDir>/omniclip/douyin` | Douyin session directory (directory `0700`, files `0600`) |
+| `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | Xiaohongshu session directory |
+| `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | auto-detected | Path to the browser executable |
+| `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | Browser proxy: `direct`, `system` or a proxy URL |
+
+## API at a Glance
+
+| Endpoint | Description |
+| --- | --- |
+| `GET\|POST /api/v1/parse` | Aggregated parsing with automatic platform detection |
+| `GET\|POST /api/v1/parse/{platform}` | Parse with a specific platform |
+| `POST /api/v1/parse/batch` | Batch parsing (up to 10 per call; `extract_only` extracts up to 50 links) |
+| `GET /api/v1/platforms` | Registered platforms |
+| `GET /api/v1/proxy` | Anti-hotlink streaming proxy (`dl=1` triggers a download) |
+| `/api/v1/auth/{platform}/qrcode/create\|image\|status` | QR login flow |
+| `GET /api/v1/auth/{platform}/session`, `POST /api/v1/auth/{platform}/logout` | Inspect / clear the login session |
+| `GET /healthz` | Health check |
+| `GET /openapi.yaml` | OpenAPI 3.0.3 spec, importable into Swagger UI / Apifox / Postman |
+
+```bash
+# Aggregated parsing: paste the whole share text
+curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
+  -H "Content-Type: application/json" \
+  -d '{"url": "Open Douyin to watch https://v.douyin.com/xxxx/"}'
+
+# Batch parsing
+curl -X POST "http://127.0.0.1:8080/api/v1/parse/batch" \
+  -H "Content-Type: application/json" \
+  -d '{"urls": ["https://v.douyin.com/xxxx/", "https://b23.tv/BV1xx411c7mD"]}'
+
+# Extra parameters: Bilibili part, NetEase quality
+curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2"
+curl "http://127.0.0.1:8080/api/v1/parse/netease?url=https://music.163.com/song?id=186016&level=lossless"
+```
+
+Example response (trimmed):
+
+```json
+{
+  "code": 200,
+  "msg": "解析成功",
+  "data": {
+    "type": "video",
+    "title": "Sample video title",
+    "author": { "name": "Sample author", "id": "author_001", "avatar": "https://example.com/avatar.jpg" },
+    "cover": "https://example.com/cover.jpg",
+    "url": "https://example.com/original_video.mp4",
+    "quality": "original",
+    "duration": 15.25,
+    "images": [],
+    "live_photo": [],
+    "video_backup": [{ "label": "1080p", "url": "https://example.com/video_1080p.mp4", "codec": "h265" }],
+    "extra": { "statistics": { "play_count": 125800, "digg_count": 3200 } }
+  }
+}
+```
+
+On business errors `data` is always an empty array, e.g. `{"code":400,"msg":"请输入有效的链接","data":[]}`. See [Unified JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) for the full field reference.
+
+## Project Layout
+
+```text
+omniclip/
+├── cmd/omniclip/          # Entry point: config, platform registration, HTTP server, graceful shutdown
+├── internal/
+│   ├── contract/          # Unified JSON Format 3.0 contract
+│   ├── registry/          # Parser registry and aggregated dispatch
+│   ├── shareurl/          # Platform host whitelist, credential domain boundaries, short-link expansion
+│   ├── platforms/         # 13 platform parsers (all with offline unit tests)
+│   ├── proxy/             # Anti-hotlink streaming proxy
+│   ├── server/            # Middleware and REST routes
+│   ├── webui/             # Embedded web studio (served at /ui)
+│   ├── ssrf/              # SSRF protection
+│   └── httpx/             # HTTP client helpers
+├── tools/xhsapp/          # Archived Xiaohongshu app API research prototype (not used in production parsing)
+├── docs/                  # Usage guide, OpenAPI spec, JSON 3.0 spec
+└── download_whitelist.txt # Optional proxy CDN whitelist
+```
+
+## Documentation
+
+- [Usage guide](./docs/USAGE.md) (Chinese): deployment, every environment variable, all routes and examples
+- [OpenAPI 3.0.3 spec](./docs/openapi.yaml): also served at `GET /openapi.yaml` while running
+- [Unified JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md) ([中文](./docs/视频解析统一JSON格式3.0.md))
+
+## Disclaimer
+
+This project is for technical research and learning only and **must not be used for any unlawful purpose**.
+
+Copyright and related rights in any videos, images, live photos, music or AI-generated content obtained through this project belong to the original platforms and rights holders. Users are responsible for obtaining any necessary authorization and for using such content lawfully; any consequences of using this project are borne by the user. Rights holders who believe their rights are infringed are welcome to get in touch.
+
+## License & Acknowledgements
+
+Released under the [MIT License](./LICENSE).
+
+Acknowledgements: OmniClip is a full Go rewrite of the open-source project [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos). Thanks to the original author for their work.

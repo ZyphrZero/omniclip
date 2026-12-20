@@ -180,7 +180,7 @@
               <span class="nav-tab-icon"><svg class="icon"><use href="#i-qrcode"></use></svg></span>
               <span class="nav-tab-text">
                 <span class="nav-tab-title">扫码会话</span>
-                <span class="nav-tab-sub">抖音 · 小红书 Web 登录</span>
+                <span class="nav-tab-sub">抖音 · 小红书 · B站 Web 登录</span>
               </span>
               <span id="navAuthDot" class="status-dot" hidden title="已有生效登录会话"></span>
             </button>
@@ -330,8 +330,10 @@
                       <label for="optQuality">期望画质 <code>quality</code></label>
                       <select id="optQuality" class="select-input">
                         <option value="">默认最高无水印画质</option>
-                        <option value="original">original · 原画</option>
+                        <option value="original">original · 原画最高</option>
                         <option value="4k">4k / qn=120</option>
+                        <option value="1080p60">1080p60 / qn=116</option>
+                        <option value="1080p+">1080p+ / qn=112</option>
                         <option value="1080p">1080p / qn=80</option>
                         <option value="720p">720p / qn=64</option>
                       </select>
@@ -677,7 +679,7 @@
             <div class="page-head-text">
               <span class="page-eyebrow"><svg class="icon icon-xs"><use href="#i-qrcode"></use></svg>账号与主页</span>
               <h1 class="page-title">平台 Web 扫码登录与会话管理</h1>
-              <p class="page-desc">基于服务端本地无头浏览器 CDP 协议完成扫码认证，登录态自动持久化并在相关功能中复用。</p>
+              <p class="page-desc">抖音与小红书基于本地无头浏览器 CDP 扫码，哔哩哔哩直连原生官方接口（免浏览器），登录态自动持久化并在对应功能中复用。</p>
             </div>
             <div class="page-head-actions">
               <button type="button" id="btnRefreshAllSessions" class="btn btn-secondary btn-sm">
@@ -690,7 +692,7 @@
           <div class="info-strip">
             <div class="info-item">
               <span class="info-icon"><svg class="icon"><use href="#i-qrcode"></use></svg></span>
-              <div><strong>本地 CDP 扫码</strong><span>服务端本机 Chrome / Edge / Chromium 无头驱动</span></div>
+              <div><strong>多模扫码驱动</strong><span>抖音 / 小红书走本地 CDP · B站走原生官方接口（免浏览器）</span></div>
             </div>
             <div class="info-item">
               <span class="info-icon"><svg class="icon"><use href="#i-shield"></use></svg></span>
@@ -698,7 +700,7 @@
             </div>
             <div class="info-item">
               <span class="info-icon"><svg class="icon"><use href="#i-refresh"></use></svg></span>
-              <div><strong>自动复用</strong><span>抖音主页批量提取 · 抖音评论与评论实况 · 小红书/RedNote 评论提取</span></div>
+              <div><strong>自动复用</strong><span>抖音主页与评论 · 小红书/RedNote 评论 · B站高画质解锁与降风控</span></div>
             </div>
           </div>
 
@@ -775,6 +777,40 @@
                   <span>获取小红书登录二维码</span>
                 </button>
                 <button type="button" id="btnXhsLogout" class="btn btn-danger-ghost" hidden>
+                  <span>退出并清除会话</span>
+                </button>
+              </div>
+            </article>
+
+            <!-- Bilibili Auth Card -->
+            <article class="card auth-card" data-auth-platform="bilibili">
+              <div class="auth-card-head">
+                <div class="auth-platform-brand">
+                  <span class="platform-avatar plat-bilibili">B</span>
+                  <div>
+                    <h2>哔哩哔哩 Web 会话</h2>
+                    <p>适用：B站解析自动解锁 1080P+ / 高码率视频流与降风控 · 原生接口免无头浏览器</p>
+                  </div>
+                </div>
+                <span id="biliSessionBadge" class="badge badge-neutral">检测中</span>
+              </div>
+
+              <div id="biliSessionBody" class="auth-session-info"></div>
+
+              <div id="biliQRStage" class="qr-stage" hidden>
+                <div class="qr-box">
+                  <img id="biliQRImg" alt="哔哩哔哩扫码登录二维码" />
+                  <div id="biliQROverlay" class="qr-overlay" hidden></div>
+                </div>
+                <p id="biliQRStatusText" class="qr-status-text">请打开哔哩哔哩 App 扫描二维码</p>
+              </div>
+
+              <div class="auth-card-actions">
+                <button type="button" id="btnBiliCreateQR" class="btn btn-primary">
+                  <svg class="icon"><use href="#i-qrcode"></use></svg>
+                  <span>获取 B 站登录二维码</span>
+                </button>
+                <button type="button" id="btnBiliLogout" class="btn btn-danger-ghost" hidden>
                   <span>退出并清除会话</span>
                 </button>
               </div>

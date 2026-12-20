@@ -394,6 +394,7 @@ paths:
       description: |
         零缓冲流式代理上游视频、图片与音频直链，自动补齐对应平台防盗链 `Referer`（支持跨 3xx 重定向最多 10 跳保持 `Referer`），并内置公网 80/443 IP 锁定 SSRF 防护与首 64 字节魔数嗅探（拒绝上游伪媒体 HTML/JSON/XML 风控页）。
         - `url` 与 `proxyurl`（Base64 编码）二选一必填；支持自动恢复未编码 `&` 与签名 URL 中的字面 `+`。
+        - 可选 `audio_url` / `audioproxyurl`：当同时提供 DASH fMP4 视频流与配套音频流时，服务端使用纯 Go 标准库流式无损混流为标准双轨有声 `video/mp4`（两路均执行同等 SSRF / 白名单 / 跨跳防护）。
         - 透传 `Range` 与 `If-Range` 请求头，支持浏览器视频进度条拖动（HTTP `206 Partial Content`）。
         - 当 `dl` 或 `download` 为真值（`1`/`true`/`yes`/`attachment`）时，自动输出 `Content-Disposition: attachment; filename="<preset>_<mediaKind>_<sha256_16>.<ext>"`（下载文件名由服务端基于平台预设、媒体类别与 URL 哈希自动生成，不接受自定义 `filename` 参数）。
         - 开启 `API_KEY` 鉴权或触发全局限流时，中间件在进入代理处理器前返回 HTTP `200` + `ErrorResponse`（`code: 401` 或 `429`）。
@@ -401,6 +402,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/ProxyURLQuery"
         - $ref: "#/components/parameters/ProxyBase64URLQuery"
+        - $ref: "#/components/parameters/ProxyAudioURLQuery"
+        - $ref: "#/components/parameters/ProxyAudioBase64URLQuery"
         - $ref: "#/components/parameters/ProxyTypeQuery"
         - $ref: "#/components/parameters/ProxyMediaTypeQuery"
         - $ref: "#/components/parameters/ProxyDLQuery"
@@ -436,6 +439,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/ProxyURLQuery"
         - $ref: "#/components/parameters/ProxyBase64URLQuery"
+        - $ref: "#/components/parameters/ProxyAudioURLQuery"
+        - $ref: "#/components/parameters/ProxyAudioBase64URLQuery"
         - $ref: "#/components/parameters/ProxyTypeQuery"
         - $ref: "#/components/parameters/ProxyMediaTypeQuery"
         - $ref: "#/components/parameters/ProxyDLQuery"
@@ -498,9 +503,9 @@ paths:
         - "Web 扫码认证"
       summary: "创建平台 Web 登录二维码（GET）"
       description: |
-        启动本机无头 Chrome / Chromium / Edge（纯 Go 标准库本地回环 CDP）打开目标平台登录页并提取带纯白静区的扫码二维码。
-        - **支持平台**：`douyin`（别名 `dy`、`iesdouyin`）与 `xiaohongshu`（别名 `xhs`、`xhsjx`、`rednote`）；未实现扫码登录的已注册平台返回 `code: 400`，未知平台返回 `code: 404`。
-        - **有效期（`expires_in`）**：抖音待扫码默认 **65 秒**（对齐抖音约 60s 换码周期），小红书待扫码默认 **300 秒**；扫码进入 `scanned` 后均自动续期 `60 秒` 供手机端确认。同时最多保活 2 个扫码会话、最大并发创建数为 2。
+        生成目标平台 Web 登录二维码并返回带纯白静区的 PNG 图像（抖音、小红书通过纯 Go 标准库本地回环 CDP 驱动本机 Chrome / Chromium / Edge；哔哩哔哩直连原生官方 Passport 接口并由纯 Go 标准库生成标准 QR PNG，**无需本地浏览器**）。
+        - **支持平台**：`douyin`（别名 `dy`、`iesdouyin`）、`xiaohongshu`（别名 `xhs`、`xhsjx`、`rednote`）与 `bilibili`（别名 `bili`、`b23`、`bili2233`）；未实现扫码登录的已注册平台返回 `code: 400`，未知平台返回 `code: 404`。
+        - **有效期（`expires_in`）**：抖音待扫码默认 **65 秒**（对齐抖音约 60s 换码周期），小红书待扫码默认 **300 秒**，哔哩哔哩待扫码默认 **180 秒**；扫码进入 `scanned` 后均自动续期/保障至少 `60 秒` 供手机端确认。
         - **安全与限流**：响应固定携带 `Cache-Control: no-store, no-cache, must-revalidate` 与 `Pragma: no-cache`；开启限流时额外受专用 `0.2 RPS / Burst 3` 防滥用限流保护（触发时返回 `Retry-After: 5` 与 HTTP `200` + `code: 429`）；未配置 `API_KEY` 时不下发 `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拦截 `Sec-Fetch-Site: cross-site` 跨站请求。
       operationId: "createAuthQRCodeGet"
       parameters:
@@ -529,7 +534,7 @@ paths:
       summary: "创建平台 Web 登录二维码（POST）"
       description: |
         与 `GET /api/v1/auth/{platform}/qrcode/create` 行为一致，支持可选 JSON 或表单请求体传入 `site` 参数（仅小红书生效：`auto`/`xiaohongshu`/`rednote`；上限 `64 KiB`）。
-        - 抖音 `expires_in` 默认 **65 秒**，小红书默认 **300 秒**。
+        - 抖音 `expires_in` 默认 **65 秒**，小红书默认 **300 秒**，哔哩哔哩默认 **180 秒**。
         - 受专用 `0.2 RPS / Burst 3` 限流（HTTP `200` + `code: 429` + `Retry-After: 5`）、`Cache-Control: no-store` 以及未设 `API_KEY` 时的 `Sec-Fetch-Site: cross-site` HTTP `403` 跨站防护。
       operationId: "createAuthQRCodePost"
       parameters:
@@ -782,7 +787,7 @@ paths:
         - "Web 扫码认证"
       summary: "退出登录并清除内存与磁盘持久化会话（POST）"
       description: |
-        立即关闭该平台所有进行中的扫码无头浏览器会话，清空内存登录态并删除本地受限持久化文件 `web_session.json`（抖音登出同时对 `douyin` 评论抓取与 `douyinhome` 主页解析立即生效）。
+        立即终止该平台所有进行中的扫码会话，清空内存登录态并删除本地受限持久化文件 `web_session.json`（抖音登出同时对 `douyin` 评论抓取与 `douyinhome` 主页解析立即生效；哔哩哔哩登出后恢复免登录 `buvid3` / `BILIBILI_COOKIE` 流程）。
         响应携带 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site`（HTTP `403`）。
       operationId: "logoutAuthSessionPost"
       parameters:
@@ -928,14 +933,15 @@ components:
       in: path
       required: true
       description: |
-        支持 Web 扫码登录的平台规范名称：`douyin` 或 `xiaohongshu`。
-        同时支持已注册别名：`dy` / `iesdouyin`（映射到 `douyin`），`xhs` / `xhsjx` / `rednote`（映射到 `xiaohongshu`）。
+        支持 Web 扫码登录的平台规范名称：`douyin`、`xiaohongshu` 或 `bilibili`。
+        同时支持已注册别名：`dy` / `iesdouyin`（映射到 `douyin`），`xhs` / `xhsjx` / `rednote`（映射到 `xiaohongshu`），`bili` / `b23` / `bili2233`（映射到 `bilibili`）。
         传入其他已注册但不支持扫码登录的平台返回 `code: 400`，未知平台返回 `code: 404`。
       schema:
         type: string
         enum:
           - "douyin"
           - "xiaohongshu"
+          - "bilibili"
       example: "douyin"
 
     ParseURLQuery:
@@ -1147,6 +1153,22 @@ components:
       schema:
         type: string
 
+    ProxyAudioURLQuery:
+      name: "audio_url"
+      in: query
+      required: false
+      description: "可选，DASH 音画分离模式下的明文 `http(s)` 配套音频流直链（与 `audioproxyurl` 二选一）；提供时将与主视频流无损流式混流为标准双轨有声 `video/mp4`。"
+      schema:
+        type: string
+
+    ProxyAudioBase64URLQuery:
+      name: "audioproxyurl"
+      in: query
+      required: false
+      description: "可选，Base64URL 编码的 DASH 配套音频流直链（与 `audio_url` 二选一）；提供时将与主视频流无损流式混流为标准双轨有声 `video/mp4`。"
+      schema:
+        type: string
+
     ProxyTypeQuery:
       name: "type"
       in: query
@@ -1256,7 +1278,7 @@ components:
       name: "session_id"
       in: query
       required: true
-      description: "由 `qrcode/create` 返回的扫码会话 ID（例如 `dy_qr_...` 或 `xhs_qr_...`；兼容参数名 `sessionId` / `id`）。"
+      description: "由 `qrcode/create` 返回的扫码会话 ID（例如 `dy_qr_...`、`xhs_qr_...` 或 `bili_qr_...`；兼容参数名 `sessionId` / `id`）。"
       schema:
         type: string
       example: "dy_qr_0123456789abcdef"
@@ -3085,6 +3107,12 @@ components:
         proxyurl:
           type: string
           description: "Base64 编码直链（与 `url` 二选一）"
+        audio_url:
+          type: string
+          description: "可选，DASH 配套音频流明文直链（触发 fMP4 无损混流为双轨有声 MP4）"
+        audioproxyurl:
+          type: string
+          description: "可选，Base64 编码的 DASH 配套音频流直链"
         type:
           type: string
           description: "平台 `Referer` 预设（默认 `auto`）"
@@ -3110,7 +3138,7 @@ components:
       properties:
         site:
           type: string
-          description: "仅小红书有效：`auto`（默认）、`xiaohongshu` 或 `rednote`；抖音固定忽略该字段"
+          description: "仅小红书有效：`auto`（默认）、`xiaohongshu` 或 `rednote`；抖音与哔哩哔哩固定忽略该字段"
           enum:
             - "auto"
             - "xiaohongshu"
@@ -3119,7 +3147,7 @@ components:
 
     QRCodeCreateResult:
       type: object
-      description: "创建 Web 登录二维码返回的数据对象（抖音与小红书结构完全一致）。"
+      description: "创建 Web 登录二维码返回的数据对象（抖音、小红书与哔哩哔哩结构完全一致）。"
       required:
         - "session_id"
         - "site"
@@ -3131,14 +3159,14 @@ components:
       properties:
         session_id:
           type: string
-          description: "扫码会话唯一 ID（抖音为 `dy_qr_...`，小红书为 `xhs_qr_...`），用于后续 `/qrcode/image` 与 `/qrcode/status`"
+          description: "扫码会话唯一 ID（抖音为 `dy_qr_...`，小红书为 `xhs_qr_...`，哔哩哔哩为 `bili_qr_...`），用于后续 `/qrcode/image` 与 `/qrcode/status`"
           example: "dy_qr_0123456789abcdef"
         qr_id:
           type: string
-          description: "上游平台二维码标识 token（可选，未捕获时省略）"
+          description: "上游平台二维码非敏感标识或指纹（可选，未捕获时省略）"
         site:
           type: string
-          description: "实际加载登录页的主域（`douyin.com`、`xiaohongshu.com` 或 `rednote.com`）"
+          description: "实际登录主域（`douyin.com`、`xiaohongshu.com`、`rednote.com` 或 `bilibili.com`）"
           example: "douyin.com"
         status:
           type: string
@@ -3156,7 +3184,7 @@ components:
           example: "/api/v1/auth/douyin/qrcode/image?session_id=dy_qr_0123456789abcdef"
         expires_in:
           type: integer
-          description: "二维码待扫码剩余有效秒数（抖音默认 `65` 秒，小红书默认 `300` 秒）"
+          description: "二维码待扫码剩余有效秒数（抖音默认 `65` 秒，小红书默认 `300` 秒，哔哩哔哩默认 `180` 秒）"
           example: 65
         created_at:
           type: string
@@ -3194,7 +3222,7 @@ components:
 
     QRCodeStatusResult:
       type: object
-      description: "轮询 Web 扫码登录状态返回的数据对象（抖音与小红书结构完全一致）。"
+      description: "轮询 Web 扫码登录状态返回的数据对象（抖音、小红书与哔哩哔哩结构完全一致）。"
       required:
         - "session_id"
         - "site"
@@ -3209,10 +3237,10 @@ components:
           example: "dy_qr_0123456789abcdef"
         qr_id:
           type: string
-          description: "上游平台二维码标识（可选）"
+          description: "上游平台二维码非敏感标识或指纹（可选）"
         site:
           type: string
-          description: "登录所在主域（`douyin.com`、`xiaohongshu.com` 或 `rednote.com`）"
+          description: "登录所在主域（`douyin.com`、`xiaohongshu.com`、`rednote.com` 或 `bilibili.com`）"
           example: "douyin.com"
         status:
           type: string
@@ -3295,11 +3323,11 @@ components:
       properties:
         logged_in:
           type: boolean
-          description: "当前是否存在有效的认证登录态（抖音要求有效 `sessionid`/`sessionid_ss`，小红书要求非访客 `web_session`）"
+          description: "当前是否存在有效的认证登录态（抖音要求有效 `sessionid`/`sessionid_ss`，小红书要求非访客 `web_session`，哔哩哔哩要求有效 `SESSDATA`）"
           example: true
         primary_scope:
           type: string
-          description: "主认证域（`douyin.com`、`xiaohongshu.com` 或 `rednote.com`；未登录时省略）"
+          description: "主认证域（`douyin.com`、`xiaohongshu.com`、`rednote.com` 或 `bilibili.com`；未登录时省略）"
           example: "douyin.com"
         scopes:
           type: array
@@ -3328,7 +3356,7 @@ components:
           example: "2026-12-20 20:01:00"
         browser_available:
           type: boolean
-          description: "服务端本机是否检测到可用的 Chrome / Chromium / Edge 无头浏览器"
+          description: "服务端本机是否检测到可用的 Chrome / Chromium / Edge 无头浏览器（哔哩哔哩走原生 Passport 接口免浏览器，固定为 `true`）"
           example: true
 
     AuthSessionResponse:

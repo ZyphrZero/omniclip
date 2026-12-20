@@ -204,6 +204,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	mediaHint := strings.ToLower(strings.TrimSpace(params["mediatype"]))
 	wantDownload := parseDownloadFlag(params["dl"], params["download"])
 
+	// Optional streaming fMP4 audio+video mux mode (used for Bilibili DASH 1080P/4K downloads).
+	rawAudioInput := strings.TrimSpace(params["audio_url"])
+	audioIsBase64 := false
+	if rawAudioInput == "" {
+		rawAudioInput = strings.TrimSpace(params["audioproxyurl"])
+		audioIsBase64 = true
+	}
+	if rawAudioInput != "" {
+		audioTargetURL, ok := DecodeTargetURL(rawAudioInput, audioIsBase64)
+		if !ok {
+			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "音频 URL 解码失败或格式无效")
+			return
+		}
+		parsedAudio, err := h.guard.ValidateURL(audioTargetURL)
+		if err != nil {
+			status := http.StatusBadRequest
+			code := contract.CodeBadRequest
+			msg := "音频 URL 不允许代理：仅支持公网 80/443 端口的 http/https 地址"
+			if errors.Is(err, ssrf.ErrDisallowedHost) {
+				msg = "音频目标域名不在允许代理的白名单内"
+			}
+			writeProxyError(w, status, code, msg)
+			return
+		}
+		audioPreset := ResolvePreset(params["type"], parsedAudio.Hostname())
+		h.serveFMP4Mux(w, r, parsedTarget.String(), parsedAudio.String(), preset, audioPreset, wantDownload)
+		return
+	}
+
 	ctx, wd := startIdleWatchdog(r.Context(), h.idleTimeout)
 	defer wd.Stop()
 
@@ -316,6 +345,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(peeked) >= magicSniffMinBytes && isGenericBinaryContentType(baseCT) {
 			if sniffedMIME, ok := sniffMediaMagic(peeked); ok {
+				if sniffedMIME == "video/mp4" && mediaHint == "audio" {
+					sniffedMIME = "audio/mp4"
+				}
 				contentType = sniffedMIME
 				baseCT = sniffedMIME
 			}
@@ -323,6 +355,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(peeked) > 0 {
 			streamReader = io.MultiReader(bytes.NewReader(peeked), streamReader)
 		}
+	}
+
+	if isGenericBinaryContentType(baseCT) && hasM4SPath(finalURL) {
+		if mediaHint == "audio" {
+			contentType = "audio/mp4"
+		} else {
+			contentType = "video/mp4"
+		}
+		baseCT = contentType
 	}
 
 	resolvedMedia := detectMediaKind(contentType, mediaHint, finalURL)
@@ -373,6 +414,138 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	bufPtr := copyBufPool.Get().(*[]byte)
 	defer copyBufPool.Put(bufPtr)
 	_, _ = io.CopyBuffer(w, streamReader, *bufPtr)
+}
+
+func (h *Handler) serveFMP4Mux(
+	w http.ResponseWriter,
+	r *http.Request,
+	videoURL string,
+	audioURL string,
+	videoPreset platformPreset,
+	audioPreset platformPreset,
+	wantDownload bool,
+) {
+	ctx, wd := startIdleWatchdog(r.Context(), h.idleTimeout)
+	defer wd.Stop()
+
+	upstreamMethod := http.MethodGet
+	if r.Method == http.MethodHead {
+		upstreamMethod = http.MethodHead
+	}
+
+	// Never forward byte-range headers to upstream tracks during dual-track muxing.
+	emptyHdr := make(http.Header)
+
+	type fetchResult struct {
+		resp *http.Response
+		err  error
+	}
+	vCh := make(chan fetchResult, 1)
+	aCh := make(chan fetchResult, 1)
+	go func() {
+		resp, _, err := h.fetchWithManualRedirects(ctx, wd, upstreamMethod, videoURL, videoPreset, "video", emptyHdr)
+		vCh <- fetchResult{resp: resp, err: err}
+	}()
+	go func() {
+		resp, _, err := h.fetchWithManualRedirects(ctx, wd, upstreamMethod, audioURL, audioPreset, "audio", emptyHdr)
+		aCh <- fetchResult{resp: resp, err: err}
+	}()
+
+	vRes := <-vCh
+	aRes := <-aCh
+	if vRes.resp != nil {
+		defer vRes.resp.Body.Close()
+	}
+	if aRes.resp != nil {
+		defer aRes.resp.Body.Close()
+	}
+
+	handleFetchErr := func(label string, err error) bool {
+		if err == nil {
+			return false
+		}
+		if errors.Is(err, ssrf.ErrBlockedIP) || errors.Is(err, ssrf.ErrDisallowedPort) || errors.Is(err, ssrf.ErrDisallowedScheme) || errors.Is(err, ssrf.ErrInvalidURL) {
+			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, label+"重定向目标不允许代理：仅支持公网 80/443 http/https 地址")
+			return true
+		}
+		if errors.Is(err, ssrf.ErrDisallowedHost) {
+			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, label+"重定向目标域名不在白名单内")
+			return true
+		}
+		if isUpstreamTimeout(ctx, r.Context(), err) {
+			writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游"+label+"响应超时")
+			return true
+		}
+		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游"+label+"请求失败")
+		return true
+	}
+	if handleFetchErr("视频流", vRes.err) || handleFetchErr("音频流", aRes.err) {
+		return
+	}
+
+	checkUpstreamStatus := func(label string, resp *http.Response) bool {
+		if resp.StatusCode == http.StatusOK {
+			return true
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		msg := fmt.Sprintf("上游%s请求失败，HTTP状态码: %d", label, resp.StatusCode)
+		if resp.StatusCode == http.StatusForbidden {
+			msg += "（上游防盗链拒绝或直链签名已过期）"
+		}
+		errCode := contract.CodeInternalError
+		switch resp.StatusCode {
+		case http.StatusBadRequest:
+			errCode = contract.CodeBadRequest
+		case http.StatusNotFound, http.StatusGone:
+			errCode = contract.CodeNotFound
+		case http.StatusTooManyRequests:
+			errCode = contract.CodeTooManyRequests
+		}
+		writeProxyError(w, resp.StatusCode, errCode, msg)
+		return false
+	}
+	if !checkUpstreamStatus("视频流", vRes.resp) || !checkUpstreamStatus("音频流", aRes.resp) {
+		return
+	}
+
+	if isNonMediaContentType(baseMediaType(vRes.resp.Header.Get("Content-Type"))) ||
+		isNonMediaContentType(baseMediaType(aRes.resp.Header.Get("Content-Type"))) {
+		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游返回非媒体内容（可能触发防盗链或风控拦截）")
+		return
+	}
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("X-Proxy", fmt.Sprintf("%s-video-mux-proxy", videoPreset.Label))
+		if wantDownload {
+			filename := fmt.Sprintf("%s_video_%s.mp4", videoPreset.Label, shortSHA256(videoURL+"|"+audioURL))
+			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	muxSession, err := prepareFMP4Mux(
+		&activityReader{r: vRes.resp.Body, wd: wd},
+		&activityReader{r: aRes.resp.Body, wd: wd},
+	)
+	if err != nil {
+		if isUpstreamTimeout(ctx, r.Context(), err) {
+			writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "音视频混流读取上游超时")
+			return
+		}
+		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "DASH 音视频混流初始化失败（上游流格式不受支持）")
+		return
+	}
+
+	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("X-Proxy", fmt.Sprintf("%s-video-mux-proxy", videoPreset.Label))
+	if wantDownload {
+		filename := fmt.Sprintf("%s_video_%s.mp4", videoPreset.Label, shortSHA256(videoURL+"|"+audioURL))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	}
+	w.WriteHeader(http.StatusOK)
+	_ = muxSession.streamTo(w)
 }
 
 func (h *Handler) fetchWithManualRedirects(
@@ -717,6 +890,14 @@ func isGenericBinaryContentType(baseCT string) bool {
 	}
 }
 
+func hasM4SPath(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Path), ".m4s")
+}
+
 func isImageCDNHost(host string) bool {
 	if host == "" {
 		return false
@@ -1003,8 +1184,8 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 				// Standard query worked; check if unknown query keys look like inner CDN params rather than proxy params
 				// or if standard query decoding turned a literal '+' in the URL into a space.
 				knownProxyKeys := map[string]bool{
-					"url": true, "proxyurl": true, "type": true, "mediatype": true,
-					"dl": true, "download": true, "key": true,
+					"url": true, "proxyurl": true, "audio_url": true, "audioproxyurl": true,
+					"type": true, "mediatype": true, "dl": true, "download": true, "key": true,
 				}
 				hasForeignKey := false
 				if strings.Contains(rawQ, "&") {

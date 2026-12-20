@@ -39,6 +39,8 @@ func run() error {
 		DouyinSessionDir:        cfg.DouyinSessionDir,
 		DouyinBrowserBin:        cfg.DouyinBrowserBin,
 		DouyinBrowserProxy:      cfg.DouyinBrowserProxy,
+		EnableBilibiliQRAuth:    true,
+		BilibiliSessionDir:      cfg.BilibiliSessionDir,
 	})
 
 	srv, err := server.New(server.Dependencies{

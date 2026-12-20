@@ -42,7 +42,7 @@ OmniClip（聚影）把 13 个内容平台的解析能力聚合到同一个服�
 - **多站聚合，一个入口**：`/api/v1/parse` 自动从整段分享文案中提取链接并识别平台；也可以用 `/api/v1/parse/{platform}` 指定平台，或用批量接口一次解析多条混排链接。
 - **无水印原画优先**：优先获取原画 / 原图，提供多码率备选流（`video_backup`）、实况图静态图与视频配对、网易云 7 档音质与双语歌词。
 - **评论区媒体提取**：抖音、小红书支持一并提取评论、二级回复，以及评论区里的无水印图片和实况。
-- **Web 扫码登录**：通过本机 Chrome / Edge / Chromium 完成抖音、小红书扫码登录，会话安全持久化并自动复用于主页拉取和评论提取，接口不会返回 Cookie 明文。
+- **Web 扫码登录**：抖音、小红书支持通过本机 Chrome / Edge / Chromium 扫码登录，哔哩哔哩支持免浏览器直连官方接口扫码登录；会话安全持久化并自动复用于主页拉取、评论提取与 B 站高画质解锁，接口不会返回 Cookie 明文。
 - **内置 Web 工作台**：访问 `/ui` 即可使用单作品解析、批量解析、抖音主页多选下载、扫码会话管理等全部功能，无需另行部署前端。
 - **防盗链流式代理**：`/api/v1/proxy` 自动匹配平台 `Referer`，支持 `Range/206` 拖动播放、`HEAD` 探测和附件下载。
 - **安全加固**：SSRF 防护（公网 IP 校验 + 建连锁定防 DNS 重绑定）、受控短链展开、平台 Cookie 按主域隔离、TLS 1.2+ 严格校验、响应体大小上限、可选 API Key 鉴权与按 IP 限流。
@@ -55,7 +55,7 @@ OmniClip（聚影）把 13 个内容平台的解析能力聚合到同一个服�
 | 抖音 | `douyin`（`dy`、`iesdouyin`） | 视频 / 图集 / 实况、原画直链、多码率、播放量统计、评论与评论媒体 | 免登录；评论可用扫码会话 |
 | 抖音主页 | `douyinhome`（`douyin-home`、`dyzy`） | 作者主页作品分页拉取（支持抖音号、主页分享链接、`sec_uid`） | 需扫码会话或 `DOUYIN_COOKIE` |
 | 小红书 / RedNote | `xiaohongshu`（`xhs`、`rednote`） | 视频 / 原图 / 实况、多编码备选流、离线 `initial_state` 直解、评论与评论媒体 | 免登录；可选扫码会话 |
-| 哔哩哔哩 | `bilibili`（`bili`、`b23`） | 视频、分 P 与合集信息（`?p=N`） | 免登录；Cookie 可解锁高码率 |
+| 哔哩哔哩 | `bilibili`（`bili`、`b23`） | 视频、分 P 与合集信息（`?p=N`） | 免登录；扫码会话或 Cookie 可解锁高码率 |
 | 快手 | `kuaishou`（`ks`） | 视频 / 图集 | 免登录 |
 | 微博 | `weibo`（`wb`） | 视频（4K~360P 多画质）/ 图文 / 实况 | 免登录（自动访客握手） |
 | 今日头条 | `toutiao` | 视频 / 微头条图集 | 免登录 |
@@ -117,7 +117,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | 单作品解析 | 自动识别平台；视频多码率切换、图集全屏预览与批量下载、实况大图播放、音乐歌词同步、评论区媒体；高级参数按「评论提取 / 画质与格式 / 平台专属」分组 |
 | 批量解析 | 粘贴混排文本，先预提取去重并勾选，再分批并发解析；支持导出 JSON、复制全部直链 |
 | 抖音主页 | 输入抖音号、主页链接或 `sec_uid` 分页拉取作品；支持勾选、Shift 连选、全选后批量下载或复制直链 |
-| 扫码会话 | 抖音、小红书扫码登录，查看与清除持久化会话 |
+| 扫码会话 | 抖音、小红书、哔哩哔哩扫码登录，查看与清除持久化会话 |
 | 密钥与凭证 | 配置 API Key 与临时平台 Cookie（仅存于当前标签页） |
 
 支持深色 / 浅色主题，可用 `/ui?tab=batch`、`?tab=douyinhome`、`?tab=auth` 直接打开对应模块。
@@ -151,19 +151,20 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | --- | --- | --- |
 | `DOUYIN_COOKIE` | 抖音 / 抖音主页 | 主页拉取与评论提取的备用登录态（优先级：请求 Cookie > 扫码会话 > 此变量） |
 | `XIAOHONGSHU_COOKIE` / `REDNOTE_COOKIE` | 小红书 / RedNote | 两个域名的 Cookie 严格隔离 |
-| `BILIBILI_COOKIE` | 哔哩哔哩 | 含 `SESSDATA` 时解锁 1080P+ |
+| `BILIBILI_COOKIE` | 哔哩哔哩 | 含 `SESSDATA` 时解锁 1080P+（优先级：请求 Cookie > 扫码会话 > 此变量） |
 | `NETEASE_COOKIE` | 网易云音乐 | 含 `MUSIC_U` 时解锁无损 / Hi-Res / 母带 |
 | `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` | 豆包 | 直接视频分享二选一；对话分享无需配置 |
 | `WEIBO_COOKIE`、`KUAISHOU_COOKIE`、`TOUTIAO_COOKIE`、`JIMENG_COOKIE` | 对应平台 | 可选备用 Cookie |
 
 ### 扫码登录与浏览器
 
-扫码登录通过标准库实现的 CDP 客户端驱动本机浏览器，不需要 Node.js 或 Playwright；普通单作品解析不会启动浏览器。
+抖音与小红书扫码登录通过标准库实现的 CDP 客户端驱动本机浏览器，不需要 Node.js 或 Playwright；哔哩哔哩直连原生官方接口并用纯标准库生成二维码，无需浏览器。普通单作品解析不会启动浏览器。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `DOUYIN_SESSION_DIR` | `<UserConfigDir>/omniclip/douyin` | 抖音会话保存目录（目录 `0700`、文件 `0600`） |
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | 小红书会话保存目录 |
+| `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩会话保存目录（原生接口，无需浏览器） |
 | `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | 自动探测 | 指定浏览器可执行文件路径 |
 | `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | 浏览器代理：`direct`、`system` 或代理 URL |
 

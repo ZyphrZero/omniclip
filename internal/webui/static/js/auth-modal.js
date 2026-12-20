@@ -1,4 +1,4 @@
-// Douyin & Xiaohongshu/RedNote Web QR-Code login and persisted session manager (/api/v1/auth/{platform}/*).
+// Douyin, Xiaohongshu/RedNote & Bilibili Web QR-Code login and persisted session manager (/api/v1/auth/{platform}/*).
 
 import { apiRequest, buildAuthImageUrl } from "./api.js";
 import { showToast } from "./platforms.js";
@@ -9,6 +9,8 @@ export function initAuthController() {
   const platforms = {
     douyin: {
       name: "抖音",
+      appName: "抖音 App",
+      usesBrowser: true,
       badgeEl: document.getElementById("dySessionBadge"),
       bodyEl: document.getElementById("dySessionBody"),
       qrStageEl: document.getElementById("dyQRStage"),
@@ -24,6 +26,8 @@ export function initAuthController() {
     },
     xiaohongshu: {
       name: "小红书 / RedNote",
+      appName: "小红书 App",
+      usesBrowser: true,
       badgeEl: document.getElementById("xhsSessionBadge"),
       bodyEl: document.getElementById("xhsSessionBody"),
       qrStageEl: document.getElementById("xhsQRStage"),
@@ -33,6 +37,23 @@ export function initAuthController() {
       createBtn: document.getElementById("btnXhsCreateQR"),
       logoutBtn: document.getElementById("btnXhsLogout"),
       siteSelect: document.getElementById("xhsAuthSite"),
+      pollTimer: null,
+      activeSessionId: "",
+      loggedIn: false,
+    },
+    bilibili: {
+      name: "哔哩哔哩",
+      appName: "哔哩哔哩 App",
+      usesBrowser: false,
+      badgeEl: document.getElementById("biliSessionBadge"),
+      bodyEl: document.getElementById("biliSessionBody"),
+      qrStageEl: document.getElementById("biliQRStage"),
+      qrImgEl: document.getElementById("biliQRImg"),
+      qrOverlayEl: document.getElementById("biliQROverlay"),
+      qrStatusEl: document.getElementById("biliQRStatusText"),
+      createBtn: document.getElementById("btnBiliCreateQR"),
+      logoutBtn: document.getElementById("btnBiliLogout"),
+      siteSelect: null,
       pollTimer: null,
       activeSessionId: "",
       loggedIn: false,
@@ -52,12 +73,13 @@ export function initAuthController() {
   }
 
   function stopAllPolling() {
-    stopPolling("douyin");
-    stopPolling("xiaohongshu");
+    for (const key of Object.keys(platforms)) {
+      stopPolling(key);
+    }
   }
 
   function syncGlobalIndicators() {
-    const anyLoggedIn = platforms.douyin.loggedIn || platforms.xiaohongshu.loggedIn;
+    const anyLoggedIn = Object.values(platforms).some((st) => st.loggedIn);
     if (navAuthDot) {
       navAuthDot.hidden = !anyLoggedIn;
     }
@@ -101,7 +123,7 @@ export function initAuthController() {
     if (loggedIn) {
       st.badgeEl.className = "badge badge-success";
       st.badgeEl.textContent = "已登录";
-    } else if (info?.browser_available === false) {
+    } else if (st.usesBrowser && info?.browser_available === false) {
       st.badgeEl.className = "badge badge-warn";
       st.badgeEl.textContent = "未检测到本地浏览器";
     } else {
@@ -128,11 +150,15 @@ export function initAuthController() {
       lines.push(`更新时间：${info.updated_at}${info.persisted ? " · 本地加密权限持久化" : ""}`);
     }
     if (!loggedIn) {
-      lines.push(
-        info?.browser_available === false
-          ? "提示：未在服务端本机检测到 Chrome / Edge / Chromium 可执行文件，无法发起本地 CDP 扫码，请使用环境变量或请求 Cookie。"
-          : "当前暂无生效扫码会话，点击下方按钮即可呼出登录二维码。"
-      );
+      if (!st.usesBrowser) {
+        lines.push("当前暂无生效扫码会话，原生官方接口无需本地浏览器，点击下方按钮即可生成登录二维码。");
+      } else {
+        lines.push(
+          info?.browser_available === false
+            ? "提示：未在服务端本机检测到 Chrome / Edge / Chromium 可执行文件，无法发起本地 CDP 扫码，请使用环境变量或请求 Cookie。"
+            : "当前暂无生效扫码会话，点击下方按钮即可呼出登录二维码。"
+        );
+      }
     }
 
     for (const text of lines) {
@@ -161,7 +187,7 @@ export function initAuthController() {
   }
 
   async function refreshAllSessions() {
-    await Promise.all([refreshSession("douyin"), refreshSession("xiaohongshu")]);
+    await Promise.all(Object.keys(platforms).map((key) => refreshSession(key)));
   }
 
   async function startQRFlow(key) {
@@ -172,7 +198,9 @@ export function initAuthController() {
     st.createBtn.disabled = true;
     st.qrOverlayEl.hidden = true;
     st.qrStageEl.hidden = false;
-    st.qrStatusEl.textContent = `正在启动本地无头浏览器获取${st.name}二维码，请稍候...`;
+    st.qrStatusEl.textContent = st.usesBrowser
+      ? `正在启动本地无头浏览器获取${st.name}二维码，请稍候...`
+      : `正在向${st.name}官方接口申请登录二维码，请稍候...`;
     st.qrImgEl.removeAttribute("src");
 
     const body = {};
@@ -201,7 +229,7 @@ export function initAuthController() {
         st.qrImgEl.src = buildAuthImageUrl(key, d.session_id);
       }
 
-      st.qrStatusEl.textContent = `请使用${st.name}手机 App 扫码（有效期 ${d.expires_in || 60} 秒）`;
+      st.qrStatusEl.textContent = `请使用${st.appName}扫码（有效期 ${d.expires_in || 60} 秒）`;
 
       st.pollTimer = setInterval(() => pollQRStatus(key), POLL_INTERVAL_MS);
     } catch (err) {
@@ -288,10 +316,10 @@ export function initAuthController() {
     }
   }
 
-  platforms.douyin.createBtn?.addEventListener("click", () => startQRFlow("douyin"));
-  platforms.douyin.logoutBtn?.addEventListener("click", () => logoutPlatform("douyin"));
-  platforms.xiaohongshu.createBtn?.addEventListener("click", () => startQRFlow("xiaohongshu"));
-  platforms.xiaohongshu.logoutBtn?.addEventListener("click", () => logoutPlatform("xiaohongshu"));
+  for (const [key, st] of Object.entries(platforms)) {
+    st.createBtn?.addEventListener("click", () => startQRFlow(key));
+    st.logoutBtn?.addEventListener("click", () => logoutPlatform(key));
+  }
   btnRefreshAll?.addEventListener("click", refreshAllSessions);
 
   document.addEventListener("visibilitychange", () => {

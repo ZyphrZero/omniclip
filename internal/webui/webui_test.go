@@ -13,15 +13,15 @@ func TestEmbeddedAssetsIntegrityAndMIMETypes(t *testing.T) {
 		wantCT  string
 		needle  string
 	}{
-		{"index.html", "text/html; charset=utf-8", "OmniClip"},
+		{"index.html", "text/html; charset=utf-8", `data-auth-platform="bilibili"`},
 		{"favicon.svg", "image/svg+xml", "<svg"},
-		{"css/styles.css", "text/css; charset=utf-8", "--bg-canvas"},
+		{"css/styles.css", "text/css; charset=utf-8", ".plat-bilibili"},
 		{"js/app.js", "text/javascript; charset=utf-8", "bootstrapServerMetadata"},
 		{"js/api.js", "text/javascript; charset=utf-8", "buildProxyUrl"},
 		{"js/platforms.js", "text/javascript; charset=utf-8", "PLATFORM_META"},
 		{"js/media-renderer.js", "text/javascript; charset=utf-8", "renderMediaResultCard"},
 		{"js/batch-home.js", "text/javascript; charset=utf-8", "initBatchAndHomeControllers"},
-		{"js/auth-modal.js", "text/javascript; charset=utf-8", "initAuthController"},
+		{"js/auth-modal.js", "text/javascript; charset=utf-8", "btnBiliCreateQR"},
 		{"js/json-viewer.js", "text/javascript; charset=utf-8", "createJsonViewerElement"},
 	}
 

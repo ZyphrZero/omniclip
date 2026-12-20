@@ -1652,3 +1652,223 @@ func TestDefaultRegistryDouyinHomeSharesQRSessionStoreAndLogout(t *testing.T) {
 		t.Fatalf("expected 0 additional upstream calls after logout, got %d", homeCalls.Load())
 	}
 }
+
+func TestDefaultRegistryBilibiliQRAuthRoutesAndParseReuseEndToEnd(t *testing.T) {
+	t.Setenv("BILIBILI_SESSION_DIR", "/tmp/bili_sess_test")
+	cfg := ConfigFromEnv()
+	if cfg.BilibiliSessionDir != "/tmp/bili_sess_test" {
+		t.Fatalf("ConfigFromEnv().BilibiliSessionDir = %q, want /tmp/bili_sess_test", cfg.BilibiliSessionDir)
+	}
+	t.Setenv("BILIBILI_SESSION_DIR", "")
+	t.Setenv("BILIBILI_COOKIE", "")
+
+	const (
+		biliQRKey    = "srv_e2e_secret_bili_qr_key_001"
+		biliSessData = "990011%2C1893456000%2Ce2e_secret%2A11"
+	)
+	var (
+		pollStep   atomic.Int32
+		lastViewCk atomic.Value
+		lastPlayQN atomic.Value
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/generate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"url":        "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=" + biliQRKey + "&from=",
+					"qrcode_key": biliQRKey,
+				},
+			})
+
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/poll":
+			switch pollStep.Load() {
+			case 0:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"code": 86101, "message": "未扫码"}})
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"code": 86090, "message": "已扫码未确认"}})
+			default:
+				http.SetCookie(w, &http.Cookie{
+					Name: "SESSDATA", Value: biliSessData, Domain: ".bilibili.com", Path: "/",
+					MaxAge: 86400 * 30, HttpOnly: true, Secure: true,
+				})
+				http.SetCookie(w, &http.Cookie{
+					Name: "bili_jct", Value: "e2e_jct", Domain: ".bilibili.com", Path: "/",
+					MaxAge: 86400 * 30,
+				})
+				http.SetCookie(w, &http.Cookie{
+					Name: "DedeUserID", Value: "990011", Domain: ".bilibili.com", Path: "/",
+					MaxAge: 86400 * 30,
+				})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"code":          0,
+						"refresh_token": "e2e_refresh_secret",
+						"url":           "https://passport.biligame.com/x/passport-login/web/crossDomain?gourl=https%3A%2F%2Fwww.bilibili.com",
+					},
+				})
+			}
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/frontend/finger/spi":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"b_3": "E2E-BUVID3", "b_4": "E2E-BUVID4"},
+			})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/nav":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"isLogin": true, "mid": 990011, "uname": "B站端到端用户", "face": "https://i0.hdslb.com/e2e.jpg"},
+			})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+			lastViewCk.Store(r.Header.Get("Cookie"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"bvid":  "BV1xx411c7mD",
+					"aid":   170001,
+					"title": "B站扫码会话复用测试视频",
+					"pages": []map[string]any{{"cid": 10001, "page": 1, "part": "P1", "duration": 60}},
+				},
+			})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/playurl":
+			lastPlayQN.Store(r.URL.Query().Get("qn"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality": 112,
+					"durl":    []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/e2e_ok.mp4", "length": 60000, "size": 4096}},
+				},
+			})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	// 1. Default hermetic registry (EnableBilibiliQRAuth=false): session returns 200 logged_in=false, qrcode/create returns 500 disabled.
+	disabledSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: NewDefaultRegistry(httpxtest.NewHostRewriteClient(upstream)),
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("disabled server.New failed: %v", err)
+	}
+	dh := disabledSrv.Handler()
+
+	disSessRec := httptest.NewRecorder()
+	dh.ServeHTTP(disSessRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/bilibili/session", nil))
+	if !strings.Contains(disSessRec.Body.String(), `"code":200`) || !strings.Contains(disSessRec.Body.String(), `"logged_in":false`) || !strings.Contains(disSessRec.Body.String(), `"browser_available":true`) {
+		t.Fatalf("unexpected disabled /api/v1/auth/bilibili/session response: %s", disSessRec.Body.String())
+	}
+
+	disCreateRec := httptest.NewRecorder()
+	dh.ServeHTTP(disCreateRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/bili/qrcode/create", nil))
+	if !strings.Contains(disCreateRec.Body.String(), `"code":500`) || !strings.Contains(disCreateRec.Body.String(), "未启用哔哩哔哩扫码登录能力") {
+		t.Fatalf("unexpected disabled /api/v1/auth/bili/qrcode/create response: %s", disCreateRec.Body.String())
+	}
+
+	// 2. Enabled Bilibili QR auth registry: full create -> image -> status -> parse reuse -> logout flow.
+	enabledReg := NewDefaultRegistryWithOptions(httpxtest.NewHostRewriteClient(upstream), RegistryOptions{
+		EnableBilibiliQRAuth: true,
+		BilibiliSessionDir:   t.TempDir(),
+	})
+	enabledSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: enabledReg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("enabled server.New failed: %v", err)
+	}
+	defer func() { _ = enabledSrv.Close() }()
+	eh := enabledSrv.Handler()
+
+	// Create QR via alias `bili`.
+	createRec := httptest.NewRecorder()
+	eh.ServeHTTP(createRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/bili/qrcode/create", nil))
+	if !strings.Contains(createRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("missing Cache-Control: no-store on bilibili qrcode/create")
+	}
+	var createEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			SessionID string `json:"session_id"`
+			Site      string `json:"site"`
+			QRImage   string `json:"qr_image"`
+			ImageURL  string `json:"image_url"`
+			ExpiresIn int    `json:"expires_in"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createEnv); err != nil || createEnv.Code != 200 || !strings.HasPrefix(createEnv.Data.SessionID, "bili_qr_") {
+		t.Fatalf("unexpected bilibili qrcode/create response: %s", createRec.Body.String())
+	}
+	if strings.Contains(createRec.Body.String(), biliQRKey) {
+		t.Fatalf("qrcode/create response leaked raw qrcode_key")
+	}
+
+	// Fetch PNG image stream.
+	imgRec := httptest.NewRecorder()
+	eh.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, createEnv.Data.ImageURL, nil))
+	if imgRec.Code != http.StatusOK || imgRec.Header().Get("Content-Type") != "image/png" || !strings.HasPrefix(imgRec.Body.String(), "\x89PNG\r\n\x1a\n") {
+		t.Fatalf("unexpected bilibili qrcode/image: status=%d ct=%q len=%d", imgRec.Code, imgRec.Header().Get("Content-Type"), imgRec.Body.Len())
+	}
+
+	// Poll scanned via alias `b23` -> verify top-level msg hydration via StatusMessage().
+	pollStep.Store(1)
+	scanRec := httptest.NewRecorder()
+	eh.ServeHTTP(scanRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/b23/qrcode/status?session_id="+url.QueryEscape(createEnv.Data.SessionID), nil))
+	if !strings.Contains(scanRec.Body.String(), `"status":"scanned"`) || !strings.Contains(scanRec.Body.String(), `"msg":"已扫码，请在手机哔哩哔哩 App 中点击确认登录"`) {
+		t.Fatalf("unexpected bilibili scanned status response: %s", scanRec.Body.String())
+	}
+
+	// Poll confirmed -> verify session hydration & strict secret redaction.
+	pollStep.Store(2)
+	confRec := httptest.NewRecorder()
+	eh.ServeHTTP(confRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/bilibili/qrcode/status?session_id="+url.QueryEscape(createEnv.Data.SessionID), nil))
+	confBody := confRec.Body.String()
+	if !strings.Contains(confBody, `"status":"confirmed"`) || !strings.Contains(confBody, `"logged_in":true`) || !strings.Contains(confBody, `"nickname":"B站端到端用户"`) {
+		t.Fatalf("unexpected bilibili confirmed response: %s", confBody)
+	}
+	for _, secret := range []string{biliQRKey, biliSessData, "e2e_jct", "e2e_refresh_secret"} {
+		if strings.Contains(confBody, secret) {
+			t.Fatalf("confirmed response leaked secret %q: %s", secret, confBody)
+		}
+	}
+
+	// Parse a Bilibili video -> automatically reuses persisted QR session (SESSDATA + qn=112).
+	parseRec := httptest.NewRecorder()
+	eh.ServeHTTP(parseRec, httptest.NewRequest(http.MethodGet, "/api/v1/parse/bilibili?url="+url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD"), nil))
+	if !strings.Contains(parseRec.Body.String(), `"code":200`) {
+		t.Fatalf("bilibili parse with QR session failed: %s", parseRec.Body.String())
+	}
+	if ck, _ := lastViewCk.Load().(string); !strings.Contains(ck, "SESSDATA="+biliSessData) {
+		t.Fatalf("expected bilibili parse to reuse QR SESSDATA, got Cookie=%q", ck)
+	}
+	if qn, _ := lastPlayQN.Load().(string); qn != "112" {
+		t.Fatalf("expected bilibili parse with QR session to request qn=112, got %q", qn)
+	}
+
+	// Logout clears session -> subsequent parse reverts to anonymous qn=80.
+	logoutRec := httptest.NewRecorder()
+	eh.ServeHTTP(logoutRec, httptest.NewRequest(http.MethodDelete, "/api/v1/auth/bilibili/logout", nil))
+	if !strings.Contains(logoutRec.Body.String(), `"code":200`) || !strings.Contains(logoutRec.Body.String(), `"logged_in":false`) {
+		t.Fatalf("unexpected bilibili logout response: %s", logoutRec.Body.String())
+	}
+	afterLogoutParse := httptest.NewRecorder()
+	eh.ServeHTTP(afterLogoutParse, httptest.NewRequest(http.MethodGet, "/api/v1/parse/bilibili?url="+url.QueryEscape("https://www.bilibili.com/video/BV1xx411c7mD"), nil))
+	if ck, _ := lastViewCk.Load().(string); strings.Contains(ck, "SESSDATA=") {
+		t.Fatalf("expected SESSDATA cleared after logout, got Cookie=%q", ck)
+	}
+	if qn, _ := lastPlayQN.Load().(string); qn != "80" {
+		t.Fatalf("expected qn=80 after logout, got %q", qn)
+	}
+}

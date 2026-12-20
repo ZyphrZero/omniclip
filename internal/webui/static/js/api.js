@@ -90,6 +90,9 @@ export function buildProxyUrl(targetUrl, options = {}) {
   if (!isSafeHttpUrl(targetUrl)) return "";
   const params = new URLSearchParams();
   params.set("proxyurl", encodeBase64UrlUTF8(targetUrl.trim()));
+  if (isSafeHttpUrl(options.audioUrl)) {
+    params.set("audioproxyurl", encodeBase64UrlUTF8(options.audioUrl.trim()));
+  }
   if (options.platform && options.platform !== "auto") {
     params.set("type", options.platform);
   } else {

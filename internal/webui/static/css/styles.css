@@ -2850,7 +2850,7 @@ code {
 
 .auth-cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
   gap: 18px;
 }
 
@@ -2876,6 +2876,10 @@ code {
 
 .auth-card[data-auth-platform="xiaohongshu"]::before {
   background: linear-gradient(90deg, #ff2442, #fb7185);
+}
+
+.auth-card[data-auth-platform="bilibili"]::before {
+  background: linear-gradient(90deg, #fb7299, #00aeec);
 }
 
 .auth-card-head {
@@ -2923,6 +2927,10 @@ code {
 
 .plat-xhs {
   background: linear-gradient(135deg, #ff2442, #f43f5e);
+}
+
+.plat-bilibili {
+  background: linear-gradient(135deg, #fb7299, #00aeec);
 }
 
 .xhs-site-row {

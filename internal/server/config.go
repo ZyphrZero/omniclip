@@ -49,6 +49,8 @@ type Config struct {
 	DouyinBrowserBin string
 	// DouyinBrowserProxy controls headless Chrome proxy mode for Douyin: ""/"direct" (default: --no-proxy-server), "system", or explicit proxy URL (env: DOUYIN_BROWSER_PROXY).
 	DouyinBrowserProxy string
+	// BilibiliSessionDir overrides the restricted local directory for persisted Bilibili Web sessions (env: BILIBILI_SESSION_DIR).
+	BilibiliSessionDir string
 }
 
 // ConfigFromEnv loads server configuration from environment variables with production-safe defaults.
@@ -107,6 +109,7 @@ func ConfigFromEnv() Config {
 		DouyinSessionDir:     strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR")),
 		DouyinBrowserBin:     strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
 		DouyinBrowserProxy:   strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
+		BilibiliSessionDir:   strings.TrimSpace(os.Getenv("BILIBILI_SESSION_DIR")),
 	}
 }
 

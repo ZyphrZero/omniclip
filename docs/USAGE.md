@@ -118,7 +118,7 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 | 环境变量 | 适用平台 | 是否必填 | 用途说明 |
 | --- | --- | :---: | --- |
 | `DOUYIN_COOKIE` | `douyinhome` / `douyin`（可选） | 主页需登录态（可复用扫码会话）/ 单作品免填 | 抖音主页作品 feed 批量拉取与单作品 `include_comments=1` 的备用登录 Cookie；两者均按 `请求 Cookie > 抖音 Web 扫码持久化会话 > DOUYIN_COOKIE` 优先级自动选用；单作品未开评论时 100% 免 Cookie / 免浏览器 |
-| `BILIBILI_COOKIE` | `bilibili` | 可选 | 填入含 `SESSDATA` 的 Cookie 可解锁 1080P+/高码率视频流（不填自动走免登录 `buvid3` 流程） |
+| `BILIBILI_COOKIE` | `bilibili` | 可选 | 填入含 `SESSDATA` 的备用 Cookie 可通过 WBI 签名 DASH 解锁 1080P / 1080P+ / 1080P60 / 4K 高画质视频流与配套音频流（优先级：`请求 Cookie > B站 Web 扫码持久化会话 > BILIBILI_COOKIE`；未登录时走免登录 720P MP4 流程，亦支持 `format=mp4` / `codec=h264|h265|av1`；代理下载自动无损混流为完整有声 MP4） |
 | `NETEASE_COOKIE` | `netease` | 可选 | 填入含 `MUSIC_U` 的 Cookie 可解锁无损 `lossless` / `hires` / `jymaster` 高音质 |
 | `WEIBO_COOKIE` | `weibo` | 可选 | 微博自定义 Cookie（不填自动执行新浪 Visitor 访客握手获取临时凭证） |
 | `KUAISHOU_COOKIE` | `kuaishou` | 可选 | 快手高风控场景备用 Cookie |
@@ -129,9 +129,9 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 | `DOUBAO_TOKEN_SUPPLEMENT` | `doubao` | 对话免填 / 视频分享二选一 | 豆包 `x-tt-token-supplement` 凭证值（等价于 `DOUBAO_COOKIE`，单次请求也可通过请求头 `X-Tt-Token-Supplement` 传入） |
 | `JIMENG_COOKIE` | `jimeng` | 可选 | 即梦 AI 备用 Cookie |
 
-### 3. Web 扫码登录与无头浏览器配置（抖音 / 小红书）
+### 3. Web 扫码登录与无头浏览器配置（抖音 / 小红书 / 哔哩哔哩）
 
-> **零额外依赖**：Web 扫码登录与抖音评论拉取通过纯 Go 标准库 RFC 6455 本地回环 CDP 客户端驱动本机已安装的 Chrome / Chromium / Edge，无需 Node.js、Playwright 或第三方 SDK。默认单作品解析**不启动浏览器**；持久化会话文件以 `0700` 目录 + `0600` 原子替换保存在用户配置目录（绝不写入代码仓库，且 API 响应与日志永不暴露原始 Cookie 值）。
+> **零额外依赖**：抖音与小红书 Web 扫码登录通过纯 Go 标准库 RFC 6455 本地回环 CDP 客户端驱动本机已安装的 Chrome / Chromium / Edge；**哔哩哔哩直接对接官方原生 Passport 二维码接口并由纯 Go 标准库渲染 PNG，无需本机浏览器即可使用**。默认单作品解析**不启动浏览器**；持久化会话文件均以 `0700` 目录 + `0600` 原子替换保存在用户配置目录（绝不写入代码仓库，且 API 响应与日志永不暴露原始 Cookie 值）。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -141,6 +141,7 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | 小红书 Web 扫码登录会话本地持久化目录 |
 | `XHS_BROWSER_BIN` | 自动探测本机 Chrome / Chromium / Edge | 指定小红书扫码登录与登录态评论抓取使用的浏览器可执行文件路径 |
 | `XHS_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 小红书无头浏览器代理模式：`""`/`direct`、`system` 或显式代理 URL |
+| `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩 Web 扫码登录会话（`web_session.json`）本地持久化目录（原生官方接口，无需配置浏览器） |
 
 ---
 
@@ -257,9 +258,9 @@ curl -H "Range: bytes=0-1048575" -o part.mp4 \
 curl -OJ "http://127.0.0.1:8080/api/v1/proxy?proxyurl=aHR0cHM6Ly9mLnZpZGVvLndlaWJvY2RuLmNvbS94eHgu...&type=weibo&dl=1"
 ```
 
-### 4. Web 扫码登录与持久化会话管理（抖音 `douyin`/`dy`/`iesdouyin` & 小红书 `xiaohongshu`/`xhs`/`xhsjx`/`rednote`）
+### 4. Web 扫码登录与持久化会话管理（抖音 `douyin`/`dy`/`iesdouyin`、小红书 `xiaohongshu`/`xhs`/`xhsjx`/`rednote` & 哔哩哔哩 `bilibili`/`bili`/`b23`/`bili2233`）
 
-所有 `/api/v1/auth/{platform}/*` 端点均自动添加 `Cache-Control: no-store` 头，并遵循全局 `X-API-Key` 鉴权与 IP 限流规则；此外，`/qrcode/create` 在开启限流时额外受独立 per-IP 防滥用限流（`0.2 RPS / Burst 3`）保护，且未配置 `API_KEY` 时所有 `/api/v1/auth/*` 端点**不下发** `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拒绝携带 `Sec-Fetch-Site: cross-site` 的跨站请求。以下以抖音（`/api/v1/auth/douyin/*`，亦可使用别名 `/api/v1/auth/dy/*`、`/api/v1/auth/iesdouyin/*`）为例：
+所有 `/api/v1/auth/{platform}/*` 端点均自动添加 `Cache-Control: no-store` 头，并遵循全局 `X-API-Key` 鉴权与 IP 限流规则；此外，`/qrcode/create` 在开启限流时额外受独立 per-IP 防滥用限流（`0.2 RPS / Burst 3`）保护，且未配置 `API_KEY` 时所有 `/api/v1/auth/*` 端点**不下发** `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拒绝携带 `Sec-Fetch-Site: cross-site` 的跨站请求。其中哔哩哔哩（`/api/v1/auth/bilibili/*`，别名 `bili`/`b23`/`bili2233`）走原生官方 Passport HTTP 接口并由纯标准库生成标准 QR PNG，**无需本机浏览器**，默认有效期 `180` 秒，登录成功后自动持久化至 `BILIBILI_SESSION_DIR/web_session.json` 并复用于 B 站高画质解析。以下以抖音（`/api/v1/auth/douyin/*`，亦可使用别名 `/api/v1/auth/dy/*`、`/api/v1/auth/iesdouyin/*`）为例：
 
 1. **创建扫码会话并获取二维码（`GET|POST /api/v1/auth/douyin/qrcode/create`）**：
    ```bash

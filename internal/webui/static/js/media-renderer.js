@@ -470,9 +470,10 @@ export function renderMediaResultCard(media, options = {}) {
     card.appendChild(buildImageGallerySection(media.images, platform));
   }
 
-  // 5. Background Music Strip (for video / image / live works carrying BGM)
+  // 5. Background Music / DASH Companion Audio Strip
   if (!isMusicWork && media.music && isSafeHttpUrl(media.music.url)) {
-    card.appendChild(buildBgmStrip(media.music, platform));
+    const isDashAudio = extra.stream_mode === "dash";
+    card.appendChild(buildBgmStrip(media.music, platform, isDashAudio));
   }
 
   // 6. Comments & Comment Media Section (`extra.comments`, `extra.comment_status`, `extra.media_items`)
@@ -500,6 +501,67 @@ function buildVideoSection(media, extra, platform, options) {
   videoEl.src = buildProxyUrl(media.url, { platform, mediaType: "video" });
   playerBox.appendChild(videoEl);
 
+  // When Bilibili returns separated DASH video + audio tracks (1080P / 1080P+ / 4K),
+  // synchronize a hidden companion <audio> track with <video> and mux both streams on download.
+  const dashAudioUrl =
+    extra.stream_mode === "dash"
+      ? (Array.isArray(extra.dash_audio) && isSafeHttpUrl(extra.dash_audio[0]?.url)
+          ? extra.dash_audio[0].url
+          : isSafeHttpUrl(media?.music?.url)
+            ? media.music.url
+            : "")
+      : "";
+
+  let dashAudioEl = null;
+  if (dashAudioUrl) {
+    dashAudioEl = document.createElement("audio");
+    dashAudioEl.preload = "auto";
+    dashAudioEl.hidden = true;
+    dashAudioEl.src = buildProxyUrl(dashAudioUrl, { platform, mediaType: "audio" });
+    playerBox.appendChild(dashAudioEl);
+
+    const syncAudioClock = (force = false) => {
+      if (!dashAudioEl || Number.isNaN(videoEl.currentTime)) return;
+      if (force || Math.abs((dashAudioEl.currentTime || 0) - videoEl.currentTime) > 0.25) {
+        try {
+          dashAudioEl.currentTime = videoEl.currentTime;
+        } catch {
+          // ignore before audio metadata loads
+        }
+      }
+    };
+
+    videoEl.addEventListener("play", () => {
+      syncAudioClock(true);
+      dashAudioEl.playbackRate = videoEl.playbackRate || 1;
+      dashAudioEl.volume = videoEl.volume;
+      dashAudioEl.muted = videoEl.muted;
+      dashAudioEl.play().catch(() => {});
+    });
+    videoEl.addEventListener("pause", () => dashAudioEl.pause());
+    videoEl.addEventListener("waiting", () => dashAudioEl.pause());
+    videoEl.addEventListener("playing", () => {
+      syncAudioClock(true);
+      if (!videoEl.paused) dashAudioEl.play().catch(() => {});
+    });
+    videoEl.addEventListener("seeking", () => syncAudioClock(true));
+    videoEl.addEventListener("seeked", () => {
+      syncAudioClock(true);
+      if (!videoEl.paused) dashAudioEl.play().catch(() => {});
+    });
+    videoEl.addEventListener("ratechange", () => {
+      dashAudioEl.playbackRate = videoEl.playbackRate || 1;
+    });
+    videoEl.addEventListener("volumechange", () => {
+      dashAudioEl.volume = videoEl.volume;
+      dashAudioEl.muted = videoEl.muted;
+    });
+    videoEl.addEventListener("timeupdate", () => {
+      if (!videoEl.paused) syncAudioClock(false);
+    });
+    videoEl.addEventListener("ended", () => dashAudioEl.pause());
+  }
+
   const sidePanel = document.createElement("div");
   sidePanel.className = "stream-side-panel";
 
@@ -523,7 +585,17 @@ function buildVideoSection(media, extra, platform, options) {
     });
   };
 
-  pushStream({ url: media.url, label: media.quality || "主视频直链 (推荐)" }, true);
+  const primaryBackup = Array.isArray(media.video_backup)
+    ? media.video_backup.find((bk) => bk && bk.url === media.url)
+    : null;
+  pushStream(
+    {
+      ...primaryBackup,
+      url: media.url,
+      label: primaryBackup?.label || media.quality || "主视频直链 (推荐)",
+    },
+    true
+  );
   if (Array.isArray(media.video_backup)) {
     for (const bk of media.video_backup) {
       pushStream(bk, false);
@@ -547,7 +619,7 @@ function buildVideoSection(media, extra, platform, options) {
   const btnProxyDl = document.createElement("a");
   btnProxyDl.className = "btn btn-primary";
   btnProxyDl.download = "";
-  btnProxyDl.textContent = "下载当前画质无水印视频";
+  btnProxyDl.textContent = dashAudioUrl ? "下载当前画质完整有声 MP4" : "下载当前画质无水印视频";
 
   const rowSecondary = document.createElement("div");
   rowSecondary.className = "download-actions-row";
@@ -577,6 +649,7 @@ function buildVideoSection(media, extra, platform, options) {
     btnProxyDl.href = buildProxyUrl(activeUrl, {
       platform,
       mediaType: "video",
+      audioUrl: dashAudioUrl || undefined,
       download: true,
     });
   };
@@ -630,6 +703,7 @@ function buildVideoSection(media, extra, platform, options) {
         btn.classList.add("is-active");
         const prevTime = videoEl.currentTime || 0;
         const wasPaused = videoEl.paused;
+        if (dashAudioEl) dashAudioEl.pause();
         videoEl.src = buildProxyUrl(st.url, { platform, mediaType: "video" });
         videoEl.addEventListener(
           "loadedmetadata",
@@ -670,7 +744,7 @@ function buildVideoSection(media, extra, platform, options) {
       const epBtn = document.createElement("button");
       epBtn.type = "button";
       epBtn.className = `ep-btn${pNum === currentPage ? " is-active" : ""}`;
-      epBtn.textContent = `P${pNum} ${pg.part || ""}`.trim();
+      epBtn.textContent = `P${pNum} ${pg.title || pg.part || ""}`.trim();
       epBtn.title = epBtn.textContent;
       epBtn.addEventListener("click", () => {
         options.onReparseWithParams({ p: String(pNum) });
@@ -1088,7 +1162,7 @@ function buildLivePhotoSection(liveList, platform) {
   return wrap;
 }
 
-function buildBgmStrip(music, platform) {
+function buildBgmStrip(music, platform, isDashAudio = false) {
   const bar = document.createElement("div");
   bar.className = "bgm-bar";
 
@@ -1096,10 +1170,10 @@ function buildBgmStrip(music, platform) {
   info.className = "bgm-info";
   const label = document.createElement("span");
   label.className = "badge badge-neutral";
-  label.textContent = "原声配乐";
+  label.textContent = isDashAudio ? "DASH 音频轨" : "原声配乐";
 
   const name = document.createElement("span");
-  name.textContent = [music.title, music.author].filter(Boolean).join(" - ") || "作品背景音频";
+  name.textContent = [music.title, music.author].filter(Boolean).join(" - ") || (isDashAudio ? "配套独立音频流" : "作品背景音频");
   info.append(label, name);
 
   const controls = document.createElement("div");
@@ -1115,7 +1189,7 @@ function buildBgmStrip(music, platform) {
   dl.className = "btn btn-subtle btn-xs";
   dl.href = buildProxyUrl(music.url, { platform, mediaType: "audio", download: true });
   dl.download = "";
-  dl.textContent = "下载配乐";
+  dl.textContent = isDashAudio ? "下载纯音频" : "下载配乐";
 
   controls.append(audio, dl);
   bar.append(info, controls);

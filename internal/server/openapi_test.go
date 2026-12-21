@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/ZyphrZero/omniclip/docs"
+	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
 )
 
 func TestOpenAPISpecEndpoints(t *testing.T) {
@@ -56,6 +58,26 @@ func TestOpenAPISpecEndpoints(t *testing.T) {
 		if !strings.Contains(rootRec.Body.String(), `"`+wantEp+`"`) {
 			t.Errorf("GET / endpoints missing %q: %s", wantEp, rootRec.Body.String())
 		}
+	}
+
+	// HEAD / returns 200 with empty body; POST / returns 405 with Allow: GET, HEAD.
+	headRootReq := httptest.NewRequest(http.MethodHead, "/", nil)
+	headRootReq.Header.Set("X-API-Key", "test-openapi-secret")
+	headRootRec := httptest.NewRecorder()
+	h.ServeHTTP(headRootRec, headRootReq)
+	if headRootRec.Code != http.StatusOK || headRootRec.Body.Len() != 0 {
+		t.Fatalf("HEAD / status = %d bodyLen = %d, want 200 & 0", headRootRec.Code, headRootRec.Body.Len())
+	}
+
+	postRootReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}"))
+	postRootReq.Header.Set("X-API-Key", "test-openapi-secret")
+	postRootRec := httptest.NewRecorder()
+	h.ServeHTTP(postRootRec, postRootReq)
+	if postRootRec.Code != http.StatusMethodNotAllowed || postRootRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST / status = %d Allow = %q, want 405 & GET, HEAD", postRootRec.Code, postRootRec.Header().Get("Allow"))
+	}
+	if !strings.Contains(postRootRec.Body.String(), `"code":400`) || !strings.Contains(postRootRec.Body.String(), `"data":[]`) {
+		t.Fatalf("POST / expected 3.0 ErrorResponse data:[], got %s", postRootRec.Body.String())
 	}
 
 	for _, ep := range []string{"/openapi.yaml", "/api/v1/openapi.yaml"} {
@@ -204,7 +226,7 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 	}
 
 	expectedModernMethods := map[string][]string{
-		"/":                                      {"get"},
+		"/":                                      {"get", "head"},
 		"/healthz":                               {"get", "head"},
 		"/openapi.yaml":                          {"get", "head"},
 		"/api/v1/openapi.yaml":                   {"get", "head"},
@@ -386,6 +408,38 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 		t.Errorf("ParsePlatformPath enum mismatch:\n  spec: %v\n  reg:  %v", specPlatforms, regPlatforms)
 	}
 
+	// 3b. Verify AuthPlatformPath enum matches all canonical platforms implementing QRAuthProvider.
+	authPlatParam, _ := params["AuthPlatformPath"].(map[string]any)
+	authPlatSchema, _ := authPlatParam["schema"].(map[string]any)
+	authEnumVals, _ := authPlatSchema["enum"].([]any)
+	var specAuthPlatforms []string
+	for _, ev := range authEnumVals {
+		if s, ok := ev.(string); ok {
+			specAuthPlatforms = append(specAuthPlatforms, s)
+		}
+	}
+	sort.Strings(specAuthPlatforms)
+
+	defaultReg := NewDefaultRegistry(nil)
+	checkSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: 0},
+		Registry: defaultReg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New for QRAuthProvider check failed: %v", err)
+	}
+	var regAuthPlatforms []string
+	for _, info := range defaultReg.List() {
+		if _, authErr := checkSrv.resolveQRAuthProvider(info.Name); authErr == nil {
+			regAuthPlatforms = append(regAuthPlatforms, info.Name)
+		}
+	}
+	sort.Strings(regAuthPlatforms)
+	if strings.Join(specAuthPlatforms, ",") != strings.Join(regAuthPlatforms, ",") {
+		t.Errorf("AuthPlatformPath enum mismatch:\n  spec: %v\n  reg:  %v", specAuthPlatforms, regAuthPlatforms)
+	}
+
 	// 4. Verify all required component schemas and securitySchemes exist.
 	secSchemes, _ := components["securitySchemes"].(map[string]any)
 	for _, ss := range []string{"ApiKeyHeader", "BearerAuth", "ApiKeyQuery"} {
@@ -439,6 +493,19 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 	}
 	for _, parsePath := range []string{"/api/v1/parse", "/api/v1/parse/{platform}"} {
 		pItem, _ := paths[parsePath].(map[string]any)
+		getOp, _ := pItem["get"].(map[string]any)
+		getParams, _ := getOp["parameters"].([]any)
+		hasStreamMode := false
+		for _, rawP := range getParams {
+			pm, _ := rawP.(map[string]any)
+			if pm["$ref"] == "#/components/parameters/ParseStreamModeQuery" {
+				hasStreamMode = true
+				break
+			}
+		}
+		if !hasStreamMode {
+			t.Errorf("GET %s missing ParseStreamModeQuery parameter", parsePath)
+		}
 		for _, m := range []string{"get", "post"} {
 			op, _ := pItem[m].(map[string]any)
 			resps, _ := op["responses"].(map[string]any)
@@ -446,6 +513,126 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 			if ref, _ := r200["$ref"].(string); ref != "#/components/responses/ParseUnifiedResponse" {
 				t.Errorf("%s %s 200 response $ref = %q, want #/components/responses/ParseUnifiedResponse", strings.ToUpper(m), parsePath, ref)
 			}
+		}
+	}
+
+	// 6. Reflection-based Go DTO JSON tag parity against OpenAPI component schemas.
+	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadTask", reflect.TypeFor[bilibili.DownloadTask](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadConfigInfo", reflect.TypeFor[bilibili.DownloadConfigInfo](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadCreateRequest", reflect.TypeFor[bilibili.CreateDownloadRequest](), false)
+	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadExtrasOptions", reflect.TypeFor[bilibili.DownloadExtrasOptions](), false)
+	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadAssetFile", reflect.TypeFor[bilibili.DownloadAssetFile](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadSummary", reflect.TypeFor[bilibili.DownloadSummary](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "AuthSessionInfo", reflect.TypeFor[bilibili.AuthSessionInfo](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "AuthUserSummary", reflect.TypeFor[bilibili.AuthUserSummary](), true)
+
+	// 7. Verify critical schema/parameter parity fixes (ParseFormatQuery, threads.minimum, urls.maxItems, /file 200 anyOf).
+	fmtParam, _ := params["ParseFormatQuery"].(map[string]any)
+	fmtSchema, _ := fmtParam["schema"].(map[string]any)
+	fmtEnums, _ := fmtSchema["enum"].([]any)
+	fmtEnumSet := make(map[string]bool, len(fmtEnums))
+	for _, ev := range fmtEnums {
+		if s, ok := ev.(string); ok {
+			fmtEnumSet[s] = true
+		}
+	}
+	for _, wantFmt := range []string{"auto", "dash", "mp4", "jpg", "original", "png", "webp", "avif"} {
+		if !fmtEnumSet[wantFmt] {
+			t.Errorf("ParseFormatQuery.schema.enum missing %q", wantFmt)
+		}
+	}
+
+	if createSchema, ok := schemas["BilibiliDownloadCreateRequest"].(map[string]any); ok {
+		props, _ := createSchema["properties"].(map[string]any)
+		threadsProp, _ := props["threads"].(map[string]any)
+		if threadsProp["minimum"] != int64(0) {
+			t.Errorf("BilibiliDownloadCreateRequest.properties.threads.minimum = %v, want 0", threadsProp["minimum"])
+		}
+		urlsProp, _ := props["urls"].(map[string]any)
+		if urlsProp["maxItems"] != int64(bilibili.MaxBatchDownloadURLs) {
+			t.Errorf("BilibiliDownloadCreateRequest.properties.urls.maxItems = %v, want %d", urlsProp["maxItems"], bilibili.MaxBatchDownloadURLs)
+		}
+		codecProp, _ := props["codec"].(map[string]any)
+		if codecProp["default"] != "auto" {
+			t.Errorf("BilibiliDownloadCreateRequest.properties.codec.default = %v, want \"auto\"", codecProp["default"])
+		}
+	}
+
+	responsesMap, _ := components["responses"].(map[string]any)
+	if file200, ok := responsesMap["BilibiliDownloadFile200Response"].(map[string]any); ok {
+		contentMap, _ := file200["content"].(map[string]any)
+		jsonMedia, _ := contentMap["application/json"].(map[string]any)
+		jsonSchema, _ := jsonMedia["schema"].(map[string]any)
+		if _, hasAnyOf := jsonSchema["anyOf"]; !hasAnyOf {
+			t.Errorf("BilibiliDownloadFile200Response application/json schema must use anyOf to permit both .info.json/.json assets and ErrorResponse")
+		}
+	}
+}
+
+func assertStructMatchesOpenAPISchema(t *testing.T, schemas map[string]any, schemaName string, typ reflect.Type, checkRequired bool) {
+	t.Helper()
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	rawSchema, ok := schemas[schemaName].(map[string]any)
+	if !ok {
+		t.Errorf("missing OpenAPI schema %q", schemaName)
+		return
+	}
+	props, _ := rawSchema["properties"].(map[string]any)
+
+	var goProps []string
+	var goRequired []string
+	for i := 0; i < typ.NumField(); i++ {
+		f := typ.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		parts := strings.Split(tag, ",")
+		jsonName := parts[0]
+		if jsonName == "" {
+			jsonName = f.Name
+		}
+		goProps = append(goProps, jsonName)
+		hasOmitEmpty := false
+		for _, opt := range parts[1:] {
+			if opt == "omitempty" || opt == "omitzero" {
+				hasOmitEmpty = true
+				break
+			}
+		}
+		if !hasOmitEmpty {
+			goRequired = append(goRequired, jsonName)
+		}
+	}
+	sort.Strings(goProps)
+	sort.Strings(goRequired)
+
+	var specProps []string
+	for k := range props {
+		specProps = append(specProps, k)
+	}
+	sort.Strings(specProps)
+
+	if strings.Join(goProps, ",") != strings.Join(specProps, ",") {
+		t.Errorf("%s properties mismatch vs Go %s:\n  go:   %v\n  spec: %v", schemaName, typ.String(), goProps, specProps)
+	}
+
+	if checkRequired {
+		reqRaw, _ := rawSchema["required"].([]any)
+		var specReq []string
+		for _, rv := range reqRaw {
+			if s, ok := rv.(string); ok {
+				specReq = append(specReq, s)
+			}
+		}
+		sort.Strings(specReq)
+		if strings.Join(goRequired, ",") != strings.Join(specReq, ",") {
+			t.Errorf("%s required fields mismatch vs Go non-omitempty %s:\n  go:   %v\n  spec: %v", schemaName, typ.String(), goRequired, specReq)
 		}
 	}
 }
@@ -838,6 +1025,9 @@ func parseYAMLScalar(s string) (any, error) {
 		inner := s[1 : len(s)-1]
 		return strings.ReplaceAll(inner, "''", "'"), nil
 	}
+	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") {
+		return nil, fmt.Errorf("unsupported inline YAML flow collection %q (use block YAML syntax)", s)
+	}
 	if s == "true" {
 		return true, nil
 	}
@@ -851,4 +1041,26 @@ func parseYAMLScalar(s string) (any, error) {
 		return fv, nil
 	}
 	return s, nil
+}
+
+func TestParseStrictYAMLRejectsNonEmptyFlowCollections(t *testing.T) {
+	for _, invalid := range []string{
+		"items: [a, b]",
+		"obj: {a: 1}",
+		"list:\n  - [1, 2]",
+	} {
+		if _, err := parseStrictYAML(invalid); err == nil {
+			t.Errorf("expected parseStrictYAML(%q) to reject non-empty flow collection", invalid)
+		}
+	}
+
+	valid := "empty_arr: []\nempty_map: {}\nquoted_arr: \"[a, b]\"\nquoted_tpl: '{title}'\n"
+	parsed, err := parseStrictYAML(valid)
+	if err != nil {
+		t.Fatalf("expected empty flow collections and quoted brackets to succeed, got: %v", err)
+	}
+	m, _ := parsed.(map[string]any)
+	if m["quoted_arr"] != "[a, b]" || m["quoted_tpl"] != "{title}" {
+		t.Fatalf("unexpected parsed map: %#v", m)
+	}
 }

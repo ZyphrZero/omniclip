@@ -10,7 +10,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/ZyphrZero/omniclip/internal/httpx"
 )
@@ -158,7 +160,7 @@ func writeFileAtomically(destPath string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = removeFileWithWindowsRetry(tmpPath)
 		}
 	}()
 
@@ -174,9 +176,37 @@ func writeFileAtomically(destPath string, data []byte) error {
 		return err
 	}
 
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	if err := renameFileWithWindowsRetry(tmpPath, destPath); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
+}
+
+func renameFileWithWindowsRetry(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for attempt := 1; attempt <= 4; attempt++ {
+		time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+func removeFileWithWindowsRetry(path string) error {
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) || runtime.GOOS != "windows" {
+		return err
+	}
+	for attempt := 1; attempt <= 4; attempt++ {
+		time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+		if err = os.Remove(path); err == nil || os.IsNotExist(err) {
+			return err
+		}
+	}
+	return err
 }

@@ -47,7 +47,7 @@ The whole service is written with the Go standard library only and compiles into
 - **Bilibili server-side high-speed downloader**: multi-threaded Range chunked downloads with resume across restarts, CDN mirror fallback, dual-mode muxing (full-featured `ffmpeg` when available, automatic zero-dependency pure-Go fMP4 lossless fallback otherwise), and companion asset extraction (cover, subtitles, danmaku, chapters, NFO/JSON metadata).
 - **Anti-hotlink streaming proxy**: `/api/v1/proxy` sets the right platform `Referer` automatically and supports `Range/206` seeking, `HEAD` probing, on-the-fly pure-Go DASH audio/video muxing, and RFC 5987 attachment downloads.
 - **Hardened by default**: SSRF protection (public-IP validation, IP pinning at dial time against DNS rebinding), controlled short-link expansion, per-domain cookie isolation, strict TLS 1.2+, response size limits, optional API key auth and per-IP rate limiting.
-- **Zero-dependency single binary**: no third-party modules in `go.mod`; builds statically with `CGO_ENABLED=0` and runs in `scratch` / `distroless` containers.
+- **Zero-dependency single binary**: no third-party modules in `go.mod`; builds statically with `CGO_ENABLED=0` and runs in `scratch` / `distroless` containers (set `BILIBILI_DOWNLOAD_DIR=off` on read-only container filesystems to disable disk downloads).
 
 ## Supported Platforms
 
@@ -107,7 +107,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 </details>
 
-On `SIGINT` / `SIGTERM` the server shuts down gracefully, finishing in-flight requests before exiting.
+On `SIGINT` / `SIGTERM` the server cancels in-flight HTTP request contexts, drains active connections, flushes Bilibili download chunk offsets to disk, and exits cleanly.
 
 ## Web Studio
 
@@ -134,12 +134,12 @@ Everything is configured through environment variables, and all of them are opti
 | --- | --- | --- |
 | `LISTEN_ADDR` (or `ADDR`) | `:8080` | Full listen address; takes precedence over `PORT` |
 | `PORT` | `8080` | Listen port |
-| `API_KEY` | empty (no auth) | When set, clients must send `X-API-Key`, `Authorization: Bearer` or `?key=` |
+| `API_KEY` | empty (no auth) | When set, all endpoints except `/healthz`, `/openapi.yaml`, `/api/v1/openapi.yaml`, and the `/ui` static shell require `X-API-Key`, `Authorization: Bearer` or `?key=` |
 | `PARSE_TIMEOUT_SEC` | `25` | Per-parse timeout; raised to 60 s automatically when comment extraction is on |
 | `AUTH_TIMEOUT_SEC` | `30` | Timeout for QR login requests |
 | `PROXY_TIMEOUT_SEC` | `300` | Maximum duration of one proxied transfer |
-| `MAX_PARSE_BODY_BYTES` | `4194304` | Request body limit for parse endpoints (4 MiB) |
-| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | Per-IP rate limit; `RATE_LIMIT_RPS=0` disables it |
+| `MAX_PARSE_BODY_BYTES` | `4194304` | Request body limit for parse and Bilibili download create/resume endpoints (4 MiB) |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | Per-IP global rate limit; `RATE_LIMIT_RPS=0` disables it (when enabled, QR creation and Bilibili download creation also enforce dedicated `0.2 RPS/burst 3` and `1 RPS/burst 10` limiters) |
 | `TRUST_PROXY_HEADERS` | `false` | Set to `true` behind a trusted reverse proxy to honor `X-Forwarded-For` |
 | `PROXY_WHITELIST_FILE` | empty | Proxy target domain whitelist file, e.g. `./download_whitelist.txt` |
 | `PROXY_ALLOWED_SUFFIXES` | empty | Comma-separated allowed proxy domain suffixes |
@@ -176,7 +176,7 @@ Supports dual-mode muxing: when `ffmpeg` is available it enables full-featured M
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | Jailed directory for downloaded media, companion assets and `.state/` metadata |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | Jailed directory for downloaded media, companion assets and `.state/` metadata (set explicitly to `""` or `off`/`false`/`none`/`disabled` to disable) |
 | `BILIBILI_DOWNLOAD_CONCURRENCY` | `2` (`1..8`) | Maximum concurrent active download tasks |
 | `BILIBILI_DOWNLOAD_THREADS` | `4` (`1..10`) | Default Range download worker threads per file |
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4` (`1..32`) | Range chunk size in MiB |

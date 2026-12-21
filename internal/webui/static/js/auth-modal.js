@@ -5,12 +5,40 @@ import { showToast } from "./platforms.js";
 
 const POLL_INTERVAL_MS = 2200;
 
-export function initAuthController() {
+let activeAuthController = null;
+
+function normalizeAuthPlatformKey(rawPlatform) {
+  const key = String(rawPlatform || "bilibili").trim().toLowerCase();
+  if (key === "dy" || key === "douyinhome" || key === "douyin-home") return "douyin";
+  if (key === "xhs" || key === "rednote") return "xiaohongshu";
+  if (key === "bili" || key === "b23") return "bilibili";
+  return key;
+}
+
+export function openAuthForPlatform(platform = "bilibili", options = {}) {
+  const key = normalizeAuthPlatformKey(platform);
+  if (activeAuthController && typeof activeAuthController.openForPlatform === "function") {
+    activeAuthController.openForPlatform(key, options);
+    return;
+  }
+  window.dispatchEvent(new CustomEvent("studio:switch-tab", { detail: { tab: "auth" } }));
+}
+
+export function initAuthController({ onNavigateTab } = {}) {
+  const navigateToTab = (tab) => {
+    if (typeof onNavigateTab === "function") {
+      onNavigateTab(tab);
+    } else {
+      window.dispatchEvent(new CustomEvent("studio:switch-tab", { detail: { tab } }));
+    }
+  };
+
   const platforms = {
     douyin: {
       name: "抖音",
       appName: "抖音 App",
       usesBrowser: true,
+      cardEl: document.querySelector('.auth-card[data-auth-platform="douyin"]'),
       badgeEl: document.getElementById("dySessionBadge"),
       bodyEl: document.getElementById("dySessionBody"),
       qrStageEl: document.getElementById("dyQRStage"),
@@ -21,13 +49,18 @@ export function initAuthController() {
       logoutBtn: document.getElementById("btnDyLogout"),
       siteSelect: null,
       pollTimer: null,
+      creatingQR: false,
       activeSessionId: "",
       loggedIn: false,
+      pendingReturn: null,
+      returnBtnEl: null,
+      highlightTimer: null,
     },
     xiaohongshu: {
       name: "小红书 / RedNote",
       appName: "小红书 App",
       usesBrowser: true,
+      cardEl: document.querySelector('.auth-card[data-auth-platform="xiaohongshu"]'),
       badgeEl: document.getElementById("xhsSessionBadge"),
       bodyEl: document.getElementById("xhsSessionBody"),
       qrStageEl: document.getElementById("xhsQRStage"),
@@ -38,13 +71,18 @@ export function initAuthController() {
       logoutBtn: document.getElementById("btnXhsLogout"),
       siteSelect: document.getElementById("xhsAuthSite"),
       pollTimer: null,
+      creatingQR: false,
       activeSessionId: "",
       loggedIn: false,
+      pendingReturn: null,
+      returnBtnEl: null,
+      highlightTimer: null,
     },
     bilibili: {
       name: "哔哩哔哩",
       appName: "哔哩哔哩 App",
       usesBrowser: false,
+      cardEl: document.querySelector('.auth-card[data-auth-platform="bilibili"]'),
       badgeEl: document.getElementById("biliSessionBadge"),
       bodyEl: document.getElementById("biliSessionBody"),
       qrStageEl: document.getElementById("biliQRStage"),
@@ -55,8 +93,12 @@ export function initAuthController() {
       logoutBtn: document.getElementById("btnBiliLogout"),
       siteSelect: null,
       pollTimer: null,
+      creatingQR: false,
       activeSessionId: "",
       loggedIn: false,
+      pendingReturn: null,
+      returnBtnEl: null,
+      highlightTimer: null,
     },
   };
 
@@ -76,6 +118,78 @@ export function initAuthController() {
     for (const key of Object.keys(platforms)) {
       stopPolling(key);
     }
+  }
+
+  function clearReturnButton(key) {
+    const st = platforms[key];
+    if (!st) return;
+    if (st.returnBtnEl) {
+      st.returnBtnEl.remove();
+      st.returnBtnEl = null;
+    }
+  }
+
+  function consumePendingReturn(key) {
+    const st = platforms[key];
+    if (!st || !st.pendingReturn) return;
+    const pending = st.pendingReturn;
+    st.pendingReturn = null;
+    clearReturnButton(key);
+    const targetTab = pending.returnTab || "single";
+    navigateToTab(targetTab);
+    if (typeof pending.onLoginSuccess === "function") {
+      pending.onLoginSuccess();
+    }
+  }
+
+  function syncInlineReturnButton(key) {
+    const st = platforms[key];
+    if (!st) return;
+    if (!st.loggedIn || !st.pendingReturn) {
+      clearReturnButton(key);
+      return;
+    }
+    const actionsRow = st.cardEl?.querySelector(".auth-card-actions") || st.createBtn?.parentElement;
+    if (!actionsRow) return;
+
+    if (!st.returnBtnEl) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-primary";
+      btn.addEventListener("click", () => consumePendingReturn(key));
+      st.returnBtnEl = btn;
+    }
+    st.returnBtnEl.textContent = "返回并重新解析高画质 →";
+    if (!actionsRow.contains(st.returnBtnEl)) {
+      actionsRow.prepend(st.returnBtnEl);
+    }
+  }
+
+  function highlightPlatformCard(key) {
+    const st = platforms[key];
+    if (!st || !st.cardEl) return;
+
+    if (st.highlightTimer) {
+      clearTimeout(st.highlightTimer);
+      st.highlightTimer = null;
+    }
+
+    st.cardEl.classList.add("is-highlighted");
+    st.cardEl.style.borderColor = "var(--accent-border)";
+    st.cardEl.style.boxShadow = "0 0 0 2px var(--accent-border), var(--shadow-card)";
+    st.cardEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+    requestAnimationFrame(() => {
+      const focusTarget = st.returnBtnEl || st.createBtn;
+      focusTarget?.focus({ preventScroll: true });
+    });
+
+    st.highlightTimer = setTimeout(() => {
+      st.cardEl.classList.remove("is-highlighted");
+      st.cardEl.style.borderColor = "";
+      st.cardEl.style.boxShadow = "";
+      st.highlightTimer = null;
+    }, 3600);
   }
 
   function syncGlobalIndicators() {
@@ -113,6 +227,7 @@ export function initAuthController() {
       p.textContent = errMsg;
       st.bodyEl.appendChild(p);
       if (st.logoutBtn) st.logoutBtn.hidden = true;
+      syncInlineReturnButton(key);
       syncGlobalIndicators();
       return;
     }
@@ -168,6 +283,7 @@ export function initAuthController() {
       st.bodyEl.appendChild(row);
     }
 
+    syncInlineReturnButton(key);
     syncGlobalIndicators();
   }
 
@@ -192,16 +308,19 @@ export function initAuthController() {
 
   async function startQRFlow(key) {
     const st = platforms[key];
-    if (!st) return;
+    if (!st || st.creatingQR) return;
 
     stopPolling(key);
-    st.createBtn.disabled = true;
-    st.qrOverlayEl.hidden = true;
-    st.qrStageEl.hidden = false;
-    st.qrStatusEl.textContent = st.usesBrowser
-      ? `正在启动本地无头浏览器获取${st.name}二维码，请稍候...`
-      : `正在向${st.name}官方接口申请登录二维码，请稍候...`;
-    st.qrImgEl.removeAttribute("src");
+    st.creatingQR = true;
+    if (st.createBtn) st.createBtn.disabled = true;
+    if (st.qrOverlayEl) st.qrOverlayEl.hidden = true;
+    if (st.qrStageEl) st.qrStageEl.hidden = false;
+    if (st.qrStatusEl) {
+      st.qrStatusEl.textContent = st.usesBrowser
+        ? `正在启动本地无头浏览器获取${st.name}二维码，请稍候...`
+        : `正在向${st.name}官方接口申请登录二维码，请稍候...`;
+    }
+    st.qrImgEl?.removeAttribute("src");
 
     const body = {};
     if (st.siteSelect && st.siteSelect.value) {
@@ -216,27 +335,32 @@ export function initAuthController() {
       });
 
       if (!res.ok || !res.data?.session_id) {
-        st.qrStageEl.hidden = true;
+        if (st.qrStageEl) st.qrStageEl.hidden = true;
         showToast(res.msg || `${st.name}二维码创建失败`, "error");
         return;
       }
 
       const d = res.data;
       st.activeSessionId = d.session_id;
-      if (d.qr_image && String(d.qr_image).startsWith("data:image/")) {
-        st.qrImgEl.src = d.qr_image;
-      } else {
-        st.qrImgEl.src = buildAuthImageUrl(key, d.session_id);
+      if (st.qrImgEl) {
+        if (d.qr_image && String(d.qr_image).startsWith("data:image/")) {
+          st.qrImgEl.src = d.qr_image;
+        } else {
+          st.qrImgEl.src = buildAuthImageUrl(key, d.session_id);
+        }
       }
 
-      st.qrStatusEl.textContent = `请使用${st.appName}扫码（有效期 ${d.expires_in || 60} 秒）`;
+      if (st.qrStatusEl) {
+        st.qrStatusEl.textContent = `请使用${st.appName}扫码（有效期 ${d.expires_in || 60} 秒）`;
+      }
 
       st.pollTimer = setInterval(() => pollQRStatus(key), POLL_INTERVAL_MS);
     } catch (err) {
-      st.qrStageEl.hidden = true;
+      if (st.qrStageEl) st.qrStageEl.hidden = true;
       showToast(err.message || "创建二维码请求异常", "error");
     } finally {
-      st.createBtn.disabled = false;
+      st.creatingQR = false;
+      if (st.createBtn) st.createBtn.disabled = false;
     }
   }
 
@@ -253,8 +377,10 @@ export function initAuthController() {
 
       if (!res.ok) {
         stopPolling(key);
-        st.qrOverlayEl.hidden = false;
-        st.qrOverlayEl.textContent = res.msg || "二维码会话已失效";
+        if (st.qrOverlayEl) {
+          st.qrOverlayEl.hidden = false;
+          st.qrOverlayEl.textContent = res.msg || "二维码会话已失效";
+        }
         return;
       }
 
@@ -262,20 +388,39 @@ export function initAuthController() {
       const status = d.status || "";
 
       if (status === "waiting") {
-        st.qrOverlayEl.hidden = true;
-        st.qrStatusEl.textContent = `${d.message || "等待手机扫码..."}（剩余 ${d.expires_in ?? "--"}s）`;
+        if (st.qrOverlayEl) st.qrOverlayEl.hidden = true;
+        if (st.qrStatusEl) {
+          st.qrStatusEl.textContent = `${d.message || "等待手机扫码..."}（剩余 ${d.expires_in ?? "--"}s）`;
+        }
       } else if (status === "scanned") {
-        st.qrOverlayEl.hidden = false;
-        st.qrOverlayEl.textContent = "✓ 已扫码，请在手机端点击确认登录";
-        st.qrStatusEl.textContent = d.message || "已扫描，等待手机确认...";
+        if (st.qrOverlayEl) {
+          st.qrOverlayEl.hidden = false;
+          st.qrOverlayEl.textContent = "✓ 已扫码，请在手机端点击确认登录";
+        }
+        if (st.qrStatusEl) {
+          st.qrStatusEl.textContent = d.message || "已扫描，等待手机确认...";
+        }
       } else if (status === "confirmed" || d.logged_in) {
         stopPolling(key);
-        st.qrStageEl.hidden = true;
-        showToast(`${st.name}扫码登录成功，持久化会话已激活`, "success");
+        if (st.qrStageEl) st.qrStageEl.hidden = true;
+        st.loggedIn = true;
+
         if (d.session) {
           renderSessionInfo(key, d.session);
         } else {
           await refreshSession(key);
+        }
+
+        if (st.pendingReturn) {
+          syncInlineReturnButton(key);
+          st.returnBtnEl?.focus({ preventScroll: true });
+          showToast("登录成功！", "success", {
+            actionLabel: "返回并重新解析高画质 →",
+            durationMs: 8000,
+            onAction: () => consumePendingReturn(key),
+          });
+        } else {
+          showToast(`${st.name}扫码登录成功，持久化会话已激活`, "success");
         }
       } else if (
         status === "expired" ||
@@ -283,9 +428,13 @@ export function initAuthController() {
         status === "network_restricted"
       ) {
         stopPolling(key);
-        st.qrOverlayEl.hidden = false;
-        st.qrOverlayEl.textContent = d.message || "二维码已过期或需重新获取";
-        st.qrStatusEl.textContent = d.message || "请点击下方按钮重新获取二维码";
+        if (st.qrOverlayEl) {
+          st.qrOverlayEl.hidden = false;
+          st.qrOverlayEl.textContent = d.message || "二维码已过期或需重新获取";
+        }
+        if (st.qrStatusEl) {
+          st.qrStatusEl.textContent = d.message || "请点击下方按钮重新获取二维码";
+        }
       }
     } catch {
       // transient network blip; let next tick retry
@@ -296,7 +445,9 @@ export function initAuthController() {
     const st = platforms[key];
     if (!st) return;
     stopPolling(key);
-    st.logoutBtn.disabled = true;
+    st.pendingReturn = null;
+    clearReturnButton(key);
+    if (st.logoutBtn) st.logoutBtn.disabled = true;
     try {
       const res = await apiRequest(`/api/v1/auth/${key}/logout`, {
         method: "POST",
@@ -306,13 +457,38 @@ export function initAuthController() {
         showToast(res.msg || "退出登录失败", "error");
         return;
       }
-      st.qrStageEl.hidden = true;
+      if (st.qrStageEl) st.qrStageEl.hidden = true;
       renderSessionInfo(key, res.data);
       showToast(`已清除${st.name}登录会话`, "info");
     } catch (err) {
       showToast(err.message || "退出请求失败", "error");
     } finally {
-      st.logoutBtn.disabled = false;
+      if (st.logoutBtn) st.logoutBtn.disabled = false;
+    }
+  }
+
+  async function openForPlatform(key, options = {}) {
+    const st = platforms[key] ? platforms[key] : platforms.bilibili;
+    const targetKey = platforms[key] ? key : "bilibili";
+    const opts = options && typeof options === "object" ? options : {};
+    const hasReturnContext = Boolean(opts.returnTab) || typeof opts.onLoginSuccess === "function";
+
+    st.pendingReturn = hasReturnContext
+      ? {
+          returnTab: opts.returnTab || "single",
+          onLoginSuccess: typeof opts.onLoginSuccess === "function" ? opts.onLoginSuccess : null,
+        }
+      : null;
+
+    navigateToTab("auth");
+    syncInlineReturnButton(targetKey);
+    highlightPlatformCard(targetKey);
+
+    if (opts.autoStartQR && !st.pollTimer && !st.creatingQR) {
+      // Check fresh session state first if not currently marked logged in; start QR immediately when unauthenticated
+      if (!st.loggedIn) {
+        await startQRFlow(targetKey);
+      }
     }
   }
 
@@ -329,8 +505,13 @@ export function initAuthController() {
   });
   window.addEventListener("beforeunload", stopAllPolling);
 
-  return {
+  activeAuthController = {
     refreshAllSessions,
     stopAllPolling,
+    openForPlatform,
   };
+
+  return activeAuthController;
 }
+
+export const initAuthModal = initAuthController;

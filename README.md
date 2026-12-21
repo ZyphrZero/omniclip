@@ -47,7 +47,7 @@ OmniClip（聚影）把 13 个内容平台的解析能力聚合到同一个服�
 - **B 站服务端高速下载引擎**：内置多线程 Range 分片断点续传、CDN 镜像回退、双模式混流（检测到 `ffmpeg` 时支持 MP4/MKV/MP3/内嵌封面/章节，无 `ffmpeg` 时自动降级为零依赖纯 Go fMP4 无损混流）及封面/字幕/弹幕/章节/NFO-JSON 附属资源提取。
 - **防盗链流式代理**：`/api/v1/proxy` 自动匹配平台 `Referer`，支持 `Range/206` 拖动播放、`HEAD` 探测、DASH 音视频纯 Go 实时混流与 RFC 5987 附件下载。
 - **安全加固**：SSRF 防护（公网 IP 校验 + 建连锁定防 DNS 重绑定）、受控短链展开、平台 Cookie 按主域隔离、TLS 1.2+ 严格校验、响应体大小上限、可选 API Key 鉴权与按 IP 限流。
-- **零依赖单二进制**：`go.mod` 不含任何第三方库，支持 `CGO_ENABLED=0` 静态编译，可直接放入 `scratch` / `distroless` 容器。
+- **零依赖单二进制**：`go.mod` 不含任何第三方库，支持 `CGO_ENABLED=0` 静态编译，可直接放入 `scratch` / `distroless` 容器（只读文件系统容器可设 `BILIBILI_DOWNLOAD_DIR=off` 禁用本地落盘下载）。
 
 ## 支持平台
 
@@ -107,7 +107,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 </details>
 
-服务收到 `SIGINT` / `SIGTERM` 时会优雅停机，等进行中的请求处理完再退出。
+服务收到 `SIGINT` / `SIGTERM` 时会立即取消进行中的 HTTP 请求上下文、排空连接，并将 B 站下载分片续传断点冲刷落盘后干净退出。
 
 ## Web 工作台
 
@@ -134,12 +134,12 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | --- | --- | --- |
 | `LISTEN_ADDR`（或 `ADDR`） | `:8080` | 完整监听地址，优先于 `PORT` |
 | `PORT` | `8080` | 监听端口 |
-| `API_KEY` | 空（不鉴权） | 设置后需通过 `X-API-Key`、`Authorization: Bearer` 或 `?key=` 访问 |
+| `API_KEY` | 空（不鉴权） | 设置后除 `/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 与 `/ui` 静态外壳外均需通过 `X-API-Key`、`Authorization: Bearer` 或 `?key=` 访问 |
 | `PARSE_TIMEOUT_SEC` | `25` | 单次解析超时；开启评论提取时自动放宽至 60 秒 |
 | `AUTH_TIMEOUT_SEC` | `30` | 扫码登录相关请求超时 |
 | `PROXY_TIMEOUT_SEC` | `300` | 单次代理传输最长时间 |
-| `MAX_PARSE_BODY_BYTES` | `4194304` | 解析接口请求体上限（4 MiB） |
-| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | 按 IP 限流，`RATE_LIMIT_RPS=0` 关闭 |
+| `MAX_PARSE_BODY_BYTES` | `4194304` | 解析接口及 B 站下载创建/恢复接口请求体上限（4 MiB） |
+| `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | 按 IP 全局限流，`RATE_LIMIT_RPS=0` 关闭（开启时扫码创建与 B 站下载创建额外受 `0.2 RPS/Burst 3` 与 `1 RPS/Burst 10` 独立限流保护） |
 | `TRUST_PROXY_HEADERS` | `false` | 部署在可信反向代理后时设为 `true`，读取 `X-Forwarded-For` |
 | `PROXY_WHITELIST_FILE` | 空 | 代理目标域名白名单文件，例如 `./download_whitelist.txt` |
 | `PROXY_ALLOWED_SUFFIXES` | 空 | 逗号分隔的代理允许域名后缀 |
@@ -176,7 +176,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端下载成品、附属文件与 `.state/` 隔离目录 |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端下载成品、附属文件与 `.state/` 隔离目录（显式设为 `""` 或 `off`/`false`/`none`/`disabled` 可禁用下载引擎） |
 | `BILIBILI_DOWNLOAD_CONCURRENCY` | `2`（`1..8`） | 最大并发下载任务数 |
 | `BILIBILI_DOWNLOAD_THREADS` | `4`（`1..10`） | 单文件默认 Range 多线程数 |
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（`1..32`） | Range 分片大小（MiB） |

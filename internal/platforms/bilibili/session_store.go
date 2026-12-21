@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	scopeBilibili           = "bilibili.com"
-	bilibiliSessionFileName = "web_session.json"
+	scopeBilibili               = "bilibili.com"
+	bilibiliSessionFileName     = "web_session.json"
+	maxBilibiliSessionFileBytes = 1 << 20 // 1 MiB safety limit on persisted session JSON
 )
 
 // StoredCookie represents a sanitized Bilibili Web cookie persisted with 0600 permissions.
@@ -110,10 +112,30 @@ func (s *SessionStore) loadFromDisk() error {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
 
-	raw, err := os.ReadFile(s.storagePath)
+	info, err := os.Lstat(s.storagePath)
 	if err != nil {
 		return err
 	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("bilibili: session file must be a regular non-symlink file")
+	}
+	if info.Size() > maxBilibiliSessionFileBytes {
+		return errors.New("bilibili: session file exceeds 1 MiB safety limit")
+	}
+
+	f, err := os.Open(s.storagePath)
+	if err != nil {
+		return err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxBilibiliSessionFileBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if int64(len(raw)) > maxBilibiliSessionFileBytes {
+		return errors.New("bilibili: session file exceeds 1 MiB safety limit")
+	}
+
 	var rec persistedBilibiliSessionRecord
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return err
@@ -230,11 +252,22 @@ func (s *SessionStore) CookieHeader() string {
 }
 
 // passportExitCredentials extracts the active authenticated Cookie header and `bili_jct` CSRF token
-// strictly for best-effort server-side session invalidation during explicit Logout().
-func (s *SessionStore) passportExitCredentials() (cookieHeader, csrfToken string) {
-	if s == nil {
+// strictly for best-effort server-side session invalidation at `https://passport.bilibili.com/login/exit/v2`
+// during explicit Logout(), honoring credential scope, Secure, Domain, and Path attributes.
+func (s *SessionStore) passportExitCredentials(targetURL string) (cookieHeader, csrfToken string) {
+	if s == nil || shareurl.CredentialScope("bilibili", targetURL) != "passport.bilibili.com" {
 		return "", ""
 	}
+	u, err := url.Parse(strings.TrimSpace(targetURL))
+	if err != nil || u == nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), "passport.bilibili.com") {
+		return "", ""
+	}
+	reqHost := strings.ToLower(u.Hostname())
+	reqPath := u.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+
 	s.mu.RLock()
 	list := s.record.Cookies[scopeBilibili]
 	s.mu.RUnlock()
@@ -244,22 +277,73 @@ func (s *SessionStore) passportExitCredentials() (cookieHeader, csrfToken string
 		return "", ""
 	}
 
-	seen := make(map[string]struct{}, len(active))
-	parts := make([]string, 0, len(active))
-	for _, c := range active {
-		if !isValidBiliCookieToken(c.Name, c.Value) {
+	type matchedCookie struct {
+		cookie    StoredCookie
+		pathLen   int
+		exactHost bool
+		domainLen int
+		origIdx   int
+	}
+	matched := make([]matchedCookie, 0, len(active))
+	for i, c := range active {
+		if isBiliCookieTombstone(c.Value) || !isValidBiliCookieToken(c.Name, c.Value) {
 			continue
 		}
-		if strings.EqualFold(c.Name, "bili_jct") && csrfToken == "" {
-			csrfToken = c.Value
+		// targetURL is verified https:// above, so c.Secure is satisfied.
+		domOK, exactHost, domLen := biliCookieMatchesHost(c.Domain, reqHost)
+		if !domOK {
+			continue
 		}
+		cPath := c.Path
+		if cPath == "" {
+			cPath = "/"
+		}
+		if !biliCookieMatchesPath(cPath, reqPath) {
+			continue
+		}
+		matched = append(matched, matchedCookie{
+			cookie:    c,
+			pathLen:   len(cPath),
+			exactHost: exactHost,
+			domainLen: domLen,
+			origIdx:   i,
+		})
+	}
+	if len(matched) == 0 {
+		return "", ""
+	}
+
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].pathLen != matched[j].pathLen {
+			return matched[i].pathLen > matched[j].pathLen
+		}
+		if matched[i].exactHost != matched[j].exactHost {
+			return matched[i].exactHost
+		}
+		if matched[i].domainLen != matched[j].domainLen {
+			return matched[i].domainLen > matched[j].domainLen
+		}
+		return matched[i].origIdx < matched[j].origIdx
+	})
+
+	seen := make(map[string]struct{}, len(matched))
+	parts := make([]string, 0, len(matched))
+	hasMatchedSessData := false
+	for _, mc := range matched {
+		c := mc.cookie
 		if _, dup := seen[c.Name]; dup {
 			continue
 		}
 		seen[c.Name] = struct{}{}
+		if strings.EqualFold(c.Name, "SESSDATA") {
+			hasMatchedSessData = true
+		}
+		if strings.EqualFold(c.Name, "bili_jct") && csrfToken == "" {
+			csrfToken = c.Value
+		}
 		parts = append(parts, c.Name+"="+c.Value)
 	}
-	if len(parts) == 0 || csrfToken == "" {
+	if !hasMatchedSessData || len(parts) == 0 || csrfToken == "" {
 		return "", ""
 	}
 	return strings.Join(parts, "; "), csrfToken
@@ -429,8 +513,8 @@ func extractBiliSessDataValue(cookies []StoredCookie) string {
 			continue
 		}
 		name := strings.TrimSpace(c.Name)
-		val := strings.TrimSpace(c.Value)
-		if val == "" || !isValidBiliCookieToken(name, val) {
+		val := unquoteCookieValue(c.Value)
+		if val == "" || isBiliCookieTombstone(val) || !isValidBiliCookieToken(name, val) {
 			continue
 		}
 		if strings.EqualFold(name, "SESSDATA") {
@@ -542,7 +626,8 @@ func filterNonExpiredBiliCookies(list []StoredCookie) []StoredCookie {
 		if c.Expires > 0 && c.Expires < now {
 			continue
 		}
-		if !isBiliCookieDomain(c.Domain) || !isValidBiliCookiePath(c.Path) || !isValidBiliCookieToken(c.Name, c.Value) {
+		c.Value = unquoteCookieValue(c.Value)
+		if isBiliCookieTombstone(c.Value) || !isBiliCookieDomain(c.Domain) || !isValidBiliCookiePath(c.Path) || !isValidBiliCookieToken(c.Name, c.Value) {
 			continue
 		}
 		out = append(out, c)
@@ -558,10 +643,10 @@ func sanitizeBiliStoredCookies(list []StoredCookie) []StoredCookie {
 	var clean []StoredCookie
 	for _, c := range list {
 		name := strings.TrimSpace(c.Name)
-		val := strings.TrimSpace(c.Value)
+		val := unquoteCookieValue(c.Value)
 		dom := strings.TrimSpace(c.Domain)
 		p := strings.TrimSpace(c.Path)
-		if name == "" || val == "" || !isBiliCookieDomain(dom) {
+		if name == "" || val == "" || isBiliCookieTombstone(val) || !isBiliCookieDomain(dom) {
 			continue
 		}
 		if !isValidBiliCookieToken(name, val) {
@@ -592,6 +677,31 @@ type biliSafeCookieJar struct {
 	values map[string]string
 }
 
+func (j *biliSafeCookieJar) findMatchingKey(k string) string {
+	if _, ok := j.values[k]; ok {
+		return k
+	}
+	if strings.EqualFold(k, "SESSDATA") {
+		for existing := range j.values {
+			if strings.EqualFold(existing, "SESSDATA") {
+				return existing
+			}
+		}
+	}
+	return ""
+}
+
+func (j *biliSafeCookieJar) deleteMatchingKey(k string) {
+	if existing := j.findMatchingKey(k); existing != "" {
+		delete(j.values, existing)
+	}
+	for existing := range j.values {
+		if strings.EqualFold(existing, k) {
+			delete(j.values, existing)
+		}
+	}
+}
+
 func parseBiliSafeCookies(raw string) *biliSafeCookieJar {
 	j := &biliSafeCookieJar{values: make(map[string]string)}
 	raw = strings.Map(func(r rune) rune {
@@ -610,9 +720,19 @@ func parseBiliSafeCookies(raw string) *biliSafeCookieJar {
 			continue
 		}
 		k := strings.TrimSpace(part[:eq])
-		v := strings.TrimSpace(part[eq+1:])
+		if !isValidBiliCookieName(k) {
+			continue
+		}
+		v := unquoteCookieValue(part[eq+1:])
+		if isBiliCookieTombstone(v) {
+			j.deleteMatchingKey(k)
+			continue
+		}
 		if !isValidBiliCookieToken(k, v) {
 			continue
+		}
+		if existing := j.findMatchingKey(k); existing != "" && existing != k {
+			delete(j.values, existing)
 		}
 		if _, exists := j.values[k]; !exists {
 			j.order = append(j.order, k)
@@ -626,13 +746,35 @@ func (j *biliSafeCookieJar) format() string {
 	if j == nil || len(j.order) == 0 {
 		return ""
 	}
+	seen := make(map[string]struct{}, len(j.order))
 	parts := make([]string, 0, len(j.order))
 	for _, k := range j.order {
+		if _, dup := seen[k]; dup {
+			continue
+		}
 		if v := j.values[k]; v != "" {
+			seen[k] = struct{}{}
 			parts = append(parts, k+"="+v)
 		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+func unquoteCookieValue(raw string) string {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return v[1 : len(v)-1]
+	}
+	return v
+}
+
+func isBiliCookieTombstone(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "deleted", "null":
+		return true
+	default:
+		return false
+	}
 }
 
 func isRFC6265CookieNameByte(b byte) bool {
@@ -647,8 +789,20 @@ func isRFC6265CookieNameByte(b byte) bool {
 	}
 }
 
-func isValidBiliCookieToken(k, v string) bool {
-	if k == "" || v == "" {
+func isRFC6265CookieOctet(b byte) bool {
+	if b < 0x21 || b > 0x7e {
+		return false
+	}
+	switch b {
+	case '"', ',', ';', '\\':
+		return false
+	default:
+		return true
+	}
+}
+
+func isValidBiliCookieName(k string) bool {
+	if k == "" {
 		return false
 	}
 	for i := 0; i < len(k); i++ {
@@ -656,8 +810,15 @@ func isValidBiliCookieToken(k, v string) bool {
 			return false
 		}
 	}
+	return true
+}
+
+func isValidBiliCookieToken(k, v string) bool {
+	if !isValidBiliCookieName(k) || v == "" {
+		return false
+	}
 	for i := 0; i < len(v); i++ {
-		if v[i] < 0x21 || v[i] > 0x7e || v[i] == ';' {
+		if !isRFC6265CookieOctet(v[i]) {
 			return false
 		}
 	}

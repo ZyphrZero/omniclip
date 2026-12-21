@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1440,5 +1441,277 @@ func TestBilibiliCNRefererAutoMatching(t *testing.T) {
 	}
 	if ref, _ := gotReferer.Load().(string); ref != "https://www.bilibili.com/" {
 		t.Fatalf("upstream Referer = %q, want https://www.bilibili.com/", ref)
+	}
+}
+
+func TestProxyFixesOverflowCORS405HeadQueryFilenameAndLogSanitization(t *testing.T) {
+	// 1. #29 High #1: sniffMediaMagic must never overflow signed 32-bit int when boxSize >= 0x80000000.
+	for _, bigSize := range []uint32{0x7FFFFFFF, 0x80000000, 0xFFFFFFFF} {
+		avifBuf := make([]byte, 32)
+		binary.BigEndian.PutUint32(avifBuf[0:4], bigSize)
+		copy(avifBuf[4:8], "ftyp")
+		copy(avifBuf[8:12], "mif1")
+		copy(avifBuf[16:20], "avif")
+		mime, ok := sniffMediaMagic(avifBuf)
+		if !ok || mime != "image/avif" {
+			t.Fatalf("sniffMediaMagic(boxSize=0x%x avif) = (%q, %v), want (image/avif, true)", bigSize, mime, ok)
+		}
+
+		mp4Buf := make([]byte, 24)
+		binary.BigEndian.PutUint32(mp4Buf[0:4], bigSize)
+		copy(mp4Buf[4:8], "ftyp")
+		copy(mp4Buf[8:12], "isom")
+		mime, ok = sniffMediaMagic(mp4Buf)
+		if !ok || mime != "video/mp4" {
+			t.Fatalf("sniffMediaMagic(boxSize=0x%x isom) = (%q, %v), want (video/mp4, true)", bigSize, mime, ok)
+		}
+	}
+
+	// 2. #29 Low #9: sanitizeDownloadFilename strips all known media extensions to prevent double extensions.
+	extCases := []struct {
+		raw  string
+		ext  string
+		want string
+	}{
+		{"clip.mkv", "mp4", "clip.mp4"},
+		{"audio.mp4", "m4a", "audio.m4a"},
+		{"photo.heif", "heic", "photo.heic"},
+		{"cover.jpg", "webp", "cover.webp"},
+		{"song.flac", "mp3", "song.mp3"},
+		{"track.m4s", "mp4", "track.mp4"},
+		{"movie.webm", "mov", "movie.mov"},
+		{"live.flv", "mp4", "live.mp4"},
+		{"voice.wav", "ogg", "voice.ogg"},
+		{"sample.ogg", "aac", "sample.aac"},
+		{"anim.gif", "avif", "anim.avif"},
+		{"pic.png", "jpg", "pic.jpg"},
+		{"nul.mkv", "mp4", "_nul.mp4"},
+	}
+	for _, tc := range extCases {
+		if got := sanitizeDownloadFilename(tc.raw, tc.ext); got != tc.want {
+			t.Errorf("sanitizeDownloadFilename(%q, %q) = %q, want %q", tc.raw, tc.ext, got, tc.want)
+		}
+	}
+
+	// 3. #29 Low #9: truncateUTF8Safe handles raw invalid 1-byte UTF-8 without out-of-bounds slicing.
+	for _, maxB := range []int{0, 1, 2, 3, 4, 10} {
+		got := truncateUTF8Safe("a\xffb", maxB, 10)
+		if len(got) > maxB && maxB >= 0 {
+			t.Fatalf("truncateUTF8Safe(maxBytes=%d) len=%d > maxBytes", maxB, len(got))
+		}
+	}
+	if got := truncateUTF8Safe("\xff", 2, 2); got != "\xff" {
+		t.Fatalf("truncateUTF8Safe(\\xff, 2, 2) = %x, want ff", got)
+	}
+	if got := truncateUTF8Safe("你好世界", 7, 10); got != "你好" {
+		t.Fatalf("truncateUTF8Safe(7 bytes) = %q, want 你好", got)
+	}
+
+	// 4. #29 Low #9: sanitizeErrorForLog recursively strips URLs and tokens across nested *url.Error wrappers.
+	nestedErr := fmt.Errorf("mux stream failed: %w", &url.Error{
+		Op:  "Get",
+		URL: "https://upos-sz-mirrorhw.bilivideo.com/v.m4s?upsig=SECRET_OUTER_TOKEN",
+		Err: fmt.Errorf("redirect hop: %w", &url.Error{
+			Op:  "Read",
+			URL: "https://cn-sh-ct-01.bilivideo.cn/v.m4s?auth_key=SECRET_INNER_TOKEN",
+			Err: io.ErrUnexpectedEOF,
+		}),
+	})
+	sanitizedLog := sanitizeErrorForLog(nestedErr)
+	if strings.Contains(sanitizedLog, "SECRET_OUTER_TOKEN") ||
+		strings.Contains(sanitizedLog, "SECRET_INNER_TOKEN") ||
+		strings.Contains(sanitizedLog, "bilivideo") {
+		t.Fatalf("sanitizeErrorForLog leaked URL/token from nested *url.Error: %q", sanitizedLog)
+	}
+	if sanitizedLog != "Get: Read: unexpected EOF" {
+		t.Fatalf("sanitizeErrorForLog = %q, want %q", sanitizedLog, "Get: Read: unexpected EOF")
+	}
+	if got := sanitizeErrorForLog(&url.Error{Op: "Head", URL: "https://example.com?k=SECRET"}); got != "Head: upstream error" {
+		t.Fatalf("sanitizeErrorForLog(nil inner) = %q, want Head: upstream error", got)
+	}
+
+	// 5. #29 Medium #8, #30 Medium #5 & #30 Low #9: 405 Allow header, CORS Authorization header, and HEAD 0-byte error/fallback bodies.
+	var (
+		lastPath     atomic.Value
+		lastRawQuery atomic.Value
+		headHits     atomic.Int32
+		rangeGetHits atomic.Int32
+	)
+	mp4Bytes := makeBMFFPayload("isom", []string{"isom"}, "VALID_MP4_BODY_PAYLOAD")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath.Store(r.URL.Path)
+		lastRawQuery.Store(r.URL.RawQuery)
+		switch r.URL.Path {
+		case "/head-405.mp4":
+			if r.Method == http.MethodHead {
+				headHits.Add(1)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if r.Header.Get("Range") == "bytes=0-0" {
+				rangeGetHits.Add(1)
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Header().Set("Content-Range", "bytes 0-0/38")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(mp4Bytes[:1])
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case "/missing.mp4":
+			w.WriteHeader(http.StatusNotFound)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte("not found"))
+			}
+		case "/trickle.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			for i := 0; i < 30; i++ {
+				select {
+				case <-time.After(15 * time.Millisecond):
+					_, _ = w.Write([]byte("TRICKLE_"))
+					if fl != nil {
+						fl.Flush()
+					}
+				case <-r.Context().Done():
+					return
+				}
+			}
+		default:
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(mp4Bytes)
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 0)
+
+	// OPTIONS preflight & CORS Authorization check
+	optRec := httptest.NewRecorder()
+	h.ServeHTTP(optRec, httptest.NewRequest(http.MethodOptions, "/api/v1/proxy", nil))
+	if optRec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS status = %d, want 204", optRec.Code)
+	}
+	if allowHdrs := optRec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(allowHdrs, "Authorization") {
+		t.Fatalf("Access-Control-Allow-Headers missing Authorization: %q", allowHdrs)
+	}
+
+	// 405 Method Not Allowed sets RFC 9110 Allow header
+	for _, badMethod := range []string{http.MethodPut, http.MethodDelete, http.MethodPatch} {
+		rec405 := httptest.NewRecorder()
+		h.ServeHTTP(rec405, httptest.NewRequest(badMethod, "/api/v1/proxy?url=http://upos-sz-mirrorhw.bilivideo.com/v.mp4", nil))
+		if rec405.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s status = %d, want 405", badMethod, rec405.Code)
+		}
+		if gotAllow := rec405.Header().Get("Allow"); gotAllow != "GET, HEAD, POST, OPTIONS" {
+			t.Fatalf("%s Allow = %q, want GET, HEAD, POST, OPTIONS", badMethod, gotAllow)
+		}
+	}
+
+	// HEAD error responses MUST have 0-byte body (400 invalid URL and 404 upstream error)
+	head400 := httptest.NewRecorder()
+	h.ServeHTTP(head400, httptest.NewRequest(http.MethodHead, "/api/v1/proxy", nil))
+	if head400.Code != http.StatusBadRequest || head400.Body.Len() != 0 {
+		t.Fatalf("HEAD 400 expected empty body, got status=%d len=%d", head400.Code, head400.Body.Len())
+	}
+	head404 := httptest.NewRecorder()
+	h.ServeHTTP(head404, httptest.NewRequest(http.MethodHead, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorhw.bilivideo.com/missing.mp4"), nil))
+	if head404.Code != http.StatusNotFound || head404.Body.Len() != 0 {
+		t.Fatalf("HEAD 404 expected empty body, got status=%d len=%d", head404.Code, head404.Body.Len())
+	}
+
+	// HEAD 405 -> GET Range: bytes=0-0 fallback returns 200 OK with 0-byte body
+	headFallback := httptest.NewRecorder()
+	h.ServeHTTP(headFallback, httptest.NewRequest(http.MethodHead, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorhw.bilivideo.com/head-405.mp4"), nil))
+	if headFallback.Code != http.StatusOK || headFallback.Body.Len() != 0 || headHits.Load() != 1 || rangeGetHits.Load() != 1 {
+		t.Fatalf("HEAD 405 fallback failed: status=%d len=%d headHits=%d rangeHits=%d",
+			headFallback.Code, headFallback.Body.Len(), headHits.Load(), rangeGetHits.Load())
+	}
+
+	// 6. #29 High #4: Query-less URL with `&_t=123` MUST NOT glue `&_t=123` onto the URL path,
+	// and unencoded signed CDN URLs with colliding inner `&type=1&filename=...&download=1&key=...&sign=...` remain intact.
+	reqQueryless := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqQueryless.URL.RawQuery = "url=http://upos-sz-mirrorhw.bilivideo.com/v.mp4&_t=123"
+	recQueryless := httptest.NewRecorder()
+	h.ServeHTTP(recQueryless, reqQueryless)
+	if recQueryless.Code != http.StatusOK {
+		t.Fatalf("query-less URL with &_t=123 failed: status=%d body=%s", recQueryless.Code, recQueryless.Body.String())
+	}
+	if p, _ := lastPath.Load().(string); p != "/v.mp4" {
+		t.Fatalf("query-less URL path corrupted: got %q, want /v.mp4", p)
+	}
+	if q, _ := lastRawQuery.Load().(string); q != "" {
+		t.Fatalf("query-less URL query polluted: got %q, want empty", q)
+	}
+
+	// Signed unencoded CDN URL with colliding inner param names (&type=1, &filename=inner.mp4, &download=1, &key=cdnk) before &sign=hmac
+	reqColliding := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqColliding.URL.RawQuery = "url=http://upos-sz-mirrorhw.bilivideo.com/signed.mp4?id=7&type=1&filename=inner.mp4&download=1&key=cdnk&sign=AB+CD"
+	paramsColliding, err := extractProxyParams(reqColliding)
+	if err != nil {
+		t.Fatalf("extractProxyParams(colliding) failed: %v", err)
+	}
+	wantFullSigned := "http://upos-sz-mirrorhw.bilivideo.com/signed.mp4?id=7&type=1&filename=inner.mp4&download=1&key=cdnk&sign=AB+CD"
+	if paramsColliding["url"] != wantFullSigned {
+		t.Fatalf("colliding signed URL truncated: got %q, want %q", paramsColliding["url"], wantFullSigned)
+	}
+	for _, k := range []string{"type", "filename", "download", "key"} {
+		if paramsColliding[k] != "" {
+			t.Fatalf("inner CDN query key %q polluted outer params: %q", k, paramsColliding[k])
+		}
+	}
+
+	// Same colliding inner keys PLUS valid trailing outer proxy parameters (&type=bilibili&filename=outer.mp4&dl=1)
+	reqCollidingWithOuter := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqCollidingWithOuter.URL.RawQuery = "url=" + wantFullSigned + "&type=bilibili&filename=outer.mp4&dl=1"
+	paramsOuter, err := extractProxyParams(reqCollidingWithOuter)
+	if err != nil {
+		t.Fatalf("extractProxyParams(colliding+outer) failed: %v", err)
+	}
+	if paramsOuter["url"] != wantFullSigned || paramsOuter["type"] != "bilibili" || paramsOuter["filename"] != "outer.mp4" || paramsOuter["dl"] != "1" {
+		t.Fatalf("unexpected paramsOuter: %+v", paramsOuter)
+	}
+
+	// Per-param scoping: properly percent-encoded `url` carrying `&type=1&key=k` + unencoded `audio_url` carrying `&oi=2`
+	encodedVideo := url.QueryEscape("https://upos-sz-mirrorhw.bilivideo.com/v.m4s?type=1&key=vk&sign=vsig")
+	reqMixed := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	reqMixed.URL.RawQuery = "url=" + encodedVideo + "&audio_url=https://upos-sz-mirrorhw.bilivideo.com/a.m4s?sig=a+1&oi=2&dl=1"
+	paramsMixed, err := extractProxyParams(reqMixed)
+	if err != nil {
+		t.Fatalf("extractProxyParams(mixed) failed: %v", err)
+	}
+	if paramsMixed["url"] != "https://upos-sz-mirrorhw.bilivideo.com/v.m4s?type=1&key=vk&sign=vsig" {
+		t.Fatalf("percent-encoded url altered: %q", paramsMixed["url"])
+	}
+	if paramsMixed["audio_url"] != "https://upos-sz-mirrorhw.bilivideo.com/a.m4s?sig=a+1&oi=2" {
+		t.Fatalf("unencoded audio_url altered: %q", paramsMixed["audio_url"])
+	}
+
+	// 7. #29 Medium #7: Handler.streamTimeout aborts a continuously trickling stream even when IdleTimeout is never exceeded.
+	upstreamAddr := upstream.Listener.Addr().String()
+	boundedHandler := NewHandler(Config{
+		Guard: ssrf.NewGuard(ssrf.Config{
+			LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			},
+			RawDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", upstreamAddr)
+			},
+		}),
+		StreamTimeout: 80 * time.Millisecond,
+		IdleTimeout:   300 * time.Millisecond,
+	})
+	start := time.Now()
+	trickleRec := httptest.NewRecorder()
+	boundedHandler.ServeHTTP(trickleRec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://upos-sz-mirrorhw.bilivideo.com/trickle.mp4"), nil))
+	if elapsed := time.Since(start); elapsed >= 320*time.Millisecond {
+		t.Fatalf("StreamTimeout failed to bound trickling upstream: took %v (bodyLen=%d)", elapsed, trickleRec.Body.Len())
+	}
+	if trickleRec.Body.Len() >= 30*len("TRICKLE_") {
+		t.Fatalf("StreamTimeout allowed full 450ms trickle payload (%d bytes)", trickleRec.Body.Len())
 	}
 }

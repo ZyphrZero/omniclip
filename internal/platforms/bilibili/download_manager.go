@@ -42,6 +42,7 @@ type managedTask struct {
 
 	// Ephemeral runtime-only fields (NEVER persisted to disk or serialized to JSON).
 	ephemeralCookie string
+	resolvedMeta    *ResolvedDownloadMedia
 	runGen          uint64
 	cancel          context.CancelFunc
 	doneCh          chan struct{}
@@ -82,6 +83,9 @@ type DownloadManager struct {
 	probeClient  *httpx.Client
 	streamClient *http.Client
 
+	// persistMu serializes snapshot + disk writes in persistState() so tasks.json
+	// is always written in strict snapshot order. Lock order: persistMu -> mu (never mu -> persistMu).
+	persistMu   sync.Mutex
 	mu          sync.RWMutex
 	tasks       map[string]*managedTask
 	order       []string
@@ -200,12 +204,21 @@ func (m *DownloadManager) loadPersistedTasks() error {
 			t.UpdatedAt = nowStr
 			dirty = true
 		}
-		if t.Status == DownloadStatusCompleted && t.OutputFile != "" {
-			if _, resolveErr := m.store.ResolveOutputPath(t.OutputFile, true); resolveErr != nil {
+		if t.OutputFile != "" && (t.Status == DownloadStatusCompleted || t.FileReady) {
+			abs, resolveErr := m.store.ResolveOutputPath(t.OutputFile, true)
+			if resolveErr != nil {
+				if t.FileReady {
+					t.FileReady = false
+					dirty = true
+				}
+			} else if t.Status == DownloadStatusCompleted {
+				if !t.FileReady {
+					t.FileReady = true
+					dirty = true
+				}
+			} else if info, statErr := os.Stat(abs); statErr != nil || (t.OutputSize > 0 && info.Size() != t.OutputSize) {
 				t.FileReady = false
 				dirty = true
-			} else {
-				t.FileReady = true
 			}
 		}
 		tracks := make(map[string]*trackTransferState, len(rec.Tracks))
@@ -505,7 +518,7 @@ func (m *DownloadManager) ResumeTask(id string, cookie string) (*DownloadTask, e
 	}
 	// If a previous worker is still unwinding from a concurrent pause, wait for it outside lock first.
 	prevDone := mt.doneCh
-	if prevDone != nil {
+	for prevDone != nil {
 		m.mu.Unlock()
 		<-prevDone
 		m.mu.Lock()
@@ -514,7 +527,7 @@ func (m *DownloadManager) ResumeTask(id string, cookie string) (*DownloadTask, e
 			return nil, contract.ErrInternal("哔哩哔哩下载管理器已关闭")
 		}
 		mt, ok = m.tasks[cleanID]
-		if !ok {
+		if !ok || mt.deleted {
 			m.mu.Unlock()
 			return nil, contract.ErrNotFound("未找到指定的哔哩哔哩下载任务")
 		}
@@ -525,6 +538,12 @@ func (m *DownloadManager) ResumeTask(id string, cookie string) (*DownloadTask, e
 		if trimmedCookie != "" {
 			mt.ephemeralCookie = trimmedCookie
 		}
+		if mt.task.Status == DownloadStatusQueued || mt.task.Status.isActive() {
+			snap := mt.task.Clone()
+			m.mu.Unlock()
+			return snap, nil
+		}
+		prevDone = mt.doneCh
 	}
 
 	mt.pauseRequested = false
@@ -558,6 +577,7 @@ func (m *DownloadManager) DeleteTask(id string, deleteFiles bool) (bool, error) 
 	}
 	mt.deleted = true
 	mt.ephemeralCookie = ""
+	mt.resolvedMeta = nil
 	cancel := mt.cancel
 	doneCh := mt.doneCh
 	workDir := mt.workDir
@@ -672,6 +692,7 @@ func (m *DownloadManager) Close() error {
 				cancels = append(cancels, mt.cancel)
 			}
 			mt.ephemeralCookie = ""
+			mt.resolvedMeta = nil
 		}
 		m.mu.Unlock()
 
@@ -797,6 +818,7 @@ func (m *DownloadManager) runTaskWorker(taskID string, gen uint64, taskCtx conte
 	nowStr := formatShanghaiTimestamp(time.Now())
 	if err == nil {
 		mt.ephemeralCookie = ""
+		mt.resolvedMeta = nil
 		mt.task.Status = DownloadStatusCompleted
 		mt.task.Stage = DownloadStageDone
 		mt.task.Progress = 100
@@ -813,6 +835,7 @@ func (m *DownloadManager) runTaskWorker(taskID string, gen uint64, taskCtx conte
 		mt.task.UpdatedAt = nowStr
 	} else {
 		mt.ephemeralCookie = ""
+		mt.resolvedMeta = nil
 		mt.task.Status = DownloadStatusFailed
 		mt.task.Stage = DownloadStageFailed
 		mt.task.SpeedBytesPerSec = 0
@@ -834,6 +857,49 @@ func (m *DownloadManager) executeTask(ctx context.Context, taskID string) error 
 	workDirAbs, err := m.store.EnsureTaskWorkDir(snapshot.workDir)
 	if err != nil {
 		return err
+	}
+
+	// Check whether primary media muxing already completed before a pause/shutdown in DownloadStatusAssets.
+	reusePrimaryOutput := false
+	if snapshot.fileReady && snapshot.outputFile != "" {
+		if absOut, resolveErr := m.store.ResolveOutputPath(snapshot.outputFile, true); resolveErr == nil {
+			if info, statErr := os.Stat(absOut); statErr == nil && info.Mode().IsRegular() && snapshot.outputSize > 0 && info.Size() == snapshot.outputSize {
+				reusePrimaryOutput = true
+			}
+		}
+	}
+
+	// Clean up any partial sidecar files from an interrupted assets pass so resuming never duplicates
+	// mt.task.Assets entries or collides with stale sidecar filenames.
+	if len(snapshot.existingAssets) > 0 || (!reusePrimaryOutput && (snapshot.fileReady || snapshot.outputFile != "")) {
+		for _, a := range snapshot.existingAssets {
+			if a.Name == "" || a.Name == snapshot.outputFile {
+				continue
+			}
+			if absAsset, resolveErr := m.store.ResolveOutputPath(a.Name, true); resolveErr == nil {
+				_ = removeFileWithRetry(absAsset)
+			}
+		}
+		if !reusePrimaryOutput && snapshot.outputFile != "" {
+			if absOut, resolveErr := m.store.ResolveOutputPath(snapshot.outputFile, true); resolveErr == nil {
+				_ = removeFileWithRetry(absOut)
+			}
+		}
+		m.updateTaskState(taskID, func(mt *managedTask) {
+			mt.task.Assets = []DownloadAssetFile{}
+			if !reusePrimaryOutput {
+				mt.task.FileReady = false
+				mt.task.OutputFile = ""
+				mt.task.OutputSize = 0
+				mt.task.Muxer = ""
+				mt.resolvedMeta = nil
+			}
+		})
+		_ = m.persistState()
+	}
+
+	if reusePrimaryOutput {
+		return m.executeAssetsOnlyResume(ctx, taskID, snapshot, workDirAbs)
 	}
 
 	limiter := NewSpeedLimiter(snapshot.speedLimitKB * 1024)
@@ -886,7 +952,9 @@ func (m *DownloadManager) executeTask(ctx context.Context, taskID string) error 
 		resolved = rm
 
 		// Record resolved metadata onto task DTO.
+		cachedMeta := cloneResolvedMediaWithoutCookie(rm)
 		m.updateTaskState(taskID, func(mt *managedTask) {
+			mt.resolvedMeta = cachedMeta
 			mt.task.ContentType = string(rm.ContentType)
 			mt.task.Title = rm.Title
 			mt.task.Part = rm.Part
@@ -1223,6 +1291,110 @@ func (m *DownloadManager) executeTask(ctx context.Context, taskID string) error 
 	}
 
 	// Clean up per-task temporary working directory now that final output & assets are safely committed.
+	_ = m.store.RemoveTaskWorkDir(snapshot.workDir)
+	return nil
+}
+
+func (m *DownloadManager) executeAssetsOnlyResume(
+	ctx context.Context,
+	taskID string,
+	snapshot taskExecSnapshot,
+	workDirAbs string,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if hasAnyExternalAssetRequested(snapshot.extras, m.ffmpeg.Available) {
+		m.updateTaskState(taskID, func(mt *managedTask) {
+			mt.task.Status = DownloadStatusAssets
+			mt.task.Stage = DownloadStageAssets
+			mt.task.SpeedBytesPerSec = 0
+			mt.task.ETASeconds = 0
+		})
+		_ = m.persistState()
+
+		resolved := snapshot.resolvedMeta
+		if resolved != nil {
+			resolved.Cookie = m.parser.ResolveCookie(snapshot.cookie)
+		} else {
+			cdnOpts := CDNOptions{
+				EnableMirrorFallback: snapshot.cdnMirrorFallback,
+				PreferMirror:         snapshot.preferMirror,
+			}
+			qStr := snapshot.requestedQuality
+			if snapshot.requestedQN > 0 {
+				qStr = strconv.Itoa(snapshot.requestedQN)
+			}
+			rm, resolveErr := m.parser.ResolveMediaForDownload(ctx, snapshot.rawURL, DownloadResolveOptions{
+				Cookie:       snapshot.cookie,
+				Quality:      qStr,
+				Codec:        snapshot.requestedCodec,
+				AudioQuality: snapshot.requestedAudioID,
+				CDN:          &cdnOpts,
+				ProbeStreams: false,
+			})
+			if resolveErr != nil {
+				return resolveErr
+			}
+			resolved = rm
+			cachedMeta := cloneResolvedMediaWithoutCookie(rm)
+			m.updateTaskState(taskID, func(mt *managedTask) {
+				mt.resolvedMeta = cachedMeta
+			})
+		}
+
+		videoMeta := buildAssetsVideoMetadata(resolved)
+		outputStem := strings.TrimSuffix(snapshot.outputFile, filepath.Ext(snapshot.outputFile))
+
+		var (
+			playerV2      *assets.PlayerV2Data
+			tempCoverPath string
+		)
+		if (snapshot.extras.Subtitles || (snapshot.extras.Chapters && !m.ffmpeg.Available)) && resolved.CID > 0 && (resolved.BVID != "" || resolved.AID > 0) {
+			p2, p2Err := assets.FetchPlayerV2(ctx, m.probeClient, assets.PlayerV2Request{
+				BVID:   resolved.BVID,
+				AID:    resolved.AID,
+				CID:    resolved.CID,
+				EPID:   resolved.EPID,
+				Cookie: resolved.Cookie,
+			}, m.parser.SignWBI)
+			if p2Err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				m.appendTaskWarning(taskID, "获取字幕/章节列表失败（已跳过）："+sanitizeDownloadError(p2Err, m.store.RootDir()))
+			} else {
+				playerV2 = p2
+			}
+		}
+
+		if snapshot.extras.Cover && resolved.CoverURL != "" {
+			cPath, _, cErr := assets.DownloadCover(ctx, m.probeClient, resolved.CoverURL, filepath.Join(workDirAbs, "cover"))
+			if cErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				m.appendTaskWarning(taskID, "封面下载失败（已跳过）："+sanitizeDownloadError(cErr, m.store.RootDir()))
+			} else {
+				tempCoverPath = cPath
+			}
+		}
+
+		if err := m.runAssetsPipeline(
+			ctx,
+			taskID,
+			snapshot.extras,
+			resolved,
+			videoMeta,
+			playerV2,
+			outputStem,
+			tempCoverPath,
+		); err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+
 	_ = m.store.RemoveTaskWorkDir(snapshot.workDir)
 	return nil
 }
@@ -1692,6 +1864,11 @@ type taskExecSnapshot struct {
 	extras            DownloadExtrasOptions
 	workDir           string
 	cookie            string
+	fileReady         bool
+	outputFile        string
+	outputSize        int64
+	existingAssets    []DownloadAssetFile
+	resolvedMeta      *ResolvedDownloadMedia
 }
 
 func (m *DownloadManager) snapshotTaskExecConfig(taskID string) (taskExecSnapshot, bool) {
@@ -1701,6 +1878,8 @@ func (m *DownloadManager) snapshotTaskExecConfig(taskID string) (taskExecSnapsho
 	if !ok || mt.deleted {
 		return taskExecSnapshot{}, false
 	}
+	existingAssets := make([]DownloadAssetFile, len(mt.task.Assets))
+	copy(existingAssets, mt.task.Assets)
 	return taskExecSnapshot{
 		rawURL:            mt.task.URL,
 		requestedQuality:  mt.requestedQuality,
@@ -1718,7 +1897,38 @@ func (m *DownloadManager) snapshotTaskExecConfig(taskID string) (taskExecSnapsho
 		extras:            mt.extras,
 		workDir:           mt.workDir,
 		cookie:            mt.ephemeralCookie,
+		fileReady:         mt.task.FileReady,
+		outputFile:        mt.task.OutputFile,
+		outputSize:        mt.task.OutputSize,
+		existingAssets:    existingAssets,
+		resolvedMeta:      cloneResolvedMediaWithoutCookie(mt.resolvedMeta),
 	}, true
+}
+
+func cloneResolvedMediaWithoutCookie(rm *ResolvedDownloadMedia) *ResolvedDownloadMedia {
+	if rm == nil {
+		return nil
+	}
+	cp := *rm
+	cp.Cookie = ""
+	if rm.Video != nil {
+		v := *rm.Video
+		v.BackupURLs = slices.Clone(rm.Video.BackupURLs)
+		v.Candidates = slices.Clone(rm.Video.Candidates)
+		cp.Video = &v
+	}
+	if rm.Audio != nil {
+		a := *rm.Audio
+		a.BackupURLs = slices.Clone(rm.Audio.BackupURLs)
+		a.Candidates = slices.Clone(rm.Audio.Candidates)
+		cp.Audio = &a
+	}
+	cp.DurlSegments = slices.Clone(rm.DurlSegments)
+	cp.AllVideos = slices.Clone(rm.AllVideos)
+	cp.AllAudios = slices.Clone(rm.AllAudios)
+	cp.AvailableQualities = slices.Clone(rm.AvailableQualities)
+	cp.AvailableCodecs = slices.Clone(rm.AvailableCodecs)
+	return &cp
 }
 
 func (m *DownloadManager) updateTaskState(taskID string, fn func(mt *managedTask)) {
@@ -1760,6 +1970,7 @@ func (m *DownloadManager) recordTaskAsset(taskID, kind, basename, absPath string
 		mt.task.UpdatedAt = formatShanghaiTimestamp(time.Now())
 	}
 	m.mu.Unlock()
+	_ = m.persistState()
 }
 
 func (m *DownloadManager) reportTaskProgress(taskID string, downloaded, total int64, cdnHost string, tracker *SpeedTracker) {
@@ -1827,6 +2038,9 @@ func (m *DownloadManager) saveTaskTrackState(taskID, key string, st *trackTransf
 }
 
 func (m *DownloadManager) persistState() error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.RLock()
 	st := &persistedDownloadState{
 		Version: downloadStateVersion,

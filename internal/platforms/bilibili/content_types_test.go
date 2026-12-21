@@ -1,6 +1,7 @@
 package bilibili
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,7 +49,7 @@ func TestAIDBVIDLocalConversionVectorsAndRoundTrip(t *testing.T) {
 	if got := AIDToBVID(-5); got != "" {
 		t.Fatalf("AIDToBVID(-5) = %q, want empty", got)
 	}
-	for _, bad := range []string{"", "av170001", "BV2xx411c7mD", "BV100000000O"} {
+	for _, bad := range []string{"", "av170001", "BV2xx411c7mD", "BV100000000O", "BV1FFFFFFFFF", "BV1fffffffff"} {
 		if aid, ok := BVIDToAID(bad); ok || aid != 0 {
 			t.Fatalf("BVIDToAID(%q) = (%d, %v), want (0, false)", bad, aid, ok)
 		}
@@ -409,7 +410,7 @@ func TestCheeseCourseParseAndExpand(t *testing.T) {
 			})
 		case "/pugv/player/web/playurl":
 			playHits.Add(1)
-			if r.URL.Query().Get("fnval") != "16" || r.URL.Query().Get("ep_id") != "88802" {
+			if r.URL.Query().Get("fnval") != "4048" || r.URL.Query().Get("ep_id") != "88802" {
 				t.Errorf("unexpected cheese playurl query: %s", r.URL.RawQuery)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -878,5 +879,287 @@ func TestResolveMediaForDownloadDASHProgressiveAndProbe(t *testing.T) {
 	var appErr *contract.AppError
 	if !errors.As(err, &appErr) || appErr.Code != contract.CodeBadRequest {
 		t.Fatalf("expected CodeBadRequest for /opus/, got %v", err)
+	}
+}
+
+func TestCollectionRedirectNoInfiniteLoopMultiPListAndParamBackfill(t *testing.T) {
+	var (
+		viewHits   atomic.Int32
+		lastFavPN  atomic.Value
+		lastPlayID atomic.Value
+		htmlHits   atomic.Int32
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "www.bilibili.com" && r.URL.Path == "/festival/spaced":
+			htmlHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><script>if (window.__INITIAL_STATE__ == undefined) {} window.__INITIAL_STATE__ = { "videoInfo": { "bvid": "BV17x411w7KC" } };</script></html>`))
+
+		case origHost == "www.bilibili.com" && r.URL.Path == "/festival/huge":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(bytes.Repeat([]byte("A"), int(maxFestivalHTMLBytes)+1024))
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/v3/fav/resource/list":
+			lastFavPN.Store(r.URL.Query().Get("pn"))
+			if r.URL.Query().Get("pn") != "1" {
+				// Simulate 1-page favlist returning empty on pn > 1.
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"info":     map[string]any{"id": 55501, "title": "单页收藏夹", "media_count": 1},
+						"medias":   []map[string]any{},
+						"has_more": false,
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"info": map[string]any{"id": 55501, "title": "单页收藏夹", "media_count": 1},
+					"medias": []map[string]any{
+						{"id": 2, "bvid": "BV1xx411c7mD", "title": "多P收藏视频", "duration": 300},
+					},
+					"has_more": false,
+				},
+			})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+			viewHits.Add(1)
+			bv := r.URL.Query().Get("bvid")
+			if bv == "BV1loop11111" {
+				// Redirects back to a favlist URL pointing to itself — MUST NOT loop infinitely!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"bvid":         "BV1loop11111",
+						"aid":          999001,
+						"title":        "列表循环重定向回归测试",
+						"redirect_url": "https://www.bilibili.com/list/ml55501?bvid=BV1loop11111",
+						"pages":        []map[string]any{{"cid": 9901, "page": 1, "part": "P1", "duration": 60}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"bvid":  firstNonEmpty(bv, "BV1xx411c7mD"),
+					"aid":   2,
+					"title": "多P视频-" + firstNonEmpty(bv, r.URL.Query().Get("aid")),
+					"pages": []map[string]any{
+						{"cid": 3001, "page": 1, "part": "第一讲", "duration": 120},
+						{"cid": 3002, "page": 2, "part": "第二讲", "duration": 180},
+					},
+				},
+			})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/playurl":
+			lastPlayID.Store(r.URL.Query().Get("cid"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality": 80,
+					"format":  "mp4",
+					"durl":    []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/ok.mp4", "length": 180000, "size": 4096}},
+				},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	// 1. UGC redirect_url pointing to a collection/favlist URL must NOT trigger infinite recursion
+	//    and must succeed cleanly in both Parse() and ResolveMediaForDownload().
+	resLoop, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://www.bilibili.com/video/BV1loop11111"})
+	if err != nil || resLoop.Media == nil || resLoop.Media.Title != "列表循环重定向回归测试" {
+		t.Fatalf("Parse on list redirect_url failed: res=%+v err=%v", resLoop, err)
+	}
+	if viewHits.Load() != 1 {
+		t.Fatalf("expected exactly 1 view call (no redirect loop), got %d", viewHits.Load())
+	}
+	rmLoop, err := p.ResolveMediaForDownload(ctx, "https://www.bilibili.com/video/BV1loop11111", DownloadResolveOptions{})
+	if err != nil || rmLoop.CID != 9901 {
+		t.Fatalf("ResolveMediaForDownload on list redirect_url failed: rm=%+v err=%v", rmLoop, err)
+	}
+
+	// 2. Collection URL with `?bvid=BV1xx411c7mD&p=2` fetches list page pn=1 AND selects video P2 (cid=3002).
+	resMultiP, err := p.Parse(ctx, &registry.ParseRequest{
+		URL: "https://www.bilibili.com/list/ml55501?bvid=BV1xx411c7mD&p=2",
+	})
+	if err != nil {
+		t.Fatalf("Parse /list/ml55501?bvid=...&p=2 failed: %v", err)
+	}
+	if pn, _ := lastFavPN.Load().(string); pn != "1" {
+		t.Fatalf("expected favlist pn=1 (not hijacked by ?p=2), got pn=%q", pn)
+	}
+	if cid, _ := lastPlayID.Load().(string); cid != "3002" {
+		t.Fatalf("expected P2 cid=3002, got cid=%q", cid)
+	}
+	if resMultiP.Media.Extra["page"] != 2 || resMultiP.Media.Extra["part"] != "第二讲" {
+		t.Fatalf("expected extra.page=2 & part=第二讲, got %+v", resMultiP.Media.Extra)
+	}
+
+	rmMultiP, err := p.ResolveMediaForDownload(ctx, "https://www.bilibili.com/list/ml55501?bvid=BV1xx411c7mD&p=2", DownloadResolveOptions{})
+	if err != nil || rmMultiP.Page != 2 || rmMultiP.CID != 3002 {
+		t.Fatalf("ResolveMediaForDownload /list/ml55501?bvid=...&p=2 failed: rm=%+v err=%v", rmMultiP, err)
+	}
+
+	// 3. Unencoded GET backfill: `req.URL` truncated before `&bvid=` with `Params["bvid"]` populated.
+	resBackfill, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:    "https://www.bilibili.com/list/ml55501?ftype=2",
+		Params: map[string]string{"bvid": "BV17x411w7KC", "p": "2"},
+	})
+	if err != nil || resBackfill.Media.Extra["bvid"] != "BV17x411w7KC" || resBackfill.Media.Extra["page"] != 2 {
+		t.Fatalf("unencoded list bvid backfill failed: res=%+v err=%v", resBackfill, err)
+	}
+
+	// Festival URL with outer `Params["bvid"]` backfilled must NOT scrape HTML.
+	beforeHTML := htmlHits.Load()
+	resFestBackfill, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:    "https://www.bilibili.com/festival/spaced?foo=1",
+		Params: map[string]string{"bvid": "BV17x411w7KC"},
+	})
+	if err != nil || resFestBackfill.Media.Extra["bvid"] != "BV17x411w7KC" || htmlHits.Load() != beforeHTML {
+		t.Fatalf("festival bvid backfill failed or scraped HTML: res=%+v err=%v htmlDelta=%d", resFestBackfill, err, htmlHits.Load()-beforeHTML)
+	}
+
+	// 4. Festival HTML with `window.__INITIAL_STATE__ = {` (spaces around `=`) parses cleanly; >4 MiB HTML fails cleanly.
+	resSpaced, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://www.bilibili.com/festival/spaced"})
+	if err != nil || resSpaced.Media.Extra["bvid"] != "BV17x411w7KC" {
+		t.Fatalf("festival spaced __INITIAL_STATE__ failed: res=%+v err=%v", resSpaced, err)
+	}
+	if _, err := p.Parse(ctx, &registry.ParseRequest{URL: "https://www.bilibili.com/festival/huge"}); err == nil {
+		t.Fatal("expected >4 MiB festival HTML to be rejected by size cap")
+	}
+}
+
+func TestCheeseAndBangumiStreamModeAndFallbackTargetQN(t *testing.T) {
+	var (
+		cheeseFnvals []string
+		pgcCalls     []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) != "api.bilibili.com" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Path {
+		case "/pugv/view/web/season/v2":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"season_id": 888,
+					"title":     "课程流模式测试",
+					"episodes":  []map[string]any{{"id": 88801, "aid": 170001, "cid": 9001, "title": "课时1", "duration": 60}},
+				},
+			})
+
+		case "/pugv/player/web/playurl":
+			fnval := r.URL.Query().Get("fnval")
+			cheeseFnvals = append(cheeseFnvals, fnval)
+			if fnval == "1" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"quality": 64,
+						"format":  "mp4",
+						"durl":    []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/cheese_prog.mp4", "length": 60000, "size": 2048}},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality": 120,
+					"dash": map[string]any{
+						"duration": 60,
+						"video": []map[string]any{
+							{"id": 120, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/cheese_4k_hevc.m4s", "bandwidth": 5000000, "codecid": 12, "width": 3840, "height": 2160},
+						},
+						"audio": []map[string]any{
+							{"id": 30280, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/cheese_a.m4s", "bandwidth": 192000, "codecs": "mp4a.40.2"},
+						},
+					},
+				},
+			})
+
+		case "/pgc/view/web/season":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"result": map[string]any{
+					"season_id": 40001,
+					"title":     "番剧回退测试",
+					"episodes":  []map[string]any{{"id": 700001, "aid": 170001, "cid": 880001, "title": "1", "duration": 60000}},
+				},
+			})
+
+		case "/pgc/player/web/playurl":
+			fnval := r.URL.Query().Get("fnval")
+			qn := r.URL.Query().Get("qn")
+			pgcCalls = append(pgcCalls, fnval+":"+qn)
+			if fnval != "1" {
+				// Simulate DASH unavailable so fetchBangumiPlayData falls back to progressive fnval=1.
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "result": map[string]any{"quality": 64}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"result": map[string]any{
+					"quality": 64,
+					"format":  "mp4",
+					"durl":    []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/pgc_prog64.mp4", "length": 60000, "size": 4096}},
+				},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	// 1. Cheese stream_mode=dash uses fnval=4048 (unlocking HEVC 4K); stream_mode=progressive uses fnval=1.
+	resCheeseDash, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:    "https://www.bilibili.com/cheese/play/ep88801",
+		Cookie: "SESSDATA=vip_tok",
+		Params: map[string]string{"stream_mode": "dash", "codec": "h265"},
+	})
+	if err != nil || resCheeseDash.Media.Extra["stream_mode"] != "dash" || resCheeseDash.Media.Quality != "4K" {
+		t.Fatalf("Cheese DASH failed: res=%+v err=%v", resCheeseDash, err)
+	}
+	resCheeseProg, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:    "https://www.bilibili.com/cheese/play/ep88801",
+		Params: map[string]string{"stream_mode": "progressive"},
+	})
+	if err != nil || resCheeseProg.Media.Extra["stream_mode"] != "progressive" {
+		t.Fatalf("Cheese progressive failed: res=%+v err=%v", resCheeseProg, err)
+	}
+	if !slices.Equal(cheeseFnvals, []string{"4048", "1"}) {
+		t.Fatalf("expected cheese fnvals [4048, 1], got %v", cheeseFnvals)
+	}
+
+	// 2. Bangumi progressive fallback must pass targetQN (64), NOT initialQN (127)!
+	rmPGC, err := p.ResolveMediaForDownload(ctx, "https://www.bilibili.com/bangumi/play/ep700001", DownloadResolveOptions{
+		Cookie:  "SESSDATA=vip_tok",
+		Quality: "720p",
+	})
+	if err != nil || rmPGC.StreamMode != "progressive" {
+		t.Fatalf("Bangumi progressive fallback failed: rm=%+v err=%v", rmPGC, err)
+	}
+	if !slices.Equal(pgcCalls, []string{"143312:127", "1:64"}) {
+		t.Fatalf("expected Bangumi calls [143312:127, 1:64], got %v", pgcCalls)
 	}
 }

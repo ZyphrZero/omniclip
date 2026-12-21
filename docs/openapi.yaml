@@ -10,15 +10,16 @@ info:
     - **特殊 HTTP 状态码接口**：
       - 流式媒体代理（`/api/v1/proxy`）在异常时返回对应 HTTP 状态码（`400` / `405` / `416` / `502` / `504` 或上游错误状态码）与 3.0 失败 JSON。
       - 二维码二进制图像（`/api/v1/auth/{platform}/qrcode/image`）成功返回 HTTP `200`（`image/png`），失败返回对应 HTTP 状态码（`400` / `401` / `404` / `405` / `429` / `500` / `504`）与 3.0 失败 JSON。
-      - B 站成品及附属文件下载（`/api/v1/bilibili/downloads/{id}/file`）支持原生 `Range` / `206 Partial Content` / `HEAD` 与 RFC 5987 文件名；文件不存在或参数非法时返回对应 HTTP 状态码（`400` / `404` / `405` / `416` / `500`）与 3.0 失败 JSON。
-      - 认证与下载跨站防护：未配置 `API_KEY` 时，`/api/v1/auth/*` 与 `/api/v1/bilibili/downloads/*` 均不下发通配 `Access-Control-Allow-Origin: *`；`/api/v1/auth/*` 拒绝 `Sec-Fetch-Site: cross-site`，`/api/v1/bilibili/downloads/*` 的 `POST` / `DELETE` 写操作拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin`（HTTP `403` + `code: 401`）。
-      - OpenAPI 规范端点（`/openapi.yaml`、`/api/v1/openapi.yaml`）仅允许 `GET` / `HEAD`，其余方法返回 HTTP `405`。
-    - **可选鉴权（`API_KEY`）**：当服务端设置了 `API_KEY` 环境变量时，除 `/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 外均需通过 `X-API-Key` 请求头（推荐）、`Authorization: Bearer <KEY>` 或 `?key=<KEY>` 查询参数提供密钥；未设置 `API_KEY` 时可匿名访问。
+      - B 站成品及附属文件下载（`/api/v1/bilibili/downloads/{id}/file`）支持原生 `Range` / `206 Partial Content` / `304 Not Modified` / `HEAD` 与 RFC 5987 文件名；文件不存在、参数非法或 `Range` 越界时返回对应 HTTP 状态码（`400` / `404` / `405` / `416` / `500`）与 3.0 失败 JSON（`HEAD` 错误响应不含响应体）。
+      - 认证与下载跨站防护：未配置 `API_KEY` 时，`/api/v1/auth/*` 与 `/api/v1/bilibili/downloads/*` 均不下发通配 `Access-Control-Allow-Origin: *`；`/api/v1/auth/*` 以及 `/api/v1/bilibili/downloads/*` 的 `POST` / `DELETE` 写操作拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin`（如 `http://127.0.0.1:3000` 或 `Origin: null`，返回 HTTP `403` + `code: 401`）。
+      - 根路径（`/`）与 OpenAPI 规范端点（`/openapi.yaml`、`/api/v1/openapi.yaml`）仅允许 `GET` / `HEAD`，其余方法返回 HTTP `405`（`Allow: GET, HEAD`）。
+    - **可选鉴权（`API_KEY`）**：当服务端设置了 `API_KEY` 环境变量时，除 `/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 以及内置 Web 工作台静态外壳 `/ui`、`/ui/*` 外，其余接口均需通过 `X-API-Key` 请求头（推荐）、`Authorization: Bearer <KEY>` 或 `?key=<KEY>` 查询参数提供密钥；未设置 `API_KEY` 时可匿名访问。
     - **限流与超时**：
       - 全局限流：按客户端 IP 令牌桶限流（默认 `RATE_LIMIT_RPS=30`，`RATE_LIMIT_BURST=60`，`/healthz` 免限流；触发时返回 `Retry-After: 1` 及 HTTP `200` + `code: 429`）。
       - 二维码创建专用限流：开启限流时，`/api/v1/auth/{platform}/qrcode/create` 额外施加 `0.2 RPS / Burst 3` 的按 IP 防滥用限流（触发时返回 `Retry-After: 5` 及 HTTP `200` + `code: 429`）。
+      - B 站下载任务创建专用限流：开启限流时，`POST /api/v1/bilibili/downloads` 额外施加 `1 RPS / Burst 10` 的按 IP 限流（触发时返回 `Retry-After: 1` 及 HTTP `200` + `code: 429`）。
       - 解析超时：默认 `25s`（`PARSE_TIMEOUT_SEC`）；当在线开启 `include_comments=1` 且未传离线 `comments_data` 且超时位于 `[15s, 60s)` 区间时，服务端自动扩容至 `60s`。
-      - 请求体上限：解析端点 `POST` 默认 `4 MiB`（`MAX_PARSE_BODY_BYTES`），认证端点 `64 KiB`，代理端点 `64 KiB`。
+      - 请求体上限：解析端点 `POST` 以及 B 站下载任务创建/恢复端点（`POST /api/v1/bilibili/downloads`、`POST /api/v1/bilibili/downloads/{id}/resume`）默认 `4 MiB`（`MAX_PARSE_BODY_BYTES`），认证端点 `64 KiB`，代理端点 `64 KiB`。
   license:
     name: "MITNC-1.0 (LicenseRef-MITNC-1.0)"
     url: "https://github.com/the-shop/mitnc/blob/main/LICENSE"
@@ -91,6 +92,19 @@ paths:
                         - "/openapi.yaml"
                         - "/api/v1/openapi.yaml"
                         - "/healthz"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedResponse"
+    head:
+      tags:
+        - "服务元信息"
+      summary: "探测服务根路径（HEAD）"
+      description: "返回 HTTP `200` 与 `Content-Type: application/json; charset=utf-8`，不含响应体。"
+      operationId: "headServiceInfo"
+      responses:
+        "200":
+          description: "服务运行正常（仅响应头）"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedResponse"
 
   /healthz:
     get:
@@ -219,11 +233,15 @@ paths:
         - $ref: "#/components/parameters/ParseTextQuery"
         - $ref: "#/components/parameters/ParseQualityQuery"
         - $ref: "#/components/parameters/ParsePageQuery"
+        - $ref: "#/components/parameters/ParsePNQuery"
+        - $ref: "#/components/parameters/ParsePSQuery"
         - $ref: "#/components/parameters/ParseCountQuery"
         - $ref: "#/components/parameters/ParseMaxCursorQuery"
         - $ref: "#/components/parameters/ParseModeQuery"
+        - $ref: "#/components/parameters/ParseContentTypeQuery"
         - $ref: "#/components/parameters/ParseCodecQuery"
         - $ref: "#/components/parameters/ParseFormatQuery"
+        - $ref: "#/components/parameters/ParseStreamModeQuery"
         - $ref: "#/components/parameters/ParseImageFormatQuery"
         - $ref: "#/components/parameters/ParseIncludeCommentsQuery"
         - $ref: "#/components/parameters/ParseCommentMaxPagesQuery"
@@ -264,7 +282,7 @@ paths:
         支持通过 `urls` 字符串数组、`text` 多链接分享文本或 `url` 提交多条链接（可混合提交，按出现顺序自动去重）：
         - **批量解析模式**（`extract_only` 为 `false` 或省略）：单次最多支持 **10 条** 链接，内部以最大并发度 **3** 并行解析；每条结果独立记录 `code` / `msg` / `data`（单条失败时该项 `data` 严格为 `[]`，不影响其他成功项）。
         - **纯链接提取模式**（`extract_only: true`）：零上游解析请求，单次最多提取 **50 条** 受支持平台链接并返回 `BatchExtractResponse`。
-        - 共享透传参数：`quality`/`level`/`qn`、`mode`、`codec`、`format`/`stream_mode`、`image_format`、`include_comments`、`comment_max_pages`、`comment_all`、`paginate_comments`、`resolve_red_id`、`probe_size`、`cookie`、`rednote_cookie`、`token_supplement` 及对应请求头。
+        - 共享透传参数：`quality`/`level`/`qn`、`mode`、`content_type`、`pn`、`ps`/`page_size`、`codec`/`codec_pref`、`format`/`stream_mode`、`image_format`、`include_comments`、`comment_max_pages`、`comment_all`、`paginate_comments`、`resolve_red_id`、`probe_size`、`cookie`、`rednote_cookie`、`token_supplement` 及对应请求头。
         - 仅支持 `POST` 方法；非 `POST` 请求返回 HTTP `200` + `code: 400`。
       operationId: "batchParse"
       parameters:
@@ -359,13 +377,22 @@ paths:
         - $ref: "#/components/parameters/ParseURLQuery"
         - $ref: "#/components/parameters/ParseTextQuery"
         - $ref: "#/components/parameters/ParseIDQuery"
+        - $ref: "#/components/parameters/ParseEPIDQuery"
+        - $ref: "#/components/parameters/ParseSeasonIDQuery"
+        - $ref: "#/components/parameters/ParseMediaIDQuery"
+        - $ref: "#/components/parameters/ParseMLIDQuery"
+        - $ref: "#/components/parameters/ParseMIDQuery"
+        - $ref: "#/components/parameters/ParseContentTypeQuery"
         - $ref: "#/components/parameters/ParseQualityQuery"
         - $ref: "#/components/parameters/ParsePageQuery"
+        - $ref: "#/components/parameters/ParsePNQuery"
+        - $ref: "#/components/parameters/ParsePSQuery"
         - $ref: "#/components/parameters/ParseCountQuery"
         - $ref: "#/components/parameters/ParseMaxCursorQuery"
         - $ref: "#/components/parameters/ParseModeQuery"
         - $ref: "#/components/parameters/ParseCodecQuery"
         - $ref: "#/components/parameters/ParseFormatQuery"
+        - $ref: "#/components/parameters/ParseStreamModeQuery"
         - $ref: "#/components/parameters/ParseImageFormatQuery"
         - $ref: "#/components/parameters/ParseIncludeCommentsQuery"
         - $ref: "#/components/parameters/ParseCommentMaxPagesQuery"
@@ -405,8 +432,8 @@ paths:
       description: |
         零缓冲流式代理上游视频、图片与音频直链，自动补齐对应平台防盗链 `Referer`（支持跨 3xx 重定向最多 10 跳保持 `Referer`），并内置公网 80/443 IP 锁定 SSRF 防护与首 64 字节魔数嗅探（拒绝上游伪媒体 HTML/JSON/XML 风控页）。
         - `url` 与 `proxyurl`（Base64 编码）二选一必填；支持自动恢复未编码 `&` 与签名 URL 中的字面 `+`。
-        - 可选 `audio_url` / `audioproxyurl`：当同时提供 DASH fMP4 视频流与配套音频流时，服务端使用纯 Go 标准库流式无损混流为标准双轨有声 `video/mp4`（两路均执行同等 SSRF / 白名单 / 跨跳防护）。
-        - 透传 `Range` 与 `If-Range` 请求头，支持浏览器视频进度条拖动（HTTP `206 Partial Content`）。
+        - 可选 `audio_url` / `audioproxyurl`：当同时提供 DASH fMP4 视频流与配套音频流时，服务端使用纯 Go 标准库流式无损混流为标准双轨有声 `video/mp4`（两路均执行同等 SSRF / 白名单 / 跨跳防护）。双轨实时混流模式下输出 `X-Proxy: <preset>-video-mux-proxy` 与 `Accept-Ranges: none`（允许 HTML5 `<video>` 首帧探测 `Range: bytes=0-` 并返回 `200 OK`，非零偏移的 `Range` 请求返回 HTTP `416`）。
+        - 单流代理模式下透传 `Range` 与 `If-Range` 请求头，支持浏览器视频进度条拖动（HTTP `206 Partial Content`）。
         - 当 `dl` 或 `download` 为真值（`1`/`true`/`yes`/`attachment`）时，自动输出 `Content-Disposition: attachment`；支持通过可选 `filename` 参数指定安全净化后的下载文件名（同时输出 ASCII 回退与 RFC 5987 `filename*=UTF-8''...`，留空或净化后为空时自动回退为 `<preset>_<mediaKind>_<sha256_16>.<ext>`）。
         - 开启 `API_KEY` 鉴权或触发全局限流时，中间件在进入代理处理器前返回 HTTP `200` + `ErrorResponse`（`code: 401` 或 `429`）。
       operationId: "proxyMediaGet"
@@ -519,12 +546,13 @@ paths:
         生成目标平台 Web 登录二维码并返回带纯白静区的 PNG 图像（抖音、小红书通过纯 Go 标准库本地回环 CDP 驱动本机 Chrome / Chromium / Edge；哔哩哔哩直连原生官方 Passport 接口并由纯 Go 标准库生成标准 QR PNG，**无需本地浏览器**）。
         - **支持平台**：`douyin`（别名 `dy`、`iesdouyin`）、`xiaohongshu`（别名 `xhs`、`xhsjx`、`rednote`）与 `bilibili`（别名 `bili`、`b23`、`bili2233`）；未实现扫码登录的已注册平台返回 `code: 400`，未知平台返回 `code: 404`。
         - **有效期（`expires_in`）**：抖音待扫码默认 **65 秒**（对齐抖音约 60s 换码周期），小红书待扫码默认 **300 秒**，哔哩哔哩待扫码默认 **180 秒**；扫码进入 `scanned` 后均自动续期/保障至少 `60 秒` 供手机端确认。
-        - **安全与限流**：响应固定携带 `Cache-Control: no-store, no-cache, must-revalidate` 与 `Pragma: no-cache`；开启限流时额外受专用 `0.2 RPS / Burst 3` 防滥用限流保护（触发时返回 `Retry-After: 5` 与 HTTP `200` + `code: 429`）；未配置 `API_KEY` 时不下发 `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拦截 `Sec-Fetch-Site: cross-site` 跨站请求。
+        - **安全与限流**：响应固定携带 `Cache-Control: no-store, no-cache, must-revalidate` 与 `Pragma: no-cache`；开启限流时额外受专用 `0.2 RPS / Burst 3` 防滥用限流保护（触发时返回 `Retry-After: 5` 与 HTTP `200` + `code: 429`）；未配置 `API_KEY` 时不下发 `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拦截 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 跨站请求。
       operationId: "createAuthQRCodeGet"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/AuthSiteQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "二维码创建成功（`code: 200`）或业务错误（如限流 `code: 429`、平台不支持 `code: 400`、未找到浏览器 `code: 500`、超时 `code: 504`）"
@@ -548,12 +576,13 @@ paths:
       description: |
         与 `GET /api/v1/auth/{platform}/qrcode/create` 行为一致，支持可选 JSON 或表单请求体传入 `site` 参数（仅小红书生效：`auto`/`xiaohongshu`/`rednote`；上限 `64 KiB`）。
         - 抖音 `expires_in` 默认 **65 秒**，小红书默认 **300 秒**，哔哩哔哩默认 **180 秒**。
-        - 受专用 `0.2 RPS / Burst 3` 限流（HTTP `200` + `code: 429` + `Retry-After: 5`）、`Cache-Control: no-store` 以及未设 `API_KEY` 时的 `Sec-Fetch-Site: cross-site` HTTP `403` 跨站防护。
+        - 受专用 `0.2 RPS / Burst 3` 限流（HTTP `200` + `code: 429` + `Retry-After: 5`）、`Cache-Control: no-store` 以及未设 `API_KEY` 时的 `Sec-Fetch-Site: cross-site` / 异源或空 `Origin` HTTP `403` 跨站防护。
       operationId: "createAuthQRCodePost"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/AuthSiteQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       requestBody:
         $ref: "#/components/requestBodies/AuthQRCodeCreatePostBody"
       responses:
@@ -582,15 +611,16 @@ paths:
         根据 `session_id` 返回带纯白静区的原始 PNG 图像字节流（`image/png`），可直接作为 `<img src>` 使用。
         - 所有响应均包含 `Cache-Control: no-store, no-cache, must-revalidate`。
         - 失败时返回真实 HTTP 状态码（`400`/`401`/`404`/`405`/`429`/`500`/`504`）和 3.0 失败 JSON。
-        - 未配置 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site` 请求（HTTP `403`）。
+        - 未配置 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 请求（HTTP `403`）。
       operationId: "getAuthQRCodeImage"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/AuthSessionIDQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
-          description: "二维码 PNG 二进制流"
+          description: "二维码 PNG 二进制流（若被全局 API_KEY 或全局限流中间件拦截则返回 HTTP 200 + ErrorResponse JSON）"
           headers:
             Cache-Control:
               $ref: "#/components/headers/CacheControlNoStore"
@@ -604,6 +634,9 @@ paths:
               schema:
                 type: string
                 format: binary
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "400":
           description: "缺少 session_id 或目标平台不支持扫码登录"
           headers:
@@ -636,6 +669,11 @@ paths:
         "405":
           description: "不支持的 HTTP 方法（仅支持 GET / HEAD）"
           headers:
+            Allow:
+              description: "允许的方法列表"
+              schema:
+                type: string
+                example: "GET, HEAD"
             Cache-Control:
               $ref: "#/components/headers/CacheControlNoStore"
           content:
@@ -673,12 +711,13 @@ paths:
       tags:
         - "Web 扫码认证"
       summary: "探测登录二维码 PNG 图像（HEAD）"
-      description: "返回 `Content-Type: image/png`、`Content-Length` 与 `Cache-Control: no-store`，不含响应体。"
+      description: "返回 `Content-Type: image/png`、`Content-Length` 与 `Cache-Control: no-store`，所有响应（含错误响应）均不含响应体。"
       operationId: "headAuthQRCodeImage"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/AuthSessionIDQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "二维码存在（仅返回响应头）"
@@ -689,11 +728,47 @@ paths:
               schema:
                 type: integer
         "400":
-          description: "参数缺失或平台不支持"
+          description: "参数缺失或平台不支持（仅响应头，无响应体）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "401":
+          description: "认证失败（仅响应头，无响应体）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
         "403":
           $ref: "#/components/responses/AuthCrossSiteForbiddenResponse"
         "404":
-          description: "会话不存在"
+          description: "未知平台或扫码会话不存在（仅响应头，无响应体）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "405":
+          description: "不支持的 HTTP 方法（仅支持 GET / HEAD）"
+          headers:
+            Allow:
+              description: "允许的方法列表"
+              schema:
+                type: string
+                example: "GET, HEAD"
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "429":
+          description: "请求过于频繁（仅响应头，无响应体）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "500":
+          description: "扫码登录未启用或内部异常（仅响应头，无响应体）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+        "504":
+          description: "上游或内部处理超时（仅响应头，无响应体）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
 
   /api/v1/auth/{platform}/qrcode/status:
     get:
@@ -704,12 +779,13 @@ paths:
         轮询指定 `session_id` 的扫码登录状态（亦兼容 `sessionId` / `id` 参数名）。
         - 状态枚举：`waiting`（待扫码）、`scanned`（已扫码待手机确认，自动延长有效期 60s）、`confirmed`（登录成功并完成 0600 权限本地持久化，同时立即关闭无头浏览器并附带脱敏 `session` 摘要）、`expired`（已过期/拒登/自动换码/连接断开）、`verification_required`（触发二次安全验证）、`network_restricted`（小红书跨区跳转命中 300012 出口受限）。
         - 顶层响应 `msg` 会自动同步状态对象的可读提示文案 `data.message`。
-        - 固定返回 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拦截 `Sec-Fetch-Site: cross-site`（HTTP `403`）。
+        - 固定返回 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拦截 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin`（HTTP `403`）。
       operationId: "getAuthQRCodeStatusGet"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/AuthSessionIDQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "扫码状态结果或业务错误"
@@ -734,6 +810,7 @@ paths:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/AuthSessionIDOptionalQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       requestBody:
         $ref: "#/components/requestBodies/AuthQRCodeStatusPostBody"
       responses:
@@ -758,11 +835,12 @@ paths:
       summary: "查询当前平台脱敏登录会话摘要（GET）"
       description: |
         返回当前内存与磁盘中的登录状态摘要（`logged_in`、`primary_scope`、`scopes`、`cookie_names`、`user`、`persisted`、`updated_at`、`browser_available`），**绝不返回原始 Cookie 或会话凭证值**。
-        响应固定携带 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site`（HTTP `403`）。
+        响应固定携带 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin`（HTTP `403`）。
       operationId: "getAuthSession"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "脱敏会话状态摘要或业务错误"
@@ -785,6 +863,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "成功（仅响应头）"
@@ -801,11 +880,12 @@ paths:
       summary: "退出登录并清除内存与磁盘持久化会话（POST）"
       description: |
         立即终止该平台所有进行中的扫码会话，清空内存登录态并删除本地受限持久化文件 `web_session.json`（抖音登出同时对 `douyin` 评论抓取与 `douyinhome` 主页解析立即生效；哔哩哔哩登出后恢复免登录 `buvid3` / `BILIBILI_COOKIE` 流程）。
-        响应携带 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site`（HTTP `403`）。
+        响应携带 `Cache-Control: no-store, no-cache, must-revalidate`；未设 `API_KEY` 时拒绝 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin`（HTTP `403`）。
       operationId: "logoutAuthSessionPost"
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "已退出登录，返回清理后的脱敏会话摘要（`logged_in: false`）或业务错误"
@@ -829,6 +909,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/AuthPlatformPath"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "已退出登录，返回清理后的脱敏会话摘要（`logged_in: false`）或业务错误"
@@ -850,7 +931,7 @@ paths:
         - "B 站高速下载"
       summary: "查询 B 站服务端高速下载引擎能力与默认配置"
       description: |
-        返回当前服务端 B 站高速下载引擎的启用状态、是否检测到本机 `ffmpeg`（全功能封装 vs 纯 Go fMP4 降级模式）、默认线程数、分片大小、并发上限、默认限速、文件名模板及 CDN 镜像回退配置。
+        返回当前服务端 B 站高速下载引擎的启用状态（当环境变量 `BILIBILI_DOWNLOAD_DIR` 显式设为空串 `""` 或 `off`/`false`/`none`/`disabled` 时禁用下载引擎，返回 `enabled: false, mux_mode: ""`，适用于只读容器部署）、是否检测到本机 `ffmpeg`（全功能封装 vs 纯 Go fMP4 降级模式）、默认线程数、分片大小、并发上限、默认限速、文件名模板及 CDN 镜像回退配置。
         固定携带 `Cache-Control: no-store, no-cache, must-revalidate`；未配置 `API_KEY` 时不下发通配 `Access-Control-Allow-Origin: *`。
       operationId: "getBilibiliDownloadConfig"
       responses:
@@ -896,11 +977,12 @@ paths:
       description: |
         接收 JSON 请求体（受 `MAX_PARSE_BODY_BYTES` 限制），支持单链接 `url` 或最多 50 条批量 `urls`（支持 UGC、多 P、番剧、课堂、收藏夹、合集/系列、UP 空间及裸 BV/av/ep/ss/md/ml ID）。
         - 若请求体 `cookie` 为空，自动回退读取 `X-Platform-Cookie`（或 `X-Cookie`）请求头；Cookie 仅保留在内存供当前任务解析使用，**绝不持久化到磁盘、绝不返回在响应或错误中**。
-        - 开启限流时额外受专用按 IP 创建任务限流保护（触发返回 `Retry-After: 1` 及 `code: 429`）；未配置 `API_KEY` 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin` 写请求（HTTP `403` + `code: 401`）。
+        - 开启限流时额外受专用按 IP 创建任务限流保护（`1 RPS / Burst 10`，触发返回 `Retry-After: 1` 及 `code: 429`）；未配置 `API_KEY` 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 写请求（HTTP `403` + `code: 401`）。
       operationId: "createBilibiliDownload"
       parameters:
         - $ref: "#/components/parameters/PlatformCookieHeader"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       requestBody:
         $ref: "#/components/requestBodies/BilibiliDownloadCreatePostBody"
       responses:
@@ -953,6 +1035,7 @@ paths:
         - $ref: "#/components/parameters/BilibiliDownloadIDPath"
         - $ref: "#/components/parameters/BilibiliDeleteFilesQuery"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "删除结果或业务错误"
@@ -978,6 +1061,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/BilibiliDownloadIDPath"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       responses:
         "200":
           description: "暂停后的任务快照或业务错误"
@@ -999,13 +1083,14 @@ paths:
         - "B 站高速下载"
       summary: "恢复已暂停或重试已失败的 B 站下载任务"
       description: |
-        从持久化分片断点重新入队下载任务；支持空请求体或可选 JSON `{"cookie": "..."}`（亦支持 `X-Platform-Cookie` 请求头）在内存补充最新会话 Cookie 以续期上游播放地址。
+        从持久化分片断点重新入队下载任务；支持空请求体或可选 JSON `{"cookie": "..."}`（受 `MAX_PARSE_BODY_BYTES` 大小上限约束，亦支持 `X-Platform-Cookie` 请求头）在内存补充最新会话 Cookie 以续期上游播放地址。
         未配置 `API_KEY` 时受跨站写保护（HTTP `403`）。
       operationId: "resumeBilibiliDownload"
       parameters:
         - $ref: "#/components/parameters/BilibiliDownloadIDPath"
         - $ref: "#/components/parameters/PlatformCookieHeader"
         - $ref: "#/components/parameters/SecFetchSiteHeader"
+        - $ref: "#/components/parameters/OriginHeader"
       requestBody:
         $ref: "#/components/requestBodies/BilibiliDownloadResumePostBody"
       responses:
@@ -1031,7 +1116,7 @@ paths:
       description: |
         基于 Go 标准库 `http.ServeContent` 流式输出 jailed 下载目录内的成品媒体文件（默认）或指定附属文件（`?asset=<name>`，严格拦截路径穿越与符号链接）。
         - 自动设置 `Content-Type`、`X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store` 以及带 RFC 5987 UTF-8 编码的 `Content-Disposition`（默认 `attachment`，传入 `?inline=1` 时切换为 `inline`）。
-        - 支持原生 `Range` / `If-Range` / `206 Partial Content` 分段拖动下载，并兼容 `?key=<API_KEY>` 查询鉴权以供浏览器 `<a>` 标签直接下载。
+        - 支持原生 `Range` / `If-Range` / `206 Partial Content` 分段拖动下载、`If-Modified-Since` -> `304 Not Modified` 条件请求，并兼容 `?key=<API_KEY>` 查询鉴权以供浏览器 `<a>` 标签直接下载。
       operationId: "downloadBilibiliTaskFile"
       parameters:
         - $ref: "#/components/parameters/BilibiliDownloadIDPath"
@@ -1039,11 +1124,18 @@ paths:
         - $ref: "#/components/parameters/BilibiliDownloadInlineQuery"
         - $ref: "#/components/parameters/RangeHeader"
         - $ref: "#/components/parameters/IfRangeHeader"
+        - $ref: "#/components/parameters/IfModifiedSinceHeader"
       responses:
         "200":
           $ref: "#/components/responses/BilibiliDownloadFile200Response"
         "206":
           $ref: "#/components/responses/BilibiliDownloadFile206Response"
+        "304":
+          description: "文件未修改（304 Not Modified，无响应体）"
+          headers:
+            Last-Modified:
+              schema:
+                type: string
         "400":
           description: "任务 ID 缺失或 `asset` 文件名非法（如包含路径穿越）"
           content:
@@ -1059,7 +1151,16 @@ paths:
         "405":
           $ref: "#/components/responses/MethodNotAllowedResponse"
         "416":
-          description: "请求的 Range 字节范围无效"
+          description: "请求的 Range 字节范围无效或超出文件大小"
+          headers:
+            Content-Range:
+              $ref: "#/components/headers/ContentRangeHeader"
+            Accept-Ranges:
+              $ref: "#/components/headers/AcceptRangesHeader"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: "下载管理器未初始化或内部异常"
           content:
@@ -1070,7 +1171,7 @@ paths:
       tags:
         - "B 站高速下载"
       summary: "探测已完成任务的成品文件或附属资源元信息（HEAD）"
-      description: "返回 `Content-Type`、`Content-Length`、`Accept-Ranges`、`Last-Modified` 与 `Content-Disposition` 响应头，不含响应体。"
+      description: "返回 `Content-Type`、`Content-Length`、`Accept-Ranges`、`Last-Modified` 与 `Content-Disposition` 响应头，所有响应（含错误响应）均不含响应体。"
       operationId: "headBilibiliTaskFile"
       parameters:
         - $ref: "#/components/parameters/BilibiliDownloadIDPath"
@@ -1078,19 +1179,38 @@ paths:
         - $ref: "#/components/parameters/BilibiliDownloadInlineQuery"
         - $ref: "#/components/parameters/RangeHeader"
         - $ref: "#/components/parameters/IfRangeHeader"
+        - $ref: "#/components/parameters/IfModifiedSinceHeader"
       responses:
         "200":
           $ref: "#/components/responses/BilibiliDownloadFileHead200Response"
         "206":
           description: "分段探测成功（仅响应头）"
+          headers:
+            Content-Range:
+              $ref: "#/components/headers/ContentRangeHeader"
+            Accept-Ranges:
+              $ref: "#/components/headers/AcceptRangesHeader"
+        "304":
+          description: "文件未修改（304 Not Modified，仅响应头）"
+          headers:
+            Last-Modified:
+              schema:
+                type: string
         "400":
-          description: "参数非法"
+          description: "参数非法（仅响应头，无响应体）"
         "404":
-          description: "任务或文件不存在"
+          description: "任务或文件不存在（仅响应头，无响应体）"
         "405":
           $ref: "#/components/responses/MethodNotAllowedResponse"
         "416":
-          description: "Range 范围无效"
+          description: "请求的 Range 字节范围无效或超出文件大小（仅响应头，无响应体）"
+          headers:
+            Content-Range:
+              $ref: "#/components/headers/ContentRangeHeader"
+            Accept-Ranges:
+              $ref: "#/components/headers/AcceptRangesHeader"
+        "500":
+          description: "下载管理器未初始化或内部异常（仅响应头，无响应体）"
 
 components:
   securitySchemes:
@@ -1131,7 +1251,7 @@ components:
         type: string
         example: "5"
     XProxyHeader:
-      description: "实际命中的防盗链代理预设与媒体类别标识（格式 `<preset>-<mediaKind>-proxy`）"
+      description: "实际命中的防盗链代理预设与媒体类别标识（单流格式 `<preset>-<mediaKind>-proxy`；双轨 DASH fMP4 实时混流格式 `<preset>-video-mux-proxy`）"
       schema:
         type: string
         example: "douyin-video-proxy"
@@ -1146,7 +1266,7 @@ components:
         type: string
         example: "bytes 0-1048575/10485760"
     AcceptRangesHeader:
-      description: "声明支持按字节范围分段请求（默认 `bytes`）"
+      description: "声明是否支持按字节范围分段请求（单流与本地文件下载默认 `bytes`；双轨 DASH 实时混流模式为 `none`）"
       schema:
         type: string
         example: "bytes"
@@ -1227,11 +1347,72 @@ components:
       in: query
       required: false
       description: |
-        可选，显式作品 / 歌曲 / 用户 ID（按字符串传入避免 19 位大整数精度丢失）。
-        除 `id` 外，解析器同样自动识别兼容参数名：`ids`、`share_id`、`aweme_id`、`item_id`、`modal_id`、`bvid`、`aid`、`sec_uid`、`sec_user_id`、`photoid`、`photo_id`、`note_id`、`fid`、`oid`、`group_id`、`cell_id`、`pid`、`published_item_id`（以及 `doubao`/`zuiyou` 的 `video_id`/`vid`、`pipigx` 的 `mid`）。
+        可选，显式作品 / 歌曲 / 用户 / 剧集 / 收藏夹 ID（按字符串传入避免 19 位大整数精度丢失）。
+        除 `id` 外，解析器同样自动识别兼容参数名：`ids`、`share_id`、`aweme_id`、`item_id`、`modal_id`、`bvid`、`aid`、`ep_id`/`epid`、`season_id`/`ssid`、`media_id`/`mdid`、`fid`/`mlid`、`mid`、`sec_uid`、`sec_user_id`、`photoid`、`photo_id`、`note_id`、`oid`、`group_id`、`cell_id`、`pid`、`published_item_id`（以及 `doubao`/`zuiyou` 的 `video_id`/`vid`）。
       schema:
         type: string
       example: "7345678901234567891"
+
+    ParseEPIDQuery:
+      name: "ep_id"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩番剧（Bangumi）或课堂（Cheese，配合 `content_type=cheese`）单集 `ep_id`（兼容参数名 `epid`，支持纯数字或 `ep12345`）。"
+      schema:
+        type: string
+      example: "ep12345"
+
+    ParseSeasonIDQuery:
+      name: "season_id"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩番剧或课堂季度 `season_id`（兼容参数名 `ssid`，支持纯数字或 `ss12345`）。"
+      schema:
+        type: string
+      example: "ss12345"
+
+    ParseMediaIDQuery:
+      name: "media_id"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩番剧媒资 `media_id`（兼容参数名 `mdid`，支持纯数字或 `md12345`）。"
+      schema:
+        type: string
+      example: "md12345"
+
+    ParseMLIDQuery:
+      name: "mlid"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩公开收藏夹 ID（兼容参数名 `fid`，支持纯数字或 `ml12345`）。"
+      schema:
+        type: string
+      example: "ml12345"
+
+    ParseMIDQuery:
+      name: "mid"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩 UP 主用户空间 `mid`（或皮皮搞笑帖子作者 `mid`）。"
+      schema:
+        type: string
+      example: "9001"
+
+    ParseContentTypeQuery:
+      name: "content_type"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩内容类型提示（例如配合 `ep_id` / `season_id` 传 `cheese` 指定课堂课程，默认对 `ep`/`ss` 按 `bangumi` 解析）。"
+      schema:
+        type: string
+        enum:
+          - "ugc"
+          - "bangumi"
+          - "cheese"
+          - "space"
+          - "favlist"
+          - "season_list"
+          - "series_list"
 
     ParseQualityQuery:
       name: "quality"
@@ -1251,17 +1432,39 @@ components:
       name: "page"
       in: query
       required: false
-      description: "可选，1 起始的分 P / 分集序号（兼容参数名 `p`，适用于哔哩哔哩多 P 视频）。"
+      description: "可选，1 起始的分 P 序号（兼容参数名 `p`，适用于哔哩哔哩多 P 视频；在无 `pn` 的合集/收藏夹/空间请求中亦可指定列表页码）。"
       schema:
         type: integer
         minimum: 1
       example: 1
 
+    ParsePNQuery:
+      name: "pn"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩收藏夹、合集/系列或 UP 主空间投稿列表的 1 起始分页页码。"
+      schema:
+        type: integer
+        minimum: 1
+      example: 1
+
+    ParsePSQuery:
+      name: "ps"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩收藏夹、合集/系列或 UP 主空间单页条数（兼容参数名 `page_size` 与 `count`，默认 `20`，服务端钳制范围 `1..40`）。"
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 40
+        default: 20
+      example: 20
+
     ParseCountQuery:
       name: "count"
       in: query
       required: false
-      description: "可选，单次返回条数（适用于 `douyinhome` 抖音主页批量解析：默认 `18`，上限 `100`）。"
+      description: "可选，单次返回条数（适用于 `douyinhome` 抖音主页批量解析：默认 `18`，上限 `100`；用于哔哩哔哩列表时等价于 `ps` 并钳制在 `1..40`）。"
       schema:
         type: integer
         minimum: 1
@@ -1308,13 +1511,35 @@ components:
       name: "format"
       in: query
       required: false
-      description: "可选，哔哩哔哩视频流模式偏好（兼容参数名 `stream_mode`）：`auto`（默认，登录时优先 DASH 高画质、未登录回退 MP4）、`dash`（强制 DASH 音画分离流）或 `mp4`（单文件渐进式 MP4）；用于小红书图集时作为 `image_format` 兼容别名。"
+      description: |
+        可选，哔哩哔哩视频流模式偏好（兼容参数名 `stream_mode`）或小红书图集图片格式兼容别名：
+        - 哔哩哔哩：`auto`（默认：UGC 视频在登录态优先 DASH 高画质、未登录回退渐进式 MP4；番剧 Bangumi 与课堂 Cheese 默认优先请求 DASH 多编码流）、`dash`（强制 DASH 音画分离流）或 `mp4`（单文件渐进式 MP4）。
+        - 小红书图集：作为 `image_format` 的兼容别名，支持 `jpg`、`original`、`png`、`webp`、`avif`。
       schema:
         type: string
         enum:
           - "auto"
           - "dash"
           - "mp4"
+          - "jpg"
+          - "original"
+          - "png"
+          - "webp"
+          - "avif"
+        default: "auto"
+
+    ParseStreamModeQuery:
+      name: "stream_mode"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩视频流模式显式参数（与 `format` 等价）：`auto`（默认）、`dash`（DASH 音画分离流）或 `mp4` / `progressive`（单文件渐进式 MP4）。"
+      schema:
+        type: string
+        enum:
+          - "auto"
+          - "dash"
+          - "mp4"
+          - "progressive"
         default: "auto"
 
     ParseImageFormatQuery:
@@ -1541,7 +1766,15 @@ components:
       name: "If-Range"
       in: header
       required: false
-      description: "标准 HTTP 条件范围请求头（ETag 或 HTTP-date），随 `Range` 透传至上游。"
+      description: "标准 HTTP 条件范围请求头（ETag 或 HTTP-date），随 `Range` 透传至上游或本地文件服务。"
+      schema:
+        type: string
+
+    IfModifiedSinceHeader:
+      name: "If-Modified-Since"
+      in: header
+      required: false
+      description: "标准 HTTP 条件请求头（HTTP-date）；用于 `/api/v1/bilibili/downloads/{id}/file` 缓存校验，未修改时返回 HTTP `304 Not Modified`。"
       schema:
         type: string
 
@@ -1580,10 +1813,19 @@ components:
       name: "Sec-Fetch-Site"
       in: header
       required: false
-      description: "浏览器自动附带的 Fetch 元数据头；当服务端未配置 `API_KEY` 且该值为 `cross-site` 时，服务端拒绝请求并返回 HTTP `403`。"
+      description: "浏览器自动附带的 Fetch 元数据头；当服务端未配置 `API_KEY` 且该值为 `cross-site` 时，服务端拒绝请求并返回 HTTP `403`（`code: 401`）。"
       schema:
         type: string
       example: "same-origin"
+
+    OriginHeader:
+      name: "Origin"
+      in: header
+      required: false
+      description: "浏览器附带的请求源头；当服务端未配置 `API_KEY` 且携带异源（含同 IP 不同端口，如 `http://127.0.0.1:3000` 访问 `:8080`）或空源（`Origin: null`）时，服务端拒绝请求并返回 HTTP `403`（`code: 401`）。"
+      schema:
+        type: string
+      example: "http://127.0.0.1:8080"
 
     BilibiliDownloadIDPath:
       name: "id"
@@ -1774,7 +2016,7 @@ components:
 
     BilibiliDownloadResumePostBody:
       required: false
-      description: "可选 JSON 请求体，用于在恢复或重试任务时于内存中补充最新 B 站 Cookie（可省略或留空）。"
+      description: "可选 JSON 请求体（受 `MAX_PARSE_BODY_BYTES` 大小上限约束），用于在恢复或重试任务时于内存中补充最新 B 站 Cookie（可省略或留空）。"
       content:
         application/json:
           schema:
@@ -1832,7 +2074,7 @@ components:
             data: []
 
     AuthCrossSiteForbiddenResponse:
-      description: "未配置 API_KEY 时拒绝携带 Sec-Fetch-Site: cross-site 的跨站认证请求"
+      description: "未配置 API_KEY 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 的认证请求"
       headers:
         Cache-Control:
           $ref: "#/components/headers/CacheControlNoStore"
@@ -1846,7 +2088,7 @@ components:
             data: []
 
     DownloadCrossSiteForbiddenResponse:
-      description: "未配置 API_KEY 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin` 的 B 站下载写操作（POST / DELETE）"
+      description: "未配置 API_KEY 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 的 B 站下载写操作（POST / DELETE）"
       headers:
         Cache-Control:
           $ref: "#/components/headers/CacheControlNoStore"
@@ -1860,7 +2102,7 @@ components:
             data: []
 
     BilibiliDownloadFile200Response:
-      description: "成品媒体或附属资源完整二进制流（触发 API_KEY 或全局限流拦截时返回 HTTP 200 + ErrorResponse）"
+      description: "成品媒体或附属资源完整内容（下载 `.info.json` 元数据或 `.json` 字幕时返回 JSON；触发 API_KEY 或全局限流拦截时返回 HTTP 200 + ErrorResponse）"
       headers:
         Content-Disposition:
           $ref: "#/components/headers/ContentDispositionHeader"
@@ -1895,16 +2137,70 @@ components:
           schema:
             type: string
             format: binary
+        video/x-flv:
+          schema:
+            type: string
+            format: binary
         audio/mp4:
           schema:
             type: string
             format: binary
+        audio/mpeg:
+          schema:
+            type: string
+            format: binary
+        audio/flac:
+          schema:
+            type: string
+            format: binary
+        audio/eac3:
+          schema:
+            type: string
+            format: binary
+        image/jpeg:
+          schema:
+            type: string
+            format: binary
+        image/png:
+          schema:
+            type: string
+            format: binary
+        image/webp:
+          schema:
+            type: string
+            format: binary
+        image/gif:
+          schema:
+            type: string
+            format: binary
+        image/avif:
+          schema:
+            type: string
+            format: binary
+        application/x-subrip:
+          schema:
+            type: string
+        text/plain:
+          schema:
+            type: string
+        application/xml:
+          schema:
+            type: string
+        text/xml:
+          schema:
+            type: string
         application/json:
           schema:
-            $ref: "#/components/schemas/ErrorResponse"
+            description: "`.info.json` 元数据对象、`.json` 字幕内容（对象或数组），或中间件鉴权/限流返回的 3.0 `ErrorResponse`。"
+            anyOf:
+              - $ref: "#/components/schemas/ErrorResponse"
+              - type: object
+                additionalProperties: true
+              - type: array
+                items: {}
 
     BilibiliDownloadFile206Response:
-      description: "成品或附属文件分段二进制流（Partial Content，用于浏览器断点下载与视频拖动）"
+      description: "成品或附属文件分段字节流（Partial Content，用于浏览器断点下载与视频拖动）"
       headers:
         Content-Disposition:
           $ref: "#/components/headers/ContentDispositionHeader"
@@ -1921,6 +2217,62 @@ components:
             type: string
             format: binary
         video/mp4:
+          schema:
+            type: string
+            format: binary
+        video/x-matroska:
+          schema:
+            type: string
+            format: binary
+        video/x-flv:
+          schema:
+            type: string
+            format: binary
+        audio/mp4:
+          schema:
+            type: string
+            format: binary
+        audio/mpeg:
+          schema:
+            type: string
+            format: binary
+        audio/flac:
+          schema:
+            type: string
+            format: binary
+        audio/eac3:
+          schema:
+            type: string
+            format: binary
+        image/jpeg:
+          schema:
+            type: string
+            format: binary
+        image/png:
+          schema:
+            type: string
+            format: binary
+        image/webp:
+          schema:
+            type: string
+            format: binary
+        application/x-subrip:
+          schema:
+            type: string
+            format: binary
+        text/plain:
+          schema:
+            type: string
+            format: binary
+        application/xml:
+          schema:
+            type: string
+            format: binary
+        text/xml:
+          schema:
+            type: string
+            format: binary
+        application/json:
           schema:
             type: string
             format: binary
@@ -2174,6 +2526,12 @@ components:
 
     ProxyMethodNotAllowed405Response:
       description: "不支持的 HTTP 方法（仅支持 GET、HEAD、POST、OPTIONS）"
+      headers:
+        Allow:
+          description: "允许的方法列表"
+          schema:
+            type: string
+            example: "GET, HEAD, POST, OPTIONS"
       content:
         application/json:
           schema:
@@ -2447,8 +2805,52 @@ components:
           description: "可选，整段分享口令文本（当 `url` 为空时使用）"
         id:
           type: string
-          description: "可选显式作品/歌曲/用户 ID（服务端支持 JSON 大整数无损转字符串，仍建议直接传字符串；亦接受 `ids`/`share_id`/`aweme_id`/`item_id`/`modal_id`/`bvid`/`aid`/`sec_uid`/`sec_user_id`/`photoid`/`photo_id`/`note_id`/`fid`/`oid`/`group_id`/`cell_id`/`pid`/`published_item_id`）"
+          description: "可选显式作品/歌曲/用户 ID（服务端支持 JSON 大整数无损转字符串，仍建议直接传字符串；亦接受 `ids`/`share_id`/`aweme_id`/`item_id`/`modal_id`/`bvid`/`aid`/`ep_id`/`epid`/`season_id`/`ssid`/`media_id`/`mdid`/`fid`/`mlid`/`mid`/`sec_uid`/`sec_user_id`/`photoid`/`photo_id`/`note_id`/`oid`/`group_id`/`cell_id`/`pid`/`published_item_id`）"
           example: "7345678901234567891"
+        bvid:
+          type: string
+          description: "可选，哔哩哔哩稿件 `BV` 号"
+        aid:
+          type: string
+          description: "可选，哔哩哔哩稿件 `av` 数字 ID"
+        ep_id:
+          type: string
+          description: "可选，哔哩哔哩番剧或课堂单集 `ep_id`（亦兼容 `epid`）"
+        epid:
+          type: string
+          description: "`ep_id` 的兼容别名"
+        season_id:
+          type: string
+          description: "可选，哔哩哔哩番剧或课堂季度 `season_id`（亦兼容 `ssid`）"
+        ssid:
+          type: string
+          description: "`season_id` 的兼容别名"
+        media_id:
+          type: string
+          description: "可选，哔哩哔哩番剧媒资 `media_id`（亦兼容 `mdid`）"
+        mdid:
+          type: string
+          description: "`media_id` 的兼容别名"
+        fid:
+          type: string
+          description: "可选，哔哩哔哩公开收藏夹 ID（亦兼容 `mlid`）"
+        mlid:
+          type: string
+          description: "可选，哔哩哔哩公开收藏夹 `ml` ID（与 `fid` 等价）"
+        mid:
+          type: string
+          description: "可选，哔哩哔哩 UP 主空间 `mid`（或皮皮搞笑作者 `mid`）"
+        content_type:
+          type: string
+          description: "可选，哔哩哔哩内容类型提示（如 `cheese` 指定课堂课程）"
+          enum:
+            - "ugc"
+            - "bangumi"
+            - "cheese"
+            - "space"
+            - "favlist"
+            - "season_list"
+            - "series_list"
         share_id:
           type: string
           description: "可选，豆包 AI 分享 ID"
@@ -2469,16 +2871,35 @@ components:
           type: integer
           minimum: 1
           description: "可选分 P 序号（1 起始，亦接受 `p`）"
+        pn:
+          type: integer
+          minimum: 1
+          description: "可选，哔哩哔哩收藏夹/合集/UP 空间列表页码（1 起始）"
+        ps:
+          type: integer
+          minimum: 1
+          maximum: 40
+          description: "可选，哔哩哔哩收藏夹/合集/UP 空间单页条数（默认 20，钳制范围 1..40，亦接受 `page_size`）"
+        page_size:
+          type: integer
+          minimum: 1
+          maximum: 40
+          description: "`ps` 的兼容别名（范围 1..40）"
         count:
           type: integer
           minimum: 1
           maximum: 100
-          description: "可选批量返回数量（适用于 `douyinhome`，默认 18，上限 100）"
+          description: "可选批量返回数量（适用于 `douyinhome`：默认 18，上限 100；用于哔哩哔哩列表时钳制在 1..40）"
         max_cursor:
           type: integer
           format: int64
           minimum: 0
           description: "可选分页游标（适用于 `douyinhome`，亦接受 `cursor`）"
+        cursor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "`max_cursor` 的兼容别名"
         mode:
           type: string
           description: "可选子模式（如豆包 `video` / `duihua`）"
@@ -2493,12 +2914,20 @@ components:
             - "h264"
             - "h265"
             - "av1"
+        codec_pref:
+          type: string
+          description: "`codec` 的兼容别名"
+          enum:
+            - "auto"
+            - "h264"
+            - "h265"
+            - "av1"
         format:
           type: string
-          description: "可选，哔哩哔哩视频流模式（`auto`/`dash`/`mp4`，亦接受 `stream_mode`）或小红书图集格式兼容别名"
+          description: "可选，哔哩哔哩视频流模式（`auto`/`dash`/`mp4`，亦接受 `stream_mode`；UGC 未登录回退 MP4，番剧与课堂默认优先 DASH）或小红书图集格式兼容别名（`jpg`/`original`/`png`/`webp`/`avif`）"
         stream_mode:
           type: string
-          description: "可选，哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`）"
+          description: "可选，哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`/`progressive`）"
         image_format:
           type: string
           description: "可选，小红书图片格式偏好（`jpg`/`original`/`png`/`webp`/`avif`，亦接受 `format`）"
@@ -3393,15 +3822,35 @@ components:
         mode:
           type: string
           description: "共享子模式（透传至子任务）"
+        content_type:
+          type: string
+          description: "共享哔哩哔哩内容类型提示（透传至子任务）"
+        pn:
+          type: integer
+          minimum: 1
+          description: "共享哔哩哔哩列表分页页码（透传至子任务）"
+        ps:
+          type: integer
+          minimum: 1
+          maximum: 40
+          description: "共享哔哩哔哩列表单页条数（范围 1..40，透传至子任务）"
+        page_size:
+          type: integer
+          minimum: 1
+          maximum: 40
+          description: "`ps` 的兼容别名（透传至子任务）"
         codec:
           type: string
           description: "共享视频编码偏好（`auto`/`h264`/`h265`/`av1`）"
+        codec_pref:
+          type: string
+          description: "`codec` 的兼容别名（透传至子任务）"
         format:
           type: string
-          description: "共享哔哩哔哩视频流模式（`auto`/`dash`/`mp4`，透传至子任务）"
+          description: "共享哔哩哔哩视频流模式或小红书图片格式别名（透传至子任务）"
         stream_mode:
           type: string
-          description: "共享哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`，透传至子任务）"
+          description: "共享哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`/`progressive`，透传至子任务）"
         image_format:
           type: string
           description: "共享小红书图片格式偏好（`jpg`/`original`/`png`/`webp`/`avif`）"
@@ -4004,6 +4453,7 @@ components:
           example: "https://www.bilibili.com/video/BV1xx411c7mD"
         urls:
           type: array
+          maxItems: 50
           description: "批量提交链接或 ID 列表（最多 50 条）"
           items:
             type: string
@@ -4021,6 +4471,7 @@ components:
             - "h264"
             - "h265"
             - "av1"
+          default: "auto"
         audio_id:
           type: integer
           minimum: 0
@@ -4049,9 +4500,9 @@ components:
           description: "自定义 Bili23 风格文件名模板"
         threads:
           type: integer
-          minimum: 1
+          minimum: 0
           maximum: 10
-          description: "单文件多线程 Range 并发数（1..10）"
+          description: "单文件多线程 Range 并发数（`0` 表示使用服务端 `default_threads`，显式指定时范围 `1..10`）"
         speed_limit_kb:
           type: integer
           format: int64
@@ -4087,6 +4538,12 @@ components:
       properties:
         kind:
           type: string
+          enum:
+            - "cover"
+            - "chapters"
+            - "subtitle"
+            - "danmaku"
+            - "metadata"
           example: "cover"
         name:
           type: string
@@ -4132,19 +4589,45 @@ components:
       required:
         - "id"
         - "url"
+        - "content_type"
+        - "title"
+        - "part"
+        - "author"
+        - "bvid"
+        - "aid"
+        - "cid"
+        - "ep_id"
+        - "page"
+        - "total_pages"
+        - "cover_url"
         - "status"
         - "stage"
         - "mode"
         - "container"
         - "audio_format"
+        - "quality"
+        - "qn"
+        - "codec"
+        - "audio_id"
+        - "muxer"
         - "threads"
         - "speed_limit_kb"
+        - "filename_template"
+        - "total_bytes"
+        - "downloaded_bytes"
         - "progress"
+        - "speed_bytes_per_sec"
+        - "eta_seconds"
+        - "cdn_host"
+        - "output_file"
+        - "output_size"
         - "file_ready"
         - "assets"
         - "warnings"
+        - "error"
         - "created_at"
         - "updated_at"
+        - "completed_at"
       properties:
         id:
           type: string
@@ -4205,12 +4688,22 @@ components:
           example: "done"
         mode:
           type: string
+          enum:
+            - "video_audio"
+            - "video_only"
+            - "audio_only"
           example: "video_audio"
         container:
           type: string
+          enum:
+            - "mp4"
+            - "mkv"
           example: "mp4"
         audio_format:
           type: string
+          enum:
+            - "original"
+            - "mp3"
           example: "original"
         quality:
           type: string
@@ -4226,6 +4719,11 @@ components:
           example: 30280
         muxer:
           type: string
+          enum:
+            - ""
+            - "ffmpeg"
+            - "fmp4"
+            - "direct"
           example: "fmp4"
         threads:
           type: integer

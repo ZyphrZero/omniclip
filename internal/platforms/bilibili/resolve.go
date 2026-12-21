@@ -291,7 +291,7 @@ func (p *Parser) ResolveMediaForDownload(ctx context.Context, rawURL string, opt
 	// For collection/list URLs, resolve target episode (explicit bvid/aid or first item).
 	var seriesTitle string
 	if target.kind == ContentTypeFavlist || target.kind == ContentTypeSeasonList || target.kind == ContentTypeSeriesList || target.kind == ContentTypeSpace {
-		col, err := p.expandNonUGCTarget(ctx, target, baseCookie, max(1, target.page), 20)
+		col, err := p.expandNonUGCTarget(ctx, target, baseCookie, max(1, target.collectionPage), 20)
 		if err != nil {
 			return nil, err
 		}
@@ -320,11 +320,9 @@ func (p *Parser) resolveSinglePlayableForDownload(
 	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
 	preferredCodec := normalizePreferredCodec(opts.Codec)
 	preferFormat := strings.ToLower(strings.TrimSpace(opts.Format))
+	wantDASH := preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive"
 	initialQN := requestedQN
-	if !explicitQN && hasAuthCookie {
-		// In download resolution, discover the full unlocked quality ceiling (up to 8K/4K).
-		initialQN = 127
-	} else if explicitQN && hasAuthCookie && preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive" {
+	if wantDASH && hasAuthCookie {
 		// Probe at qn=127 first so `available_qualities` reflects full account ceiling,
 		// then supplement on demand with `qn=requestedQN` if Bilibili omitted that lower tier.
 		initialQN = 127
@@ -397,7 +395,7 @@ func (p *Parser) resolveSinglePlayableForDownload(
 			PublishDate:  formatShanghaiDate(pubTime),
 			Cookie:       activeCookie,
 		}
-		return p.populateResolvedStreams(ctx, rm, pd, selectedPage.Dimension, requestedQN, explicitQN, preferredCodec, opts.AudioQuality, cdnOpts, opts.ProbeStreams)
+		return p.populateResolvedStreams(ctx, rm, pd, selectedPage.Dimension, requestedQN, explicitQN, hasAuthCookie, preferredCodec, opts.AudioQuality, cdnOpts, opts.ProbeStreams)
 
 	case ContentTypeBangumi:
 		sr, activeCookie, err := p.fetchBangumiSeason(ctx, target, baseCookie)
@@ -454,7 +452,7 @@ func (p *Parser) resolveSinglePlayableForDownload(
 			Cookie:       activeCookie,
 		}
 		dim := biliDimension{Width: ep.Dimension.Width, Height: ep.Dimension.Height}
-		return p.populateResolvedStreams(ctx, rm, pd, dim, requestedQN, explicitQN, preferredCodec, opts.AudioQuality, cdnOpts, opts.ProbeStreams)
+		return p.populateResolvedStreams(ctx, rm, pd, dim, requestedQN, explicitQN, hasAuthCookie, preferredCodec, opts.AudioQuality, cdnOpts, opts.ProbeStreams)
 
 	case ContentTypeCheese:
 		cs, activeCookie, err := p.fetchCheeseSeason(ctx, target, baseCookie)
@@ -465,7 +463,7 @@ func (p *Parser) resolveSinglePlayableForDownload(
 		if err != nil {
 			return nil, err
 		}
-		pd, err := p.fetchCheesePlayData(ctx, ep, activeCookie, initialQN, requestedQN, explicitQN)
+		pd, err := p.fetchCheesePlayData(ctx, ep, activeCookie, initialQN, requestedQN, explicitQN, preferFormat)
 		if err != nil {
 			return nil, err
 		}
@@ -504,7 +502,7 @@ func (p *Parser) resolveSinglePlayableForDownload(
 			PublishDate:  formatShanghaiDate(ep.ReleaseDate),
 			Cookie:       activeCookie,
 		}
-		return p.populateResolvedStreams(ctx, rm, pd, biliDimension{}, requestedQN, explicitQN, preferredCodec, opts.AudioQuality, cdnOpts, opts.ProbeStreams)
+		return p.populateResolvedStreams(ctx, rm, pd, biliDimension{}, requestedQN, explicitQN, hasAuthCookie, preferredCodec, opts.AudioQuality, cdnOpts, opts.ProbeStreams)
 
 	default:
 		return nil, contract.ErrBadRequest("不支持解析该类型的哔哩哔哩下载资源")
@@ -518,6 +516,7 @@ func (p *Parser) populateResolvedStreams(
 	dim biliDimension,
 	requestedQN int,
 	explicitQN bool,
+	hasAuthCookie bool,
 	preferredCodec string,
 	preferredAudioID int,
 	cdnOpts CDNOptions,
@@ -530,7 +529,7 @@ func (p *Parser) populateResolvedStreams(
 		return nil, contract.ErrBadRequest("该视频受 DRM 版权保护，暂不支持解析下载")
 	}
 
-	qualities, codecs, isVIP := buildQualityDiscovery(pd, requestedQN, explicitQN)
+	qualities, codecs, isVIP := buildQualityDiscovery(pd, requestedQN, explicitQN, hasAuthCookie)
 	rm.AvailableQualities = qualities
 	rm.AvailableCodecs = codecs
 	rm.IsPreview = pd.IsPreview == 1
@@ -698,7 +697,7 @@ func pickCollectionTargetEpisode(target *parsedBiliTarget, col *EpisodeCollectio
 			kind:     ContentTypeUGC,
 			bvid:     target.bvid,
 			aid:      target.aid,
-			page:     1,
+			page:     max(1, target.page),
 			pageSize: target.pageSize,
 		}, nil
 	}
@@ -728,7 +727,7 @@ func parseRedirectTarget(redirectURL string) *parsedBiliTarget {
 		return nil
 	}
 	t := parseBiliURLTarget(parsed.Parsed)
-	if t == nil || t.kind == ContentTypeUGC {
+	if t == nil || (t.kind != ContentTypeBangumi && t.kind != ContentTypeCheese) {
 		return nil
 	}
 	return t

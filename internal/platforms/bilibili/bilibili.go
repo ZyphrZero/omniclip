@@ -25,7 +25,11 @@ import (
 	"github.com/ZyphrZero/omniclip/internal/shareurl"
 )
 
-const defaultAPIBaseURL = "https://api.bilibili.com"
+const (
+	defaultAPIBaseURL = "https://api.bilibili.com"
+	buvidCacheTTL     = 1 * time.Hour
+	buvidFailCooldown = 30 * time.Second
+)
 
 var (
 	reExactBVID        = regexp.MustCompile(`(?i)^BV[0-9A-Za-z]{10}$`)
@@ -33,8 +37,8 @@ var (
 	reVideoPathID      = regexp.MustCompile(`(?i)^/video/(BV[0-9A-Za-z]{10}|av[1-9][0-9]{0,19})/?$`)
 	rePositiveDigitsID = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 	reHasBuvid3        = regexp.MustCompile(`(?i)(?:^|;)\s*buvid3=`)
+	reHasBuvid4        = regexp.MustCompile(`(?i)(?:^|;)\s*buvid4=`)
 	reStripBuvid       = regexp.MustCompile(`(?i)(?:^|;)\s*buvid[34]=[^;]*`)
-	reHasSessData      = regexp.MustCompile(`(?i)(?:^|;)\s*SESSDATA=[^;\s]+`)
 )
 
 // Options configures endpoints, optional native Web QR-code login, and local session persistence
@@ -63,13 +67,24 @@ type Parser struct {
 	wbiMixinKey    string
 	wbiExpiresAt   time.Time
 	wbiLastAttempt time.Time
+	wbiFailCount   int
+	wbiGen         uint64
 	wbiInFlight    chan struct{}
 
 	ticketMu          sync.Mutex
 	biliTicket        string
 	ticketExpiresAt   time.Time
 	ticketLastAttempt time.Time
+	ticketFailCount   int
 	ticketInFlight    chan struct{}
+
+	spiMu          sync.Mutex
+	spiBuvid3      string
+	spiBuvid4      string
+	spiExpiresAt   time.Time
+	spiLastAttempt time.Time
+	spiFailCount   int
+	spiInFlight    chan struct{}
 }
 
 // New constructs a hermetic unified Bilibili Parser backed by client (or httpx.NewDefaultClient() if nil).
@@ -210,7 +225,13 @@ func (p *Parser) Info() registry.PlatformInfo {
 }
 
 func hasAuthenticatedSessData(cookie string) bool {
-	return reHasSessData.MatchString(cookie)
+	jar := parseBiliSafeCookies(cookie)
+	for k, v := range jar.values {
+		if strings.EqualFold(k, "SESSDATA") && v != "" && !isBiliCookieTombstone(v) && isValidBiliCookieToken("SESSDATA", v) {
+			return true
+		}
+	}
+	return false
 }
 
 // Parse resolves Bilibili UGC videos, multi-P, ugc_season, festival, Bangumi/PGC, Cheese courses,
@@ -246,7 +267,7 @@ func (p *Parser) parseResolvedTarget(
 	case ContentTypeCheese:
 		return p.parseCheese(ctx, req, target, baseCookie, hasAuthCookie)
 	case ContentTypeFavlist, ContentTypeSeasonList, ContentTypeSeriesList, ContentTypeSpace:
-		return p.parseCollection(ctx, req, target, baseCookie, hasAuthCookie)
+		return p.parseCollection(ctx, req, target, baseCookie, hasAuthCookie, allowRedirect)
 	default:
 		return nil, contract.ErrBadRequest("无效的哔哩哔哩视频链接或标识")
 	}
@@ -337,12 +358,18 @@ func (p *Parser) parseUGC(
 
 	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
 	preferredCodec := normalizePreferredCodec(req.Param("codec", ""))
-	playData, err := p.fetchUGCPlayData(ctx, req, vd, target, selectedPage.Cid, activeCookie, hasAuthCookie, requestedQN, requestedQN, explicitQN)
+	preferFormat := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Param("format", ""), req.Param("stream_mode", ""))))
+	wantDASH := preferFormat == "dash" || (preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive" && hasAuthCookie)
+	initialQN := requestedQN
+	if wantDASH && hasAuthCookie {
+		initialQN = 127
+	}
+	playData, err := p.fetchUGCPlayData(ctx, req, vd, target, selectedPage.Cid, activeCookie, hasAuthCookie, initialQN, requestedQN, explicitQN)
 	if err != nil {
 		return nil, err
 	}
 
-	media, ok := buildBilibiliMedia(vd, selectedPage, target.page, playData, requestedQN, explicitQN, preferredCodec)
+	media, ok := buildBilibiliMedia(vd, selectedPage, target.page, playData, requestedQN, explicitQN, preferredCodec, hasAuthCookie)
 	if !ok || media == nil {
 		return nil, contract.ErrNotFound("无法获取哔哩哔哩视频直链")
 	}
@@ -370,12 +397,17 @@ func (p *Parser) parseBangumi(
 	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
 	preferredCodec := normalizePreferredCodec(req.Param("codec", ""))
 	preferFormat := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Param("format", ""), req.Param("stream_mode", ""))))
-	pd, err := p.fetchBangumiPlayData(ctx, ep, activeCookie, requestedQN, requestedQN, explicitQN, preferFormat)
+	wantDASH := preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive"
+	initialQN := requestedQN
+	if wantDASH && hasAuthCookie {
+		initialQN = 127
+	}
+	pd, err := p.fetchBangumiPlayData(ctx, ep, activeCookie, initialQN, requestedQN, explicitQN, preferFormat)
 	if err != nil {
 		return nil, err
 	}
 
-	media, ok := buildBangumiMedia(sr, ep, pageIdx, len(rawEps), unifiedEps, pd, requestedQN, explicitQN, preferredCodec)
+	media, ok := buildBangumiMedia(sr, ep, pageIdx, len(rawEps), unifiedEps, pd, requestedQN, explicitQN, preferredCodec, hasAuthCookie)
 	if !ok || media == nil {
 		return nil, contract.ErrNotFound("无法获取哔哩哔哩番剧视频直链")
 	}
@@ -402,12 +434,18 @@ func (p *Parser) parseCheese(
 
 	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
 	preferredCodec := normalizePreferredCodec(req.Param("codec", ""))
-	pd, err := p.fetchCheesePlayData(ctx, ep, activeCookie, requestedQN, requestedQN, explicitQN)
+	preferFormat := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Param("format", ""), req.Param("stream_mode", ""))))
+	wantDASH := preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive"
+	initialQN := requestedQN
+	if wantDASH && hasAuthCookie {
+		initialQN = 127
+	}
+	pd, err := p.fetchCheesePlayData(ctx, ep, activeCookie, initialQN, requestedQN, explicitQN, preferFormat)
 	if err != nil {
 		return nil, err
 	}
 
-	media, ok := buildCheeseMedia(cs, ep, pageIdx, unifiedEps, pd, requestedQN, explicitQN, preferredCodec)
+	media, ok := buildCheeseMedia(cs, ep, pageIdx, unifiedEps, pd, requestedQN, explicitQN, preferredCodec, hasAuthCookie)
 	if !ok || media == nil {
 		return nil, contract.ErrNotFound("无法获取哔哩哔哩课程视频直链")
 	}
@@ -421,8 +459,9 @@ func (p *Parser) parseCollection(
 	target *parsedBiliTarget,
 	baseCookie string,
 	hasAuthCookie bool,
+	allowRedirect bool,
 ) (*registry.ParseResult, error) {
-	col, err := p.expandNonUGCTarget(ctx, target, baseCookie, max(1, target.page), target.pageSize)
+	col, err := p.expandNonUGCTarget(ctx, target, baseCookie, max(1, target.collectionPage), target.pageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -430,7 +469,7 @@ func (p *Parser) parseCollection(
 	if err != nil {
 		return nil, err
 	}
-	res, err := p.parseUGC(ctx, req, epTarget, baseCookie, hasAuthCookie, true)
+	res, err := p.parseUGC(ctx, req, epTarget, baseCookie, hasAuthCookie, allowRedirect)
 	if err != nil {
 		return nil, err
 	}
@@ -520,22 +559,40 @@ func (p *Parser) fetchUGCPlayData(
 		dashQ := buildBaseQuery(qn, true)
 
 		// 1. Prefer official WBI-signed `/x/player/wbi/playurl` when WBI keys are available.
-		if mixinKey := p.getWBIMixinKey(ctx, activeCookie); mixinKey != "" {
+		// On `-403` / HTTP 403 (expired WBI key), invalidate the failed key and retry once with a refreshed key.
+		for attempt := 0; attempt < 2; attempt++ {
+			mixinKey := p.getWBIMixinKey(ctx, activeCookie)
+			if mixinKey == "" {
+				break
+			}
 			wbiEndpoint := p.apiBaseURL + "/x/player/wbi/playurl?" + signWBIQuery(dashQ, mixinKey, time.Now())
-			if wbiResp, wbiStatus, wbiErr := fetchOnce(wbiEndpoint); wbiErr != nil {
+			wbiResp, wbiStatus, wbiErr := fetchOnce(wbiEndpoint)
+			if wbiErr != nil {
 				var appErr *contract.AppError
 				if errors.As(wbiErr, &appErr) && (appErr.Code == contract.CodeTooManyRequests || appErr.Code == contract.CodeGatewayTimeout || appErr.Code == contract.CodeBadRequest) {
 					return nil, nil, wbiErr
 				}
-			} else if wbiStatus >= 200 && wbiStatus < 300 && wbiResp.Code == 0 && hasPlayableStream(wbiResp.Data) {
-				return wbiResp.Data, wbiResp, nil
-			} else if wbiResp != nil && (wbiResp.Code == -403 || wbiStatus == http.StatusForbidden) {
-				p.invalidateWBIMixinKey()
+				break
 			}
+			if wbiStatus >= 200 && wbiStatus < 300 && wbiResp.Code == 0 && hasPlayableStream(wbiResp.Data) {
+				return wbiResp.Data, wbiResp, nil
+			}
+			if wbiResp != nil && (wbiResp.Code == -403 || wbiStatus == http.StatusForbidden) {
+				p.invalidateWBIMixinKey(mixinKey)
+				if attempt == 0 {
+					continue
+				}
+			}
+			break
 		}
 
 		// 2. Fallback to unsigned `/x/player/playurl` with DASH flags (preserves offline test compatibility).
-		dashResp, dashStatus, err := fetchOnce(p.apiBaseURL + "/x/player/playurl?" + dashQ.Encode())
+		fallbackQN := qn
+		if qn == 127 && targetQN > 0 && !explicitQN {
+			fallbackQN = targetQN
+		}
+		fallbackQ := buildBaseQuery(fallbackQN, true)
+		dashResp, dashStatus, err := fetchOnce(p.apiBaseURL + "/x/player/playurl?" + fallbackQ.Encode())
 		if err != nil {
 			return nil, nil, err
 		}
@@ -579,6 +636,9 @@ func (p *Parser) fetchUGCPlayData(
 }
 
 func extractInputURL(req *registry.ParseRequest) (rawURL string, invalidScheme bool) {
+	if req == nil {
+		return "", false
+	}
 	if raw := strings.TrimSpace(req.URL); raw != "" {
 		lower := strings.ToLower(raw)
 		if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.ContainsAny(raw, " \t\r\n") {
@@ -590,9 +650,17 @@ func extractInputURL(req *registry.ParseRequest) (rawURL string, invalidScheme b
 		if strings.Contains(raw, "://") {
 			return "", true
 		}
+		if bare, ok := shareurl.ExtractBareURL(raw, "bilibili"); ok && bare != nil {
+			return bare.URL, false
+		}
 	}
-	if u, ok := httpx.ExtractURL(req.RawText); ok {
-		return u, false
+	if rawText := strings.TrimSpace(req.RawText); rawText != "" {
+		if u, ok := httpx.ExtractURL(rawText); ok {
+			return u, false
+		}
+		if bare, ok := shareurl.ExtractBareURL(rawText, "bilibili"); ok && bare != nil {
+			return bare.URL, false
+		}
 	}
 	return "", false
 }
@@ -756,7 +824,7 @@ func normalizePreferredCodec(raw string) string {
 // and automatically retries once using real buvid3/buvid4 from `/x/frontend/finger/spi` and best-effort
 // `bili_ticket` from `GenWebTicket` if datacenter risk-control (412 / -352 / -412) triggers.
 func (p *Parser) biliGetJSON(ctx context.Context, endpoint, baseCookie string, dst any) (usedCookie string, status int, err error) {
-	cookie := ensureBuvidCookie(baseCookie)
+	cookie := p.applyCachedOrDefaultBuvidCookie(baseCookie)
 	if tok := p.cachedBiliTicket(); tok != "" {
 		cookie = appendBiliTicketCookie(cookie, tok)
 	}
@@ -768,7 +836,7 @@ func (p *Parser) biliGetJSON(ctx context.Context, endpoint, baseCookie string, d
 	if status == http.StatusPreconditionFailed || isBiliRiskBody(body) {
 		retriedCookie := cookie
 		changed := false
-		if realCookie := p.fetchRealBuvidCookie(ctx, retriedCookie); realCookie != "" {
+		if realCookie := p.fetchRealBuvidCookie(ctx, retriedCookie); realCookie != "" && realCookie != retriedCookie {
 			retriedCookie = realCookie
 			changed = true
 		}
@@ -801,7 +869,7 @@ func (p *Parser) doBiliGet(ctx context.Context, endpoint, cookie string) ([]byte
 		"Referer":    "https://www.bilibili.com/",
 		"Origin":     "https://www.bilibili.com",
 	}
-	if cookie != "" {
+	if cookie != "" && shareurl.AllowsCredentials("bilibili", endpoint) {
 		headers["Cookie"] = cookie
 	}
 	body, status, _, err := p.client.GetBytes(ctx, endpoint, headers, p.client.MaxBodyBytes())
@@ -818,11 +886,112 @@ func isBiliRiskBody(body []byte) bool {
 	return probe.Code == -352 || probe.Code == -412
 }
 
-func (p *Parser) fetchRealBuvidCookie(ctx context.Context, baseCookie string) string {
+func (p *Parser) cachedRealBuvid() (b3, b4 string) {
+	if p == nil {
+		return "", ""
+	}
+	p.spiMu.Lock()
+	defer p.spiMu.Unlock()
+	if p.spiBuvid3 != "" && time.Now().Before(p.spiExpiresAt) {
+		return p.spiBuvid3, p.spiBuvid4
+	}
+	return "", ""
+}
+
+func (p *Parser) applyCachedOrDefaultBuvidCookie(cookie string) string {
+	cookie = strings.Trim(cookie, " ;\t\r\n")
+	if reHasBuvid3.MatchString(cookie) {
+		return cookie
+	}
+	if b3, b4 := p.cachedRealBuvid(); b3 != "" {
+		var parts []string
+		if cookie != "" {
+			parts = append(parts, cookie)
+		}
+		parts = append(parts, "buvid3="+b3)
+		if b4 != "" && !reHasBuvid4.MatchString(cookie) {
+			parts = append(parts, "buvid4="+b4)
+		}
+		return strings.Join(parts, "; ")
+	}
+	return ensureBuvidCookie(cookie)
+}
+
+func (p *Parser) ensureRealBuvid(ctx context.Context) (string, string) {
+	if p == nil || p.client == nil {
+		return "", ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", ""
+	}
+
+	for {
+		p.spiMu.Lock()
+		now := time.Now()
+		if p.spiBuvid3 != "" && now.Before(p.spiExpiresAt) {
+			b3, b4 := p.spiBuvid3, p.spiBuvid4
+			p.spiMu.Unlock()
+			return b3, b4
+		}
+		if p.spiInFlight != nil {
+			ch := p.spiInFlight
+			p.spiMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return "", ""
+			}
+		}
+		if p.spiFailCount >= 2 && !p.spiLastAttempt.IsZero() && now.Sub(p.spiLastAttempt) < buvidFailCooldown {
+			p.spiMu.Unlock()
+			return "", ""
+		}
+
+		ch := make(chan struct{})
+		p.spiInFlight = ch
+		p.spiMu.Unlock()
+
+		bgCtx := context.WithoutCancel(ctx)
+		go func() {
+			b3, b4 := p.fetchRealBuvidRemote(bgCtx)
+
+			p.spiMu.Lock()
+			if b3 != "" {
+				p.spiBuvid3 = b3
+				p.spiBuvid4 = b4
+				p.spiExpiresAt = time.Now().Add(buvidCacheTTL)
+				p.spiFailCount = 0
+				p.spiLastAttempt = time.Time{}
+			} else {
+				p.spiFailCount++
+				p.spiLastAttempt = time.Now()
+			}
+			p.spiInFlight = nil
+			close(ch)
+			p.spiMu.Unlock()
+		}()
+
+		select {
+		case <-ch:
+			return p.cachedRealBuvid()
+		case <-ctx.Done():
+			return "", ""
+		}
+	}
+}
+
+func (p *Parser) fetchRealBuvidRemote(ctx context.Context) (string, string) {
+	spiCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
 	spiURL := p.apiBaseURL + "/x/frontend/finger/spi"
-	body, status, err := p.doBiliGet(ctx, spiURL, "")
+	body, status, err := p.doBiliGet(spiCtx, spiURL, "")
 	if err != nil || status < 200 || status >= 300 {
-		return ""
+		return "", ""
 	}
 	var spi struct {
 		Code int `json:"code"`
@@ -832,10 +1001,21 @@ func (p *Parser) fetchRealBuvidCookie(ctx context.Context, baseCookie string) st
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &spi); err != nil {
-		return ""
+		return "", ""
 	}
-	b3 := strings.TrimSpace(spi.Data.B3)
-	b4 := strings.TrimSpace(spi.Data.B4)
+	b3 := unquoteCookieValue(spi.Data.B3)
+	b4 := unquoteCookieValue(spi.Data.B4)
+	if isBiliCookieTombstone(b3) || !isValidBiliCookieToken("buvid3", b3) {
+		return "", ""
+	}
+	if isBiliCookieTombstone(b4) || !isValidBiliCookieToken("buvid4", b4) {
+		b4 = ""
+	}
+	return b3, b4
+}
+
+func (p *Parser) fetchRealBuvidCookie(ctx context.Context, baseCookie string) string {
+	b3, b4 := p.ensureRealBuvid(ctx)
 	if b3 == "" {
 		return ""
 	}
@@ -1081,7 +1261,7 @@ type SeasonEpisodeMeta struct {
 	DurationFormat string `json:"duration_format"`
 }
 
-func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string) (*contract.MediaData, bool) {
+func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string, hasAuthCookie bool) (*contract.MediaData, bool) {
 	primaryURL, qualityLabel, size, durationSec, backups, dashVideos, audioTracks, streamMode := extractPlayStreams(pd, selectedPage.Dimension, targetQN, explicitQN, preferredCodec)
 	if primaryURL == "" {
 		return nil, false
@@ -1116,7 +1296,7 @@ func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, 
 	if media.CreateTime <= 0 {
 		media.CreateTime = vd.Ctime
 	}
-	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeUGC, targetQN, explicitQN)
+	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeUGC, targetQN, explicitQN, hasAuthCookie)
 
 	// Populate rich `extra` metadata (multi-P episodes, UGC collection, IDs as strings, statistics).
 	bvid := vd.Bvid
@@ -1186,7 +1366,7 @@ func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, 
 	return media, true
 }
 
-func buildBangumiMedia(sr *pgcSeasonResult, ep pgcEpisode, pageIndex, totalEpisodes int, unifiedEps []UnifiedEpisode, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string) (*contract.MediaData, bool) {
+func buildBangumiMedia(sr *pgcSeasonResult, ep pgcEpisode, pageIndex, totalEpisodes int, unifiedEps []UnifiedEpisode, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string, hasAuthCookie bool) (*contract.MediaData, bool) {
 	dim := biliDimension{Width: ep.Dimension.Width, Height: ep.Dimension.Height}
 	primaryURL, qualityLabel, size, durationSec, backups, dashVideos, audioTracks, streamMode := extractPlayStreams(pd, dim, targetQN, explicitQN, preferredCodec)
 	if primaryURL == "" {
@@ -1220,7 +1400,7 @@ func buildBangumiMedia(sr *pgcSeasonResult, ep pgcEpisode, pageIndex, totalEpiso
 	}
 	media.CreateTime = ep.PubTime
 
-	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeBangumi, targetQN, explicitQN)
+	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeBangumi, targetQN, explicitQN, hasAuthCookie)
 	if sr.SeasonID > 0 {
 		media.Extra["season_id"] = strconv.FormatInt(sr.SeasonID, 10)
 	}
@@ -1263,7 +1443,7 @@ func buildBangumiMedia(sr *pgcSeasonResult, ep pgcEpisode, pageIndex, totalEpiso
 	return media, true
 }
 
-func buildCheeseMedia(cs *cheeseSeasonResult, ep cheeseEpisode, pageIndex int, unifiedEps []UnifiedEpisode, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string) (*contract.MediaData, bool) {
+func buildCheeseMedia(cs *cheeseSeasonResult, ep cheeseEpisode, pageIndex int, unifiedEps []UnifiedEpisode, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string, hasAuthCookie bool) (*contract.MediaData, bool) {
 	primaryURL, qualityLabel, size, durationSec, backups, dashVideos, audioTracks, streamMode := extractPlayStreams(pd, biliDimension{}, targetQN, explicitQN, preferredCodec)
 	if primaryURL == "" {
 		return nil, false
@@ -1291,7 +1471,7 @@ func buildCheeseMedia(cs *cheeseSeasonResult, ep cheeseEpisode, pageIndex int, u
 	}
 	media.CreateTime = ep.ReleaseDate
 
-	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeCheese, targetQN, explicitQN)
+	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeCheese, targetQN, explicitQN, hasAuthCookie)
 	if cs.SeasonID > 0 {
 		media.Extra["season_id"] = strconv.FormatInt(cs.SeasonID, 10)
 	}
@@ -1329,6 +1509,7 @@ func attachCommonPlayExtras(
 	contentType ContentType,
 	targetQN int,
 	explicitQN bool,
+	hasAuthCookie bool,
 ) {
 	if len(backups) > 0 {
 		media.VideoBackup = backups
@@ -1356,7 +1537,7 @@ func attachCommonPlayExtras(
 	if len(pd.AcceptDescription) > 0 {
 		media.Extra["accept_description"] = pd.AcceptDescription
 	}
-	qualities, codecs, isVIP := buildQualityDiscovery(pd, targetQN, explicitQN)
+	qualities, codecs, isVIP := buildQualityDiscovery(pd, targetQN, explicitQN, hasAuthCookie)
 	if len(qualities) > 0 {
 		media.Extra["available_qualities"] = qualities
 	}

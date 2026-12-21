@@ -1,4 +1,4 @@
-// Platform metadata, client-side share text URL hint detector, and formatting helpers.
+// Platform metadata, client-side share text URL hint detector, Bilibili download preferences, and formatting helpers.
 
 export const PLATFORM_META = {
   douyin: { label: "抖音", badge: "抖音", proxyType: "douyin" },
@@ -17,26 +17,40 @@ export const PLATFORM_META = {
 };
 
 const BARE_BILIBILI_ID_RE = /^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$/i;
+const DOUYIN_WORK_QUERY_RE = /[?&](?:modal_id|aweme_id|vid)=[A-Za-z0-9_-]+/i;
 
 export function isBareBilibiliId(text) {
   return BARE_BILIBILI_ID_RE.test(String(text || "").trim());
 }
 
 const HOST_HINTS = [
-  { pattern: /douyin\.com\/user\//i, platform: "douyinhome" },
-  { pattern: /(?:v\.douyin\.com|www\.douyin\.com|iesdouyin\.com)/i, platform: "douyin" },
-  { pattern: /(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i, platform: "xiaohongshu" },
   {
-    pattern: /(?:(?:space\.|www\.|m\.)?bilibili\.com|b23\.tv|bili2233\.cn|bili\.im|^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$)/i,
+    test: (s) => /douyin\.com\/user\//i.test(s) && !DOUYIN_WORK_QUERY_RE.test(s),
+    platform: "douyinhome",
+  },
+  {
+    pattern: /(?:v\.douyin\.com|(?:www\.|m\.|qingtao\.)?douyin\.com|(?:www\.|m\.)?iesdouyin\.com)/i,
+    platform: "douyin",
+  },
+  {
+    pattern: /(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|xhs\.com|rednote\.com)/i,
+    platform: "xiaohongshu",
+  },
+  {
+    pattern:
+      /(?:(?:space\.|www\.|m\.)?bilibili\.com|b23\.tv|bili2233\.cn|bili\.im|^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$|\bBV1[0-9A-Za-z]{9}\b)/i,
     platform: "bilibili",
   },
-  { pattern: /(?:kuaishou\.com|kwai\.com)/i, platform: "kuaishou" },
+  { pattern: /(?:kuaishou\.com|kwai\.com|chenzhongtech\.com|gifshow\.com)/i, platform: "kuaishou" },
   { pattern: /(?:weibo\.com|weibo\.cn|t\.cn)/i, platform: "weibo" },
   { pattern: /doubao\.com/i, platform: "doubao" },
-  { pattern: /(?:jimeng\.jianying\.com|dreamina\.capcut\.com)/i, platform: "jimeng" },
+  {
+    pattern: /(?:jimeng\.jianying\.com|jimeng\.com|v\.jimeng\.aiseet\.atry\.com|dreamina\.capcut\.com)/i,
+    platform: "jimeng",
+  },
   { pattern: /(?:music\.163\.com|163cn\.tv)/i, platform: "netease" },
-  { pattern: /toutiao\.com/i, platform: "toutiao" },
-  { pattern: /pipix\.com/i, platform: "pipixia" },
+  { pattern: /(?:toutiao\.com|ixigua\.com|365yg\.com)/i, platform: "toutiao" },
+  { pattern: /(?:pipix\.com|pipixia\.com)/i, platform: "pipixia" },
   { pattern: /(?:ippzone\.com|pipigx\.com)/i, platform: "pipigx" },
   { pattern: /(?:izuiyou\.com|xiaochuankeji\.cn)/i, platform: "zuiyou" },
 ];
@@ -56,6 +70,149 @@ export function getBilibiliContentTypeLabel(contentType) {
   return BILIBILI_CONTENT_TYPE_LABELS[String(contentType).toLowerCase()] || String(contentType).toUpperCase();
 }
 
+export function detectBilibiliSubtypeLabel(rawInput) {
+  const s = String(rawInput || "").trim();
+  if (!s) return "";
+
+  // Bare IDs
+  if (/^(?:ep|ss|md)[1-9]\d*$/i.test(s)) return "番剧 / 影视";
+  if (/^ml[1-9]\d*$/i.test(s)) return "收藏夹";
+  if (/^(?:BV[0-9A-Za-z]{10}|av[1-9]\d*)$/i.test(s)) return "投稿视频";
+
+  // Explicit Bilibili URL subtypes (in specificity order matching internal/platforms/bilibili/content_types.go)
+  if (/bilibili\.com\/cheese\/play\/(?:ep|ss)[1-9]\d*/i.test(s)) return "课堂课程";
+  if (/bilibili\.com\/bangumi\/(?:play\/(?:ep|ss)|media\/md)[1-9]\d*/i.test(s)) return "番剧 / 影视";
+  if (/bilibili\.com\/festival\/[A-Za-z0-9_-]+/i.test(s)) return "活动专题";
+  if (
+    /(?:bilibili\.com\/(?:list\/ml|medialist\/detail\/ml)[1-9]\d*|space\.bilibili\.com\/[1-9]\d*\/favlist)/i.test(s)
+  ) {
+    return "收藏夹";
+  }
+  if (
+    /(?:space\.bilibili\.com\/[1-9]\d*\/(?:lists\/[1-9]\d*|channel\/(?:collectiondetail|seriesdetail))|(?:www\.|m\.)?bilibili\.com\/(?:list\/[1-9]\d*|medialist\/play\/))/i.test(
+      s
+    )
+  ) {
+    return "合集 / 列表";
+  }
+  if (/space\.bilibili\.com\/[1-9]\d*(?:\/video)?(?:[/?#\s]|$)/i.test(s)) return "UP 主空间";
+  if (/(?:b23\.tv|bili2233\.cn|bili\.im)\/[A-Za-z0-9_-]+/i.test(s)) return "短链分享";
+  if (/(?:bilibili\.com\/video\/(?:BV[0-9A-Za-z]{10}|av[1-9]\d*)|\bBV1[0-9A-Za-z]{9}\b)/i.test(s)) {
+    return "投稿视频";
+  }
+
+  return "";
+}
+
+const BILI_DL_PREFS_STORAGE_KEY = "sv_studio_bili_dl_prefs_v1";
+
+const DEFAULT_BILI_DL_PREFS = Object.freeze({
+  mode: "video_audio",
+  container: "mp4",
+  audio_format: "original",
+  threads: 0,
+  speed_limit_kb: 0,
+  filename_template: "",
+  cdn_mirror_fallback: true,
+  quick_collapsed: false,
+  extras: Object.freeze({
+    cover: false,
+    embed_cover: false,
+    subtitles: false,
+    subtitle_format: "srt",
+    danmaku: false,
+    danmaku_format: "xml",
+    chapters: false,
+    metadata: false,
+    metadata_format: "nfo",
+  }),
+});
+
+const VALID_DL_MODES = new Set(["video_audio", "video_only", "audio_only"]);
+const VALID_DL_CONTAINERS = new Set(["mp4", "mkv"]);
+const VALID_DL_AUDIO_FORMATS = new Set(["original", "mp3"]);
+const VALID_SUBTITLE_FORMATS = new Set(["srt", "ass", "json"]);
+const VALID_DANMAKU_FORMATS = new Set(["xml", "ass"]);
+const VALID_METADATA_FORMATS = new Set(["nfo", "json"]);
+
+function normalizeNonNegInt(val, fallback = 0) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n);
+}
+
+function normalizeBiliDownloadPrefs(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const ex = src.extras && typeof src.extras === "object" ? src.extras : {};
+
+  const mode = VALID_DL_MODES.has(src.mode) ? src.mode : DEFAULT_BILI_DL_PREFS.mode;
+  const container = VALID_DL_CONTAINERS.has(src.container) ? src.container : DEFAULT_BILI_DL_PREFS.container;
+  const audioFormat = VALID_DL_AUDIO_FORMATS.has(src.audio_format)
+    ? src.audio_format
+    : DEFAULT_BILI_DL_PREFS.audio_format;
+
+  return {
+    mode,
+    container,
+    audio_format: audioFormat,
+    threads: normalizeNonNegInt(src.threads, DEFAULT_BILI_DL_PREFS.threads),
+    speed_limit_kb: normalizeNonNegInt(src.speed_limit_kb, DEFAULT_BILI_DL_PREFS.speed_limit_kb),
+    filename_template: typeof src.filename_template === "string" ? src.filename_template : "",
+    cdn_mirror_fallback:
+      typeof src.cdn_mirror_fallback === "boolean"
+        ? src.cdn_mirror_fallback
+        : DEFAULT_BILI_DL_PREFS.cdn_mirror_fallback,
+    quick_collapsed:
+      typeof src.quick_collapsed === "boolean" ? src.quick_collapsed : DEFAULT_BILI_DL_PREFS.quick_collapsed,
+    extras: {
+      cover: typeof ex.cover === "boolean" ? ex.cover : DEFAULT_BILI_DL_PREFS.extras.cover,
+      embed_cover: typeof ex.embed_cover === "boolean" ? ex.embed_cover : DEFAULT_BILI_DL_PREFS.extras.embed_cover,
+      subtitles: typeof ex.subtitles === "boolean" ? ex.subtitles : DEFAULT_BILI_DL_PREFS.extras.subtitles,
+      subtitle_format: VALID_SUBTITLE_FORMATS.has(ex.subtitle_format)
+        ? ex.subtitle_format
+        : DEFAULT_BILI_DL_PREFS.extras.subtitle_format,
+      danmaku: typeof ex.danmaku === "boolean" ? ex.danmaku : DEFAULT_BILI_DL_PREFS.extras.danmaku,
+      danmaku_format: VALID_DANMAKU_FORMATS.has(ex.danmaku_format)
+        ? ex.danmaku_format
+        : DEFAULT_BILI_DL_PREFS.extras.danmaku_format,
+      chapters: typeof ex.chapters === "boolean" ? ex.chapters : DEFAULT_BILI_DL_PREFS.extras.chapters,
+      metadata: typeof ex.metadata === "boolean" ? ex.metadata : DEFAULT_BILI_DL_PREFS.extras.metadata,
+      metadata_format: VALID_METADATA_FORMATS.has(ex.metadata_format)
+        ? ex.metadata_format
+        : DEFAULT_BILI_DL_PREFS.extras.metadata_format,
+    },
+  };
+}
+
+export function loadBiliDownloadPrefs() {
+  try {
+    const raw = localStorage.getItem(BILI_DL_PREFS_STORAGE_KEY);
+    if (!raw) return normalizeBiliDownloadPrefs(null);
+    return normalizeBiliDownloadPrefs(JSON.parse(raw));
+  } catch {
+    return normalizeBiliDownloadPrefs(null);
+  }
+}
+
+export function saveBiliDownloadPrefs(partial = {}) {
+  const current = loadBiliDownloadPrefs();
+  const patch = partial && typeof partial === "object" ? partial : {};
+  const merged = normalizeBiliDownloadPrefs({
+    ...current,
+    ...patch,
+    extras: {
+      ...current.extras,
+      ...(patch.extras && typeof patch.extras === "object" ? patch.extras : {}),
+    },
+  });
+  try {
+    localStorage.setItem(BILI_DL_PREFS_STORAGE_KEY, JSON.stringify(merged));
+  } catch {
+    // ignore private-browsing / storage quota failures
+  }
+  return merged;
+}
+
 export function sanitizeFilename(raw, fallback = "media") {
   const s = String(raw || "")
     .replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
@@ -68,6 +225,8 @@ export function sanitizeFilename(raw, fallback = "media") {
     .replace(/[\s._-]+$/g, "");
   return s || fallback;
 }
+
+export const sanitizeBilibiliFilename = sanitizeFilename;
 
 export function buildSanitizedFilename(parts, fallback = "media") {
   const seen = new Set();
@@ -120,11 +279,13 @@ export function formatEta(seconds) {
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
 }
 
+export const formatETA = formatEta;
+
 export function detectPlatformHint(text) {
   const s = (text || "").trim();
   if (!s) return null;
   for (const rule of HOST_HINTS) {
-    if (rule.pattern.test(s)) {
+    if (typeof rule.test === "function" ? rule.test(s) : rule.pattern.test(s)) {
       return rule.platform;
     }
   }
@@ -184,18 +345,55 @@ export async function copyTextToClipboard(text) {
   return ok;
 }
 
-export function showToast(message, type = "info") {
+export function showToast(message, type = "info", options = {}) {
   const container = document.getElementById("toastContainer");
   if (!container) return;
+
+  const opts = options && typeof options === "object" ? options : {};
+  const hasAction = Boolean(opts.actionLabel) && typeof opts.onAction === "function";
+  const durationMs =
+    Number.isFinite(Number(opts.durationMs)) && Number(opts.durationMs) > 0
+      ? Number(opts.durationMs)
+      : hasAction
+        ? 5600
+        : 3200;
+
   const el = document.createElement("div");
   el.className = `toast toast-${type}`;
-  el.textContent = message;
-  container.appendChild(el);
-  setTimeout(() => {
+
+  const msgSpan = document.createElement("span");
+  msgSpan.textContent = String(message ?? "");
+  el.appendChild(msgSpan);
+
+  let dismissed = false;
+  let hideTimer = null;
+
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
     el.style.opacity = "0";
     el.style.transition = "opacity 0.2s ease";
     setTimeout(() => el.remove(), 220);
-  }, 3200);
+  };
+
+  if (hasAction) {
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.className = "toast-action-btn";
+    actionBtn.textContent = String(opts.actionLabel);
+    actionBtn.addEventListener("click", () => {
+      dismiss();
+      opts.onAction();
+    });
+    el.appendChild(actionBtn);
+  }
+
+  container.appendChild(el);
+  hideTimer = setTimeout(dismiss, durationMs);
 }
 
 export function downloadBlobFile(content, filename, mimeType = "text/plain;charset=utf-8") {

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,9 +17,11 @@ import (
 )
 
 const (
-	maxFMP4MetaBoxBytes = 4 << 20  // 4 MiB ceiling for ftyp/moov/moof metadata boxes
-	maxFMP4SkipBoxBytes = 16 << 20 // 16 MiB ceiling for skipped boxes like sidx/free/mfra
-	muxFileIOBufSize    = 256 << 10
+	maxFMP4MetaBoxBytes        = 4 << 20  // 4 MiB ceiling for ftyp/moov/moof metadata boxes
+	maxFMP4SkipBoxBytes        = 16 << 20 // 16 MiB ceiling for a single skipped/intervening auxiliary box
+	maxFMP4CumulativeSkipBytes = 32 << 20 // 32 MiB ceiling for cumulative skipped/intervening auxiliary boxes
+	maxFMP4CumulativeSkipBoxes = 64       // maximum skipped/intervening auxiliary boxes before or between fragments
+	muxFileIOBufSize           = 256 << 10
 )
 
 var (
@@ -179,51 +183,66 @@ func readFMP4FullBox(r io.Reader, h fmp4BoxHeader, limit int64) ([]byte, error) 
 	return buf, nil
 }
 
-func skipFMP4BoxPayload(r io.Reader, h fmp4BoxHeader) error {
+func skipFMP4BoxPayloadBounded(r io.Reader, h fmp4BoxHeader, maxSingleBytes, remainingTotalBytes int64) (int64, error) {
+	if remainingTotalBytes < h.headerLen {
+		return 0, fmt.Errorf("%w: cumulative skipped boxes exceed %d bytes", ErrInvalidFMP4, maxFMP4CumulativeSkipBytes)
+	}
+	remPayloadBudget := remainingTotalBytes - h.headerLen
 	if h.payloadSize == 0 {
-		return nil
+		return h.headerLen, nil
 	}
 	if h.payloadSize < 0 {
-		n, err := io.CopyN(io.Discard, r, maxFMP4SkipBoxBytes+1)
+		limit := maxSingleBytes
+		if remPayloadBudget < limit {
+			limit = remPayloadBudget
+		}
+		n, err := io.CopyN(io.Discard, r, limit+1)
 		if errors.Is(err, io.EOF) {
-			return nil
+			return h.headerLen + n, nil
 		}
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if n > maxFMP4SkipBoxBytes {
-			return fmt.Errorf("%w: unbounded skipped box %q exceeds %d bytes", ErrInvalidFMP4, h.boxType, maxFMP4SkipBoxBytes)
+		if n > limit {
+			return 0, fmt.Errorf("%w: unbounded skipped box %q exceeds %d bytes", ErrInvalidFMP4, h.boxType, limit)
 		}
-		return nil
+		return h.headerLen + n, nil
 	}
-	if h.payloadSize > maxFMP4SkipBoxBytes {
-		return fmt.Errorf("%w: skipped box %q size %d too large", ErrInvalidFMP4, h.boxType, h.payloadSize)
+	if h.payloadSize > maxSingleBytes {
+		return 0, fmt.Errorf("%w: skipped box %q size %d too large", ErrInvalidFMP4, h.boxType, h.payloadSize)
+	}
+	if h.payloadSize > remPayloadBudget {
+		return 0, fmt.Errorf("%w: cumulative skipped boxes exceed %d bytes", ErrInvalidFMP4, maxFMP4CumulativeSkipBytes)
 	}
 	n, err := io.CopyN(io.Discard, r, h.payloadSize)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
+			return 0, err
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return fmt.Errorf("%w: truncated skipped box %q: %w", ErrInvalidFMP4, h.boxType, io.ErrUnexpectedEOF)
+			return 0, fmt.Errorf("%w: truncated skipped box %q: %w", ErrInvalidFMP4, h.boxType, io.ErrUnexpectedEOF)
 		}
-		return err
+		return 0, err
 	}
 	if n != h.payloadSize {
-		return fmt.Errorf("%w: truncated skipped box %q: %w", ErrInvalidFMP4, h.boxType, io.ErrUnexpectedEOF)
+		return 0, fmt.Errorf("%w: truncated skipped box %q: %w", ErrInvalidFMP4, h.boxType, io.ErrUnexpectedEOF)
 	}
-	return nil
+	return h.headerLen + n, nil
 }
 
 type fmp4TrackStream struct {
-	r         io.Reader
-	trackID   uint32
-	timescale uint32
-	ftyp      []byte
-	moov      []byte
-	curMoof   []byte
-	curTime   float64
-	eof       bool
+	r                io.Reader
+	trackID          uint32
+	origTrackID      uint32
+	timescale        uint32
+	defaultSampleDur uint32
+	ftyp             []byte
+	moov             []byte
+	curMoof          []byte
+	curTime          float64
+	curDur           float64
+	totalAuxBytes    int64
+	eof              bool
 }
 
 func openFMP4TrackStream(ctx context.Context, r io.Reader, targetTrackID uint32) (*fmp4TrackStream, error) {
@@ -235,6 +254,7 @@ func openFMP4TrackStream(ctx context.Context, r io.Reader, targetTrackID uint32)
 		trackID: targetTrackID,
 	}
 	firstBox := true
+	skippedBoxes := 0
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -266,6 +286,9 @@ func openFMP4TrackStream(ctx context.Context, r io.Reader, targetTrackID uint32)
 			}
 			ts.ftyp = box
 		case "moov":
+			if len(ts.moov) > 0 {
+				return nil, fmt.Errorf("%w: duplicate moov box", ErrInvalidFMP4)
+			}
 			box, err := readFMP4FullBox(r, h, maxFMP4MetaBoxBytes)
 			if err != nil {
 				return nil, err
@@ -284,15 +307,24 @@ func openFMP4TrackStream(ctx context.Context, r io.Reader, targetTrackID uint32)
 			ts.curMoof = box
 			return ts, nil
 		default:
-			if err := skipFMP4BoxPayload(r, h); err != nil {
+			skippedBoxes++
+			if skippedBoxes > maxFMP4CumulativeSkipBoxes {
+				return nil, fmt.Errorf("%w: exceeded maximum skipped boxes before moof (%d)", ErrInvalidFMP4, maxFMP4CumulativeSkipBoxes)
+			}
+			used, err := skipFMP4BoxPayloadBounded(r, h, maxFMP4SkipBoxBytes, maxFMP4CumulativeSkipBytes-ts.totalAuxBytes)
+			if err != nil {
 				return nil, err
 			}
+			ts.totalAuxBytes += used
 		}
 	}
 }
 
 func (s *fmp4TrackStream) advanceToNextMoof(ctx context.Context) error {
+	nextFallbackTime := s.curTime + s.curDur
 	s.curMoof = nil
+	s.curDur = 0
+	skippedBoxes := 0
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -307,23 +339,36 @@ func (s *fmp4TrackStream) advanceToNextMoof(ctx context.Context) error {
 			}
 			return err
 		}
-		if h.boxType == "moof" {
+		switch h.boxType {
+		case "moov":
+			return fmt.Errorf("%w: duplicate moov box in fragment stream", ErrInvalidFMP4)
+		case "moof":
 			box, err := readFMP4FullBox(s.r, h, maxFMP4MetaBoxBytes)
 			if err != nil {
 				return err
 			}
-			s.curMoof = box
-			t, hasTFDT, err := extractMoofDecodeTimeSec(box, s.timescale)
+			t, hasTFDT, dur, err := extractMoofTimingSec(box, s.origTrackID, s.timescale, s.defaultSampleDur)
 			if err != nil {
 				return err
 			}
 			if hasTFDT {
 				s.curTime = t
+			} else {
+				s.curTime = nextFallbackTime
 			}
+			s.curDur = dur
+			s.curMoof = box
 			return nil
-		}
-		if err := skipFMP4BoxPayload(s.r, h); err != nil {
-			return err
+		default:
+			skippedBoxes++
+			if skippedBoxes > maxFMP4CumulativeSkipBoxes {
+				return fmt.Errorf("%w: exceeded maximum skipped boxes between fragments (%d)", ErrInvalidFMP4, maxFMP4CumulativeSkipBoxes)
+			}
+			used, err := skipFMP4BoxPayloadBounded(s.r, h, maxFMP4SkipBoxBytes, maxFMP4CumulativeSkipBytes-s.totalAuxBytes)
+			if err != nil {
+				return err
+			}
+			s.totalAuxBytes += used
 		}
 	}
 }
@@ -337,14 +382,16 @@ func (s *fmp4TrackStream) writeCurrentFragment(ctx context.Context, w io.Writer,
 	if len(s.curMoof) == 0 {
 		return nil
 	}
-	if err := patchMoofInPlace(s.curMoof, s.trackID, seqNum); err != nil {
+	if err := patchMoofInPlace(s.curMoof, s.origTrackID, s.trackID, seqNum); err != nil {
 		return err
 	}
 	if _, err := w.Write(s.curMoof); err != nil {
 		return err
 	}
 
-	// Read the paired mdat box immediately following moof and stream its payload zero-buffering.
+	// Stream any bounded intervening auxiliary boxes verbatim (preserving moof-to-mdat trun.data_offset)
+	// followed by the paired mdat payload zero-buffering.
+	interveningBoxes := 0
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -358,15 +405,18 @@ func (s *fmp4TrackStream) writeCurrentFragment(ctx context.Context, w io.Writer,
 			}
 			return err
 		}
-		if h.boxType == "moof" {
+		switch h.boxType {
+		case "moof":
 			return fmt.Errorf("%w: encountered moof without preceding mdat", ErrInvalidFMP4)
-		}
-		if h.boxType == "mdat" {
-			if _, err := w.Write(h.rawHeader); err != nil {
-				return err
-			}
+		case "moov":
+			return fmt.Errorf("%w: duplicate moov box between moof and mdat", ErrInvalidFMP4)
+		case "ftyp":
+			return fmt.Errorf("%w: unexpected ftyp box between moof and mdat", ErrInvalidFMP4)
+		case "mdat":
 			if h.payloadSize < 0 {
-				_, err = io.CopyBuffer(w, s.r, copyBuf)
+				return fmt.Errorf("%w: unbounded size==0 mdat box cannot be interleaved", ErrUnsupportedFMP4Codec)
+			}
+			if _, err := w.Write(h.rawHeader); err != nil {
 				return err
 			}
 			if h.payloadSize > 0 {
@@ -379,9 +429,33 @@ func (s *fmp4TrackStream) writeCurrentFragment(ctx context.Context, w io.Writer,
 				}
 			}
 			return nil
-		}
-		if err := skipFMP4BoxPayload(s.r, h); err != nil {
-			return err
+		default:
+			interveningBoxes++
+			if interveningBoxes > maxFMP4CumulativeSkipBoxes {
+				return fmt.Errorf("%w: exceeded maximum intervening boxes between moof and mdat (%d)", ErrInvalidFMP4, maxFMP4CumulativeSkipBoxes)
+			}
+			if h.payloadSize < 0 {
+				return fmt.Errorf("%w: unbounded size==0 box %q between moof and mdat", ErrInvalidFMP4, h.boxType)
+			}
+			if h.payloadSize > maxFMP4SkipBoxBytes {
+				return fmt.Errorf("%w: box %q between moof and mdat size %d too large", ErrInvalidFMP4, h.boxType, h.payloadSize)
+			}
+			if h.headerLen > maxFMP4CumulativeSkipBytes-s.totalAuxBytes || h.payloadSize > maxFMP4CumulativeSkipBytes-s.totalAuxBytes-h.headerLen {
+				return fmt.Errorf("%w: cumulative auxiliary boxes exceed %d bytes", ErrInvalidFMP4, maxFMP4CumulativeSkipBytes)
+			}
+			s.totalAuxBytes += h.headerLen + h.payloadSize
+			if _, err := w.Write(h.rawHeader); err != nil {
+				return err
+			}
+			if h.payloadSize > 0 {
+				n, err := io.CopyBuffer(w, io.LimitReader(s.r, h.payloadSize), copyBuf)
+				if err != nil {
+					return err
+				}
+				if n != h.payloadSize {
+					return fmt.Errorf("%w: truncated %q box between moof and mdat (%d/%d bytes): %w", ErrInvalidFMP4, h.boxType, n, h.payloadSize, io.ErrUnexpectedEOF)
+				}
+			}
 		}
 	}
 }
@@ -430,13 +504,32 @@ func MuxFMP4Files(ctx context.Context, videoPath, audioPath, outputPath string) 
 	if err != nil {
 		return fmt.Errorf("open video fmp4: %w", err)
 	}
-	defer vf.Close()
+	defer func() {
+		if vf != nil {
+			_ = vf.Close()
+		}
+	}()
 
 	af, err := os.Open(audioPath)
 	if err != nil {
 		return fmt.Errorf("open audio fmp4: %w", err)
 	}
-	defer af.Close()
+	defer func() {
+		if af != nil {
+			_ = af.Close()
+		}
+	}()
+
+	closeInputs := func() {
+		if vf != nil {
+			_ = vf.Close()
+			vf = nil
+		}
+		if af != nil {
+			_ = af.Close()
+			af = nil
+		}
+	}
 
 	outDir := filepath.Dir(outputPath)
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -450,7 +543,7 @@ func MuxFMP4Files(ctx context.Context, videoPath, audioPath, outputPath string) 
 	tmpPath := tmpFile.Name()
 	cleanupTmp := func() {
 		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
+		removeMuxTempFile(tmpPath)
 	}
 
 	bufOut := bufio.NewWriterSize(tmpFile, muxFileIOBufSize)
@@ -460,6 +553,7 @@ func MuxFMP4Files(ctx context.Context, videoPath, audioPath, outputPath string) 
 		bufio.NewReaderSize(af, muxFileIOBufSize),
 		bufOut,
 	)
+	closeInputs()
 	if err != nil {
 		cleanupTmp()
 		return err
@@ -473,18 +567,34 @@ func MuxFMP4Files(ctx context.Context, videoPath, audioPath, outputPath string) 
 		return fmt.Errorf("sync mux output: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		removeMuxTempFile(tmpPath)
 		return fmt.Errorf("close mux output: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		_ = os.Remove(tmpPath)
+		removeMuxTempFile(tmpPath)
 		return err
 	}
 	if err := renameMuxFileAtomic(tmpPath, outputPath); err != nil {
-		_ = os.Remove(tmpPath)
+		removeMuxTempFile(tmpPath)
 		return fmt.Errorf("commit mux output: %w", err)
 	}
 	return nil
+}
+
+func removeMuxTempFile(path string) {
+	if path == "" {
+		return
+	}
+	err := os.Remove(path)
+	if err == nil || os.IsNotExist(err) || runtime.GOOS != "windows" {
+		return
+	}
+	for attempt := 1; attempt <= 4; attempt++ {
+		time.Sleep(time.Duration(attempt) * 20 * time.Millisecond)
+		if err = os.Remove(path); err == nil || os.IsNotExist(err) {
+			return
+		}
+	}
 }
 
 func renameMuxFileAtomic(src, dst string) error {
@@ -513,39 +623,45 @@ func prepareFMP4Mux(ctx context.Context, videoR, audioR io.Reader) (*fmp4MuxSess
 		return nil, fmt.Errorf("audio init: %w", err)
 	}
 
-	mergedMoov, vTS, aTS, err := mergeFMP4Moov(vid.moov, aud.moov)
+	meta, err := mergeFMP4Moov(vid.moov, aud.moov)
 	if err != nil {
 		return nil, err
 	}
-	vid.timescale = vTS
-	aud.timescale = aTS
+	vid.origTrackID = meta.vOrigTrackID
+	vid.timescale = meta.vTimescale
+	vid.defaultSampleDur = meta.vDefaultDur
+	aud.origTrackID = meta.aOrigTrackID
+	aud.timescale = meta.aTimescale
+	aud.defaultSampleDur = meta.aDefaultDur
 
 	if len(vid.curMoof) > 0 {
-		t, hasTFDT, err := extractMoofDecodeTimeSec(vid.curMoof, vid.timescale)
+		t, hasTFDT, dur, err := extractMoofTimingSec(vid.curMoof, vid.origTrackID, vid.timescale, vid.defaultSampleDur)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("video moof: %w", err)
 		}
 		if hasTFDT {
 			vid.curTime = t
 		}
+		vid.curDur = dur
 	}
 	if len(aud.curMoof) > 0 {
-		t, hasTFDT, err := extractMoofDecodeTimeSec(aud.curMoof, aud.timescale)
+		t, hasTFDT, dur, err := extractMoofTimingSec(aud.curMoof, aud.origTrackID, aud.timescale, aud.defaultSampleDur)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("audio moof: %w", err)
 		}
 		if hasTFDT {
 			aud.curTime = t
 		}
+		aud.curDur = dur
 	}
 
 	ftyp := vid.ftyp
 	if len(ftyp) == 0 {
 		ftyp = buildDefaultFMP4Ftyp()
 	}
-	initSeg := make([]byte, 0, len(ftyp)+len(mergedMoov))
+	initSeg := make([]byte, 0, len(ftyp)+len(meta.moov))
 	initSeg = append(initSeg, ftyp...)
-	initSeg = append(initSeg, mergedMoov...)
+	initSeg = append(initSeg, meta.moov...)
 
 	return &fmp4MuxSession{
 		initSegment: initSeg,
@@ -634,26 +750,34 @@ func iterBoxesSlice(data []byte) ([]childBoxSlice, error) {
 	var out []childBoxSlice
 	off := 0
 	for off < len(data) {
-		if off+8 > len(data) {
+		rem := len(data) - off
+		if rem < 8 {
 			return nil, fmt.Errorf("%w: truncated child box header", ErrInvalidFMP4)
 		}
-		sz := int(binary.BigEndian.Uint32(data[off : off+4]))
+		sz32 := binary.BigEndian.Uint32(data[off : off+4])
 		bt := string(data[off+4 : off+8])
+		var sz int
 		chHdr := 8
-		if sz == 1 {
-			if off+16 > len(data) {
+		switch sz32 {
+		case 1:
+			if rem < 16 {
 				return nil, fmt.Errorf("%w: truncated 64-bit child box header", ErrInvalidFMP4)
 			}
 			sz64 := binary.BigEndian.Uint64(data[off+8 : off+16])
-			if sz64 < 16 || sz64 > uint64(len(data)-off) {
+			if sz64 < 16 || sz64 > uint64(rem) {
 				return nil, fmt.Errorf("%w: invalid 64-bit child box size", ErrInvalidFMP4)
 			}
 			sz = int(sz64)
 			chHdr = 16
-		} else if sz == 0 {
-			sz = len(data) - off
+		case 0:
+			sz = rem
+		default:
+			if uint64(sz32) < 8 || uint64(sz32) > uint64(rem) {
+				return nil, fmt.Errorf("%w: invalid child box %q size %d", ErrInvalidFMP4, bt, sz32)
+			}
+			sz = int(sz32)
 		}
-		if sz < chHdr || off+sz > len(data) {
+		if sz < chHdr || sz > len(data)-off {
 			return nil, fmt.Errorf("%w: invalid child box %q size %d", ErrInvalidFMP4, bt, sz)
 		}
 		out = append(out, childBoxSlice{
@@ -709,74 +833,136 @@ func buildDefaultTrex(trackID uint32) []byte {
 	return b
 }
 
-func mergeFMP4Moov(videoMoov, audioMoov []byte) (merged []byte, vTimescale, aTimescale uint32, err error) {
+type mergedMoovMeta struct {
+	moov         []byte
+	vOrigTrackID uint32
+	aOrigTrackID uint32
+	vTimescale   uint32
+	aTimescale   uint32
+	vDefaultDur  uint32
+	aDefaultDur  uint32
+}
+
+func mergeFMP4Moov(videoMoov, audioMoov []byte) (mergedMoovMeta, error) {
 	vChildren, err := iterChildBoxes(videoMoov)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("parse video moov: %w", err)
+		return mergedMoovMeta{}, fmt.Errorf("parse video moov: %w", err)
 	}
 	aChildren, err := iterChildBoxes(audioMoov)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("parse audio moov: %w", err)
+		return mergedMoovMeta{}, fmt.Errorf("parse audio moov: %w", err)
 	}
 
-	var mvhd, vTrak, aTrak, mehd, vTrex, aTrex []byte
+	var (
+		mvhd, vTrak, aTrak, mehd, vTrex, aTrex []byte
+		vMvexList, aMvexList                   []childBoxSlice
+		vOrigID, aOrigID                       uint32
+		vTimescale, aTimescale                 uint32
+		vMvhdTS, aMvhdTS                       uint32
+		sawAMvhd                               bool
+		vDefaultDur, aDefaultDur               uint32
+	)
 
 	for _, ch := range vChildren {
 		switch ch.boxType {
 		case "mvhd":
-			mvhd = cloneBytes(ch.raw)
-			if len(mvhd) >= ch.hdrLen+100 {
-				// Last 4 bytes of mvhd are always next_track_ID.
-				binary.BigEndian.PutUint32(mvhd[len(mvhd)-4:], 3)
+			if mvhd != nil {
+				return mergedMoovMeta{}, fmt.Errorf("%w: duplicate mvhd in video moov", ErrInvalidFMP4)
 			}
-		case "trak":
-			if vTrak == nil {
-				vTrak = cloneBytes(ch.raw)
-				ts, err := patchTrakIDAndGetTimescale(vTrak, 1)
-				if err != nil {
-					return nil, 0, 0, fmt.Errorf("video trak: %w", err)
-				}
-				vTimescale = ts
-			}
-		case "mvex":
-			mvexKids, err := iterChildBoxes(ch.raw)
+			ts, err := extractMvhdTimescale(ch.raw, ch.hdrLen)
 			if err != nil {
-				return nil, 0, 0, err
+				return mergedMoovMeta{}, fmt.Errorf("video mvhd: %w", err)
 			}
-			for _, mk := range mvexKids {
-				switch mk.boxType {
-				case "mehd":
-					if mehd == nil {
-						mehd = cloneBytes(mk.raw)
-					}
-				case "trex":
-					if vTrex == nil && len(mk.raw) >= mk.hdrLen+8 {
-						vTrex = cloneBytes(mk.raw)
-						binary.BigEndian.PutUint32(vTrex[mk.hdrLen+4:mk.hdrLen+8], 1)
-					}
-				}
+			vMvhdTS = ts
+			mvhd = cloneBytes(ch.raw)
+			// Last 4 bytes of valid mvhd (v0 100B or v1 112B body) are next_track_ID.
+			binary.BigEndian.PutUint32(mvhd[len(mvhd)-4:], 3)
+		case "trak":
+			if vTrak != nil {
+				return mergedMoovMeta{}, fmt.Errorf("%w: multi-track video input is not supported", ErrUnsupportedFMP4Codec)
 			}
+			vTrak = cloneBytes(ch.raw)
+			origID, ts, err := patchTrakIDAndGetTimescale(vTrak, 1, "vide")
+			if err != nil {
+				return mergedMoovMeta{}, fmt.Errorf("video trak: %w", err)
+			}
+			vOrigID = origID
+			vTimescale = ts
+		case "mvex":
+			vMvexList = append(vMvexList, ch)
 		}
 	}
 
 	for _, ch := range aChildren {
 		switch ch.boxType {
-		case "trak":
-			if aTrak == nil {
-				aTrak = cloneBytes(ch.raw)
-				ts, err := patchTrakIDAndGetTimescale(aTrak, 2)
-				if err != nil {
-					return nil, 0, 0, fmt.Errorf("audio trak: %w", err)
-				}
-				aTimescale = ts
+		case "mvhd":
+			if sawAMvhd {
+				return mergedMoovMeta{}, fmt.Errorf("%w: duplicate mvhd in audio moov", ErrInvalidFMP4)
 			}
-		case "mvex":
-			mvexKids, err := iterChildBoxes(ch.raw)
+			ts, err := extractMvhdTimescale(ch.raw, ch.hdrLen)
 			if err != nil {
-				return nil, 0, 0, err
+				return mergedMoovMeta{}, fmt.Errorf("audio mvhd: %w", err)
 			}
-			for _, mk := range mvexKids {
-				if mk.boxType == "trex" && aTrex == nil && len(mk.raw) >= mk.hdrLen+8 {
+			aMvhdTS = ts
+			sawAMvhd = true
+		case "trak":
+			if aTrak != nil {
+				return mergedMoovMeta{}, fmt.Errorf("%w: multi-track audio input is not supported", ErrUnsupportedFMP4Codec)
+			}
+			aTrak = cloneBytes(ch.raw)
+			origID, ts, err := patchTrakIDAndGetTimescale(aTrak, 2, "soun")
+			if err != nil {
+				return mergedMoovMeta{}, fmt.Errorf("audio trak: %w", err)
+			}
+			aOrigID = origID
+			aTimescale = ts
+		case "mvex":
+			aMvexList = append(aMvexList, ch)
+		}
+	}
+
+	if mvhd == nil || !sawAMvhd || vTrak == nil || aTrak == nil {
+		return mergedMoovMeta{}, fmt.Errorf("%w: missing mvhd or trak in moov", ErrInvalidFMP4)
+	}
+
+	for _, mv := range vMvexList {
+		mvexKids, err := iterChildBoxes(mv.raw)
+		if err != nil {
+			return mergedMoovMeta{}, err
+		}
+		for _, mk := range mvexKids {
+			switch mk.boxType {
+			case "mehd":
+				if mehd == nil {
+					mehd = cloneBytes(mk.raw)
+				}
+			case "trex":
+				p := mk.raw[mk.hdrLen:]
+				if len(p) < 24 {
+					return mergedMoovMeta{}, fmt.Errorf("%w: truncated video trex", ErrInvalidFMP4)
+				}
+				if vTrex == nil && binary.BigEndian.Uint32(p[4:8]) == vOrigID {
+					vDefaultDur = binary.BigEndian.Uint32(p[12:16])
+					vTrex = cloneBytes(mk.raw)
+					binary.BigEndian.PutUint32(vTrex[mk.hdrLen+4:mk.hdrLen+8], 1)
+				}
+			}
+		}
+	}
+
+	for _, mv := range aMvexList {
+		mvexKids, err := iterChildBoxes(mv.raw)
+		if err != nil {
+			return mergedMoovMeta{}, err
+		}
+		for _, mk := range mvexKids {
+			if mk.boxType == "trex" {
+				p := mk.raw[mk.hdrLen:]
+				if len(p) < 24 {
+					return mergedMoovMeta{}, fmt.Errorf("%w: truncated audio trex", ErrInvalidFMP4)
+				}
+				if aTrex == nil && binary.BigEndian.Uint32(p[4:8]) == aOrigID {
+					aDefaultDur = binary.BigEndian.Uint32(p[12:16])
 					aTrex = cloneBytes(mk.raw)
 					binary.BigEndian.PutUint32(aTrex[mk.hdrLen+4:mk.hdrLen+8], 2)
 				}
@@ -784,14 +970,14 @@ func mergeFMP4Moov(videoMoov, audioMoov []byte) (merged []byte, vTimescale, aTim
 		}
 	}
 
-	if mvhd == nil || vTrak == nil || aTrak == nil {
-		return nil, 0, 0, fmt.Errorf("%w: missing mvhd or trak in moov", ErrInvalidFMP4)
+	if err := rescaleTrakMovieDurations(aTrak, aMvhdTS, vMvhdTS); err != nil {
+		return mergedMoovMeta{}, fmt.Errorf("audio trak rescale: %w", err)
 	}
 	if err := validateTrakCodecs(vTrak); err != nil {
-		return nil, 0, 0, fmt.Errorf("video trak: %w", err)
+		return mergedMoovMeta{}, fmt.Errorf("video trak: %w", err)
 	}
 	if err := validateTrakCodecs(aTrak); err != nil {
-		return nil, 0, 0, fmt.Errorf("audio trak: %w", err)
+		return mergedMoovMeta{}, fmt.Errorf("audio trak: %w", err)
 	}
 	if vTrex == nil {
 		vTrex = buildDefaultTrex(1)
@@ -807,8 +993,162 @@ func mergeFMP4Moov(videoMoov, audioMoov []byte) (merged []byte, vTimescale, aTim
 	mvexParts = append(mvexParts, vTrex, aTrex)
 	mvex := wrapContainerBox("mvex", mvexParts...)
 
-	merged = wrapContainerBox("moov", mvhd, vTrak, aTrak, mvex)
-	return merged, vTimescale, aTimescale, nil
+	merged := wrapContainerBox("moov", mvhd, vTrak, aTrak, mvex)
+	return mergedMoovMeta{
+		moov:         merged,
+		vOrigTrackID: vOrigID,
+		aOrigTrackID: aOrigID,
+		vTimescale:   vTimescale,
+		aTimescale:   aTimescale,
+		vDefaultDur:  vDefaultDur,
+		aDefaultDur:  aDefaultDur,
+	}, nil
+}
+
+func extractMvhdTimescale(raw []byte, hdrLen int) (uint32, error) {
+	p := raw[hdrLen:]
+	if len(p) < 20 {
+		return 0, fmt.Errorf("%w: truncated mvhd", ErrInvalidFMP4)
+	}
+	ver := p[0]
+	var ts uint32
+	switch ver {
+	case 0:
+		if len(p) < 100 {
+			return 0, fmt.Errorf("%w: truncated mvhd v0", ErrInvalidFMP4)
+		}
+		ts = binary.BigEndian.Uint32(p[12:16])
+	case 1:
+		if len(p) < 112 {
+			return 0, fmt.Errorf("%w: truncated mvhd v1", ErrInvalidFMP4)
+		}
+		ts = binary.BigEndian.Uint32(p[20:24])
+	default:
+		return 0, fmt.Errorf("%w: unsupported mvhd version %d", ErrInvalidFMP4, ver)
+	}
+	if ts == 0 {
+		return 0, fmt.Errorf("%w: mvhd timescale is zero", ErrInvalidFMP4)
+	}
+	return ts, nil
+}
+
+func rescaleDuration64(dur uint64, srcTS, dstTS uint32) (uint64, bool) {
+	if dur == 0 || srcTS == 0 || dstTS == 0 || srcTS == dstTS {
+		return dur, true
+	}
+	q := dur / uint64(srcTS)
+	r := dur % uint64(srcTS)
+	hi, lo := bits.Mul64(q, uint64(dstTS))
+	if hi != 0 {
+		return 0, false
+	}
+	remScaled := (r*uint64(dstTS) + uint64(srcTS)/2) / uint64(srcTS)
+	sum, carry := bits.Add64(lo, remScaled, 0)
+	if carry != 0 {
+		return 0, false
+	}
+	return sum, true
+}
+
+func rescaleTrakMovieDurations(trak []byte, srcMvhdTS, dstMvhdTS uint32) error {
+	kids, err := iterChildBoxes(trak)
+	if err != nil {
+		return err
+	}
+	doScale := srcMvhdTS != 0 && dstMvhdTS != 0 && srcMvhdTS != dstMvhdTS
+	for _, ch := range kids {
+		switch ch.boxType {
+		case "tkhd":
+			if !doScale {
+				continue
+			}
+			p := ch.raw[ch.hdrLen:]
+			switch p[0] {
+			case 0:
+				if len(p) >= 24 {
+					d := binary.BigEndian.Uint32(p[20:24])
+					if d != 0 && d != math.MaxUint32 {
+						scaled, ok := rescaleDuration64(uint64(d), srcMvhdTS, dstMvhdTS)
+						if !ok || scaled >= math.MaxUint32 {
+							binary.BigEndian.PutUint32(p[20:24], math.MaxUint32)
+						} else {
+							binary.BigEndian.PutUint32(p[20:24], uint32(scaled))
+						}
+					}
+				}
+			case 1:
+				if len(p) >= 36 {
+					d := binary.BigEndian.Uint64(p[28:36])
+					if d != 0 && d != math.MaxUint64 {
+						scaled, ok := rescaleDuration64(d, srcMvhdTS, dstMvhdTS)
+						if !ok {
+							binary.BigEndian.PutUint64(p[28:36], math.MaxUint64)
+						} else {
+							binary.BigEndian.PutUint64(p[28:36], scaled)
+						}
+					}
+				}
+			}
+		case "edts":
+			edtsKids, err := iterChildBoxes(ch.raw)
+			if err != nil {
+				return err
+			}
+			for _, ek := range edtsKids {
+				if ek.boxType != "elst" {
+					continue
+				}
+				p := ek.raw[ek.hdrLen:]
+				if len(p) < 8 {
+					return fmt.Errorf("%w: truncated elst box", ErrInvalidFMP4)
+				}
+				ver := p[0]
+				entryCount := binary.BigEndian.Uint32(p[4:8])
+				var entrySize uint64
+				switch ver {
+				case 0:
+					entrySize = 12
+				case 1:
+					entrySize = 20
+				default:
+					return fmt.Errorf("%w: unsupported elst version %d", ErrInvalidFMP4, ver)
+				}
+				if uint64(entryCount)*entrySize > uint64(len(p)-8) {
+					return fmt.Errorf("%w: truncated elst entries", ErrInvalidFMP4)
+				}
+				if !doScale {
+					continue
+				}
+				off := 8
+				for i := uint32(0); i < entryCount; i++ {
+					if ver == 0 {
+						d := binary.BigEndian.Uint32(p[off : off+4])
+						if d != 0 && d != math.MaxUint32 {
+							scaled, ok := rescaleDuration64(uint64(d), srcMvhdTS, dstMvhdTS)
+							if !ok || scaled >= math.MaxUint32 {
+								binary.BigEndian.PutUint32(p[off:off+4], math.MaxUint32)
+							} else {
+								binary.BigEndian.PutUint32(p[off:off+4], uint32(scaled))
+							}
+						}
+						off += 12
+					} else {
+						d := binary.BigEndian.Uint64(p[off : off+8])
+						if d != 0 && d != math.MaxUint64 {
+							scaled, ok := rescaleDuration64(d, srcMvhdTS, dstMvhdTS)
+							if !ok {
+								binary.BigEndian.PutUint64(p[off:off+8], math.MaxUint64)
+							} else {
+								binary.BigEndian.PutUint64(p[off:off+8], scaled)
+							}
+						}
+						off += 20
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func validateTrakCodecs(trak []byte) error {
@@ -864,100 +1204,241 @@ func validateTrakCodecs(trak []byte) error {
 	return nil
 }
 
-func patchTrakIDAndGetTimescale(trak []byte, newTrackID uint32) (uint32, error) {
+func patchTrakIDAndGetTimescale(trak []byte, newTrackID uint32, expectedHandler string) (origTrackID, timescale uint32, err error) {
 	kids, err := iterChildBoxes(trak)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	var timescale uint32
 	patchedTKHD := false
+	sawMDHD := false
 	for _, ch := range kids {
 		switch ch.boxType {
 		case "tkhd":
 			p := ch.raw[ch.hdrLen:]
-			if len(p) < 20 {
-				return 0, fmt.Errorf("%w: truncated tkhd", ErrInvalidFMP4)
+			if len(p) < 24 {
+				return 0, 0, fmt.Errorf("%w: truncated tkhd", ErrInvalidFMP4)
 			}
 			ver := p[0]
-			tidOff := 12
-			if ver == 1 {
+			var tidOff, minLen int
+			switch ver {
+			case 0:
+				tidOff = 12
+				minLen = 24
+			case 1:
 				tidOff = 20
+				minLen = 36
+			default:
+				return 0, 0, fmt.Errorf("%w: unsupported tkhd version %d", ErrInvalidFMP4, ver)
 			}
-			if len(p) < tidOff+4 {
-				return 0, fmt.Errorf("%w: truncated tkhd v%d", ErrInvalidFMP4, ver)
+			if len(p) < minLen {
+				return 0, 0, fmt.Errorf("%w: truncated tkhd v%d", ErrInvalidFMP4, ver)
+			}
+			origTrackID = binary.BigEndian.Uint32(p[tidOff : tidOff+4])
+			if origTrackID == 0 {
+				return 0, 0, fmt.Errorf("%w: tkhd track_ID is zero", ErrInvalidFMP4)
 			}
 			binary.BigEndian.PutUint32(p[tidOff:tidOff+4], newTrackID)
 			patchedTKHD = true
 		case "mdia":
 			mdiaKids, err := iterChildBoxes(ch.raw)
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			for _, mk := range mdiaKids {
-				if mk.boxType == "mdhd" {
+				switch mk.boxType {
+				case "mdhd":
 					p := mk.raw[mk.hdrLen:]
-					if len(p) < 20 {
-						continue
+					if len(p) < 16 {
+						return 0, 0, fmt.Errorf("%w: truncated mdhd", ErrInvalidFMP4)
 					}
 					ver := p[0]
-					tsOff := 12
-					if ver == 1 {
+					var tsOff int
+					switch ver {
+					case 0:
+						tsOff = 12
+					case 1:
 						tsOff = 20
+					default:
+						return 0, 0, fmt.Errorf("%w: unsupported mdhd version %d", ErrInvalidFMP4, ver)
 					}
-					if len(p) >= tsOff+4 {
-						timescale = binary.BigEndian.Uint32(p[tsOff : tsOff+4])
+					if len(p) < tsOff+4 {
+						return 0, 0, fmt.Errorf("%w: truncated mdhd v%d", ErrInvalidFMP4, ver)
+					}
+					timescale = binary.BigEndian.Uint32(p[tsOff : tsOff+4])
+					sawMDHD = true
+				case "hdlr":
+					p := mk.raw[mk.hdrLen:]
+					if len(p) < 12 {
+						return 0, 0, fmt.Errorf("%w: truncated hdlr", ErrInvalidFMP4)
+					}
+					handlerType := string(p[8:12])
+					if expectedHandler != "" && handlerType != expectedHandler {
+						return 0, 0, fmt.Errorf("%w: expected %q handler in trak, got %q", ErrUnsupportedFMP4Codec, expectedHandler, handlerType)
 					}
 				}
 			}
 		}
 	}
 	if !patchedTKHD {
-		return 0, fmt.Errorf("%w: missing tkhd in trak", ErrInvalidFMP4)
+		return 0, 0, fmt.Errorf("%w: missing tkhd in trak", ErrInvalidFMP4)
 	}
-	if timescale == 0 {
-		timescale = 1000
+	if !sawMDHD || timescale == 0 {
+		return 0, 0, fmt.Errorf("%w: missing mdhd or zero timescale in trak", ErrInvalidFMP4)
 	}
-	return timescale, nil
+	return origTrackID, timescale, nil
 }
 
-func extractMoofDecodeTimeSec(moof []byte, timescale uint32) (float64, bool, error) {
+func extractMoofTimingSec(moof []byte, expectedTrackID, timescale, defaultSampleDur uint32) (decodeTimeSec float64, hasTFDT bool, durationSec float64, err error) {
 	if timescale == 0 {
-		timescale = 1000
+		return 0, false, 0, fmt.Errorf("%w: track timescale is zero", ErrInvalidFMP4)
 	}
 	kids, err := iterChildBoxes(moof)
 	if err != nil {
-		return 0, false, err
+		return 0, false, 0, err
 	}
+	trafCount := 0
+	var (
+		decodeTicks   uint64
+		totalDurTicks uint64
+	)
 	for _, ch := range kids {
 		if ch.boxType != "traf" {
 			continue
 		}
+		trafCount++
+		if trafCount > 1 {
+			return 0, false, 0, fmt.Errorf("%w: multi-traf moof is not supported", ErrUnsupportedFMP4Codec)
+		}
 		trafKids, err := iterChildBoxes(ch.raw)
 		if err != nil {
-			return 0, false, err
+			return 0, false, 0, err
 		}
+
+		sawTFHD := false
+		fallbackDur := defaultSampleDur
 		for _, tk := range trafKids {
-			if tk.boxType == "tfdt" {
+			switch tk.boxType {
+			case "tfhd":
 				p := tk.raw[tk.hdrLen:]
 				if len(p) < 8 {
-					continue
+					return 0, false, 0, fmt.Errorf("%w: truncated tfhd", ErrInvalidFMP4)
 				}
-				ver := p[0]
-				if ver == 1 && len(p) >= 12 {
-					return float64(binary.BigEndian.Uint64(p[4:12])) / float64(timescale), true, nil
+				flags := uint32(p[1])<<16 | uint32(p[2])<<8 | uint32(p[3])
+				if flags&0x000001 != 0 {
+					return 0, false, 0, fmt.Errorf("%w: unsupported absolute base-data-offset in tfhd", ErrUnsupportedFMP4Codec)
 				}
-				return float64(binary.BigEndian.Uint32(p[4:8])) / float64(timescale), true, nil
+				tid := binary.BigEndian.Uint32(p[4:8])
+				if expectedTrackID != 0 && tid != expectedTrackID {
+					return 0, false, 0, fmt.Errorf("%w: moof tfhd track_ID %d does not match init track_ID %d", ErrInvalidFMP4, tid, expectedTrackID)
+				}
+				off := 8
+				if flags&0x000002 != 0 {
+					off += 4
+				}
+				if flags&0x000008 != 0 {
+					if len(p)-off < 4 {
+						return 0, false, 0, fmt.Errorf("%w: truncated tfhd default_sample_duration", ErrInvalidFMP4)
+					}
+					fallbackDur = binary.BigEndian.Uint32(p[off : off+4])
+					off += 4
+				}
+				if flags&0x000010 != 0 {
+					off += 4
+				}
+				if flags&0x000020 != 0 {
+					off += 4
+				}
+				if off > len(p) {
+					return 0, false, 0, fmt.Errorf("%w: truncated tfhd optional fields", ErrInvalidFMP4)
+				}
+				sawTFHD = true
+			case "tfdt":
+				p := tk.raw[tk.hdrLen:]
+				if len(p) < 8 {
+					return 0, false, 0, fmt.Errorf("%w: truncated tfdt", ErrInvalidFMP4)
+				}
+				switch p[0] {
+				case 0:
+					decodeTicks = uint64(binary.BigEndian.Uint32(p[4:8]))
+					hasTFDT = true
+				case 1:
+					if len(p) < 12 {
+						return 0, false, 0, fmt.Errorf("%w: truncated tfdt v1", ErrInvalidFMP4)
+					}
+					decodeTicks = binary.BigEndian.Uint64(p[4:12])
+					hasTFDT = true
+				default:
+					return 0, false, 0, fmt.Errorf("%w: unsupported tfdt version %d", ErrInvalidFMP4, p[0])
+				}
+			}
+		}
+		if !sawTFHD {
+			return 0, false, 0, fmt.Errorf("%w: missing tfhd in traf", ErrInvalidFMP4)
+		}
+
+		for _, tk := range trafKids {
+			if tk.boxType != "trun" {
+				continue
+			}
+			p := tk.raw[tk.hdrLen:]
+			if len(p) < 8 {
+				return 0, false, 0, fmt.Errorf("%w: truncated trun", ErrInvalidFMP4)
+			}
+			flags := uint32(p[1])<<16 | uint32(p[2])<<8 | uint32(p[3])
+			sampleCount := binary.BigEndian.Uint32(p[4:8])
+			off := 8
+			if flags&0x000001 != 0 {
+				off += 4
+			}
+			if flags&0x000004 != 0 {
+				off += 4
+			}
+			if off > len(p) {
+				return 0, false, 0, fmt.Errorf("%w: truncated trun header", ErrInvalidFMP4)
+			}
+			hasSampleDur := (flags & 0x000100) != 0
+			stride := 0
+			if hasSampleDur {
+				stride += 4
+			}
+			if flags&0x000200 != 0 {
+				stride += 4
+			}
+			if flags&0x000400 != 0 {
+				stride += 4
+			}
+			if flags&0x000800 != 0 {
+				stride += 4
+			}
+			if stride > 0 && uint64(sampleCount)*uint64(stride) > uint64(len(p)-off) {
+				return 0, false, 0, fmt.Errorf("%w: truncated trun sample table", ErrInvalidFMP4)
+			}
+			if hasSampleDur {
+				for i := uint32(0); i < sampleCount; i++ {
+					d := binary.BigEndian.Uint32(p[off : off+4])
+					if d == 0 {
+						d = fallbackDur
+					}
+					totalDurTicks += uint64(d)
+					off += stride
+				}
+			} else {
+				totalDurTicks += uint64(sampleCount) * uint64(fallbackDur)
 			}
 		}
 	}
-	return 0, false, nil
+	if trafCount == 0 {
+		return 0, false, 0, fmt.Errorf("%w: moof missing traf", ErrInvalidFMP4)
+	}
+	return float64(decodeTicks) / float64(timescale), hasTFDT, float64(totalDurTicks) / float64(timescale), nil
 }
 
-func patchMoofInPlace(moof []byte, trackID, seqNum uint32) error {
+func patchMoofInPlace(moof []byte, expectedOrigTrackID, newTrackID, seqNum uint32) error {
 	kids, err := iterChildBoxes(moof)
 	if err != nil {
 		return err
 	}
+	trafCount := 0
 	for _, ch := range kids {
 		switch ch.boxType {
 		case "mfhd":
@@ -966,10 +1447,15 @@ func patchMoofInPlace(moof []byte, trackID, seqNum uint32) error {
 				binary.BigEndian.PutUint32(p[4:8], seqNum)
 			}
 		case "traf":
+			trafCount++
+			if trafCount > 1 {
+				return fmt.Errorf("%w: multi-traf moof is not supported", ErrUnsupportedFMP4Codec)
+			}
 			trafKids, err := iterChildBoxes(ch.raw)
 			if err != nil {
 				return err
 			}
+			sawTFHD := false
 			for _, tk := range trafKids {
 				if tk.boxType == "tfhd" {
 					p := tk.raw[tk.hdrLen:]
@@ -981,10 +1467,21 @@ func patchMoofInPlace(moof []byte, trackID, seqNum uint32) error {
 						// base-data-offset-present uses absolute file byte offsets incompatible with zero-copy interleaving.
 						return fmt.Errorf("%w: unsupported absolute base-data-offset in tfhd", ErrUnsupportedFMP4Codec)
 					}
-					binary.BigEndian.PutUint32(p[4:8], trackID)
+					tid := binary.BigEndian.Uint32(p[4:8])
+					if expectedOrigTrackID != 0 && tid != expectedOrigTrackID {
+						return fmt.Errorf("%w: moof tfhd track_ID %d does not match init track_ID %d", ErrInvalidFMP4, tid, expectedOrigTrackID)
+					}
+					binary.BigEndian.PutUint32(p[4:8], newTrackID)
+					sawTFHD = true
 				}
 			}
+			if !sawTFHD {
+				return fmt.Errorf("%w: missing tfhd in traf", ErrInvalidFMP4)
+			}
 		}
+	}
+	if trafCount == 0 {
+		return fmt.Errorf("%w: moof missing traf", ErrInvalidFMP4)
 	}
 	return nil
 }

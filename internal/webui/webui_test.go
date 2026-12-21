@@ -20,6 +20,7 @@ func TestEmbeddedAssetsIntegrityAndMIMETypes(t *testing.T) {
 		{"js/api.js", "text/javascript; charset=utf-8", "buildProxyUrl"},
 		{"js/platforms.js", "text/javascript; charset=utf-8", "PLATFORM_META"},
 		{"js/media-renderer.js", "text/javascript; charset=utf-8", "renderMediaResultCard"},
+		{"js/bilibili-card.js", "text/javascript; charset=utf-8", "buildBilibiliEpisodeSelector"},
 		{"js/batch-home.js", "text/javascript; charset=utf-8", "initBatchAndHomeControllers"},
 		{"js/auth-modal.js", "text/javascript; charset=utf-8", "btnBiliCreateQR"},
 		{"js/json-viewer.js", "text/javascript; charset=utf-8", "createJsonViewerElement"},
@@ -73,6 +74,15 @@ func TestServeIndexAndStaticAssetSeparation(t *testing.T) {
 	ServeIndex(headRec, headReq)
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
 		t.Errorf("ServeIndex HEAD status=%d len=%d, want 200 and empty body", headRec.Code, headRec.Body.Len())
+	}
+
+	// ServeStaticAsset must serve embedded JS modules (including extracted bilibili-card.js) cleanly.
+	biliCardRec := httptest.NewRecorder()
+	if !ServeStaticAsset(biliCardRec, httptest.NewRequest(http.MethodGet, "/ui/js/bilibili-card.js", nil), "js/bilibili-card.js") {
+		t.Fatal("ServeStaticAsset(\"js/bilibili-card.js\") returned false, want true")
+	}
+	if biliCardRec.Code != http.StatusOK || !strings.Contains(biliCardRec.Header().Get("Content-Type"), "text/javascript") {
+		t.Errorf("ServeStaticAsset(\"js/bilibili-card.js\") status=%d ct=%q, want 200 text/javascript", biliCardRec.Code, biliCardRec.Header().Get("Content-Type"))
 	}
 
 	// ServeStaticAsset must reject empty / index.html so `/ui` stays the sole HTML entrypoint.

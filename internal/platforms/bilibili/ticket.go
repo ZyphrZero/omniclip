@@ -59,6 +59,12 @@ func (p *Parser) EnsureBiliTicket(ctx context.Context, cookie string) string {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return ""
+	}
+
+	ticketBaseURL := p.apiBaseURL + "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket"
+	safeCookie := p.ResolveCookieForURL(ticketBaseURL, cookie)
 
 	for {
 		p.ticketMu.Lock()
@@ -78,38 +84,55 @@ func (p *Parser) EnsureBiliTicket(ctx context.Context, cookie string) string {
 				return ""
 			}
 		}
-		if !p.ticketLastAttempt.IsZero() && now.Sub(p.ticketLastAttempt) < biliTicketFailCooldown {
+		if p.ticketFailCount >= 2 && !p.ticketLastAttempt.IsZero() && now.Sub(p.ticketLastAttempt) < biliTicketFailCooldown {
 			p.ticketMu.Unlock()
 			return ""
 		}
 		ch := make(chan struct{})
 		p.ticketInFlight = ch
-		p.ticketLastAttempt = now
 		p.ticketMu.Unlock()
 
-		ticket, ttl, callerCanceled := p.fetchBiliTicketRemote(ctx, cookie)
+		bgCtx := context.WithoutCancel(ctx)
+		go func() {
+			ticket, ttl := p.fetchBiliTicketRemote(bgCtx, safeCookie)
 
-		p.ticketMu.Lock()
-		if ticket != "" {
-			p.biliTicket = ticket
-			p.ticketExpiresAt = time.Now().Add(ttl)
-		} else if callerCanceled {
-			p.ticketLastAttempt = time.Time{}
+			p.ticketMu.Lock()
+			if ticket != "" {
+				p.biliTicket = ticket
+				p.ticketExpiresAt = time.Now().Add(ttl)
+				p.ticketFailCount = 0
+				p.ticketLastAttempt = time.Time{}
+			} else {
+				p.ticketFailCount++
+				p.ticketLastAttempt = time.Now()
+			}
+			p.ticketInFlight = nil
+			close(ch)
+			p.ticketMu.Unlock()
+		}()
+
+		select {
+		case <-ch:
+			p.ticketMu.Lock()
+			tok := ""
+			if p.biliTicket != "" && time.Now().Before(p.ticketExpiresAt) {
+				tok = p.biliTicket
+			}
+			p.ticketMu.Unlock()
+			return tok
+		case <-ctx.Done():
+			return ""
 		}
-		p.ticketInFlight = nil
-		close(ch)
-		p.ticketMu.Unlock()
-		return ticket
 	}
 }
 
-func (p *Parser) fetchBiliTicketRemote(ctx context.Context, cookie string) (ticket string, ttl time.Duration, callerCanceled bool) {
+func (p *Parser) fetchBiliTicketRemote(ctx context.Context, safeCookie string) (ticket string, ttl time.Duration) {
 	reqCtx, cancel := context.WithTimeout(ctx, biliTicketTimeout)
 	defer cancel()
 
 	ts := time.Now().Unix()
 	hexSign := computeBiliTicketHexSign(ts)
-	csrf := extractCookieValue(cookie, "bili_jct")
+	csrf := extractCookieValue(safeCookie, "bili_jct")
 
 	q := url.Values{}
 	q.Set("key_id", "ec02")
@@ -124,16 +147,16 @@ func (p *Parser) fetchBiliTicketRemote(ctx context.Context, cookie string) (tick
 		"Referer":    "https://www.bilibili.com/",
 		"Origin":     "https://www.bilibili.com",
 	}
-	if cookie != "" && shareurl.AllowsCredentials("bilibili", endpoint) {
-		headers["Cookie"] = cookie
+	if safeCookie != "" && shareurl.AllowsCredentials("bilibili", endpoint) {
+		headers["Cookie"] = safeCookie
 	}
 
 	body, status, _, err := p.client.PostBytes(reqCtx, endpoint, "application/x-www-form-urlencoded", nil, headers, 256<<10)
 	if err != nil {
-		return "", 0, ctx.Err() != nil
+		return "", 0
 	}
 	if status < 200 || status >= 300 {
-		return "", 0, false
+		return "", 0
 	}
 
 	var resp struct {
@@ -145,11 +168,11 @@ func (p *Parser) fetchBiliTicketRemote(ctx context.Context, cookie string) (tick
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil || resp.Code != 0 || resp.Data == nil {
-		return "", 0, false
+		return "", 0
 	}
 	tok := sanitizeSingleLineToken(resp.Data.Ticket)
-	if tok == "" || !isValidBiliCookieToken("bili_ticket", tok) {
-		return "", 0, false
+	if tok == "" || isBiliCookieTombstone(tok) || !isValidBiliCookieToken("bili_ticket", tok) {
+		return "", 0
 	}
 
 	effTTL := biliTicketDefaultTTL
@@ -161,7 +184,7 @@ func (p *Parser) fetchBiliTicketRemote(ctx context.Context, cookie string) (tick
 			effTTL = d
 		}
 	}
-	return tok, effTTL, false
+	return tok, effTTL
 }
 
 func extractCookieValue(cookieHeader, targetName string) string {

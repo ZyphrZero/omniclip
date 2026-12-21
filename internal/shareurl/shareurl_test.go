@@ -1243,3 +1243,32 @@ func TestExtractBareURLAndExtractAllBareURLs(t *testing.T) {
 		}
 	}
 }
+
+func TestBilibiliPassportExtraCredentialScopeIsolation(t *testing.T) {
+	cases := []struct {
+		raw             string
+		wantAllowsCreds bool
+		wantContentHost bool
+		wantScope       string
+	}{
+		{"https://www.bilibili.com/video/BV1xx411c7mD", true, true, "bilibili"},
+		{"https://space.bilibili.com/123456", true, true, "bilibili"},
+		{"https://api.bilibili.com/x/web-interface/view?bvid=BV1xx411c7mD", true, false, "bilibili"},
+		{"https://passport.bilibili.com/login/exit/v2", false, false, "passport.bilibili.com"},
+		{"http://passport.bilibili.com/login/exit/v2", false, false, ""},
+		{"https://b23.tv/AbCdEfG", false, false, ""},
+		{"https://bili2233.cn/xyz123", false, false, ""},
+		{"https://bili.im/short1", false, false, ""},
+	}
+	for _, tc := range cases {
+		if got := AllowsCredentials("bilibili", tc.raw); got != tc.wantAllowsCreds {
+			t.Errorf("AllowsCredentials(bilibili, %q) = %v, want %v", tc.raw, got, tc.wantAllowsCreds)
+		}
+		if got := IsContentHost("bilibili", tc.raw); got != tc.wantContentHost {
+			t.Errorf("IsContentHost(bilibili, %q) = %v, want %v", tc.raw, got, tc.wantContentHost)
+		}
+		if got := CredentialScope("bilibili", tc.raw); got != tc.wantScope {
+			t.Errorf("CredentialScope(bilibili, %q) = %q, want %q", tc.raw, got, tc.wantScope)
+		}
+	}
+}

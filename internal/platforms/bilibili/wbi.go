@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net/url"
 	"path"
@@ -136,10 +135,7 @@ func (p *Parser) SignWBI(ctx context.Context, params url.Values, cookie string) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	effCookie := strings.TrimSpace(cookie)
-	if effCookie == "" {
-		effCookie = p.ResolveCookie("")
-	}
+	effCookie := p.ResolveCookieForURL(p.apiBaseURL+"/x/web-interface/nav", cookie)
 	mixinKey := p.getWBIMixinKey(ctx, effCookie)
 	if mixinKey == "" {
 		return nil, errors.New("bilibili: unable to obtain WBI mixin key")
@@ -156,10 +152,7 @@ func (p *Parser) SignWBIQuery(ctx context.Context, params url.Values, cookie str
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	effCookie := strings.TrimSpace(cookie)
-	if effCookie == "" {
-		effCookie = p.ResolveCookie("")
-	}
+	effCookie := p.ResolveCookieForURL(p.apiBaseURL+"/x/web-interface/nav", cookie)
 	mixinKey := p.getWBIMixinKey(ctx, effCookie)
 	if mixinKey == "" {
 		return "", errors.New("bilibili: unable to obtain WBI mixin key")
@@ -168,14 +161,21 @@ func (p *Parser) SignWBIQuery(ctx context.Context, params url.Values, cookie str
 	return encoded, nil
 }
 
-func (p *Parser) invalidateWBIMixinKey() {
+func (p *Parser) invalidateWBIMixinKey(failedKey string) {
 	if p == nil {
 		return
 	}
 	p.wbiMu.Lock()
-	p.wbiMixinKey = ""
-	p.wbiExpiresAt = time.Time{}
-	p.wbiLastAttempt = time.Time{}
+	if failedKey == "" || p.wbiMixinKey == failedKey {
+		p.wbiMixinKey = ""
+		p.wbiExpiresAt = time.Time{}
+		p.wbiLastAttempt = time.Time{}
+		p.wbiFailCount = 0
+		if failedKey == "" {
+			p.wbiGen++
+			p.wbiInFlight = nil
+		}
+	}
 	p.wbiMu.Unlock()
 }
 
@@ -186,6 +186,11 @@ func (p *Parser) getWBIMixinKey(ctx context.Context, cookie string) string {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return ""
+	}
+
+	safeCookie := p.ResolveCookieForURL(p.apiBaseURL+"/x/web-interface/nav", cookie)
 
 	for {
 		p.wbiMu.Lock()
@@ -205,43 +210,71 @@ func (p *Parser) getWBIMixinKey(ctx context.Context, cookie string) string {
 				return ""
 			}
 		}
-		if !p.wbiLastAttempt.IsZero() && now.Sub(p.wbiLastAttempt) < wbiFetchThrottle {
+		if p.wbiFailCount >= 2 && !p.wbiLastAttempt.IsZero() && now.Sub(p.wbiLastAttempt) < wbiFetchThrottle {
 			p.wbiMu.Unlock()
 			return ""
 		}
+
 		ch := make(chan struct{})
 		p.wbiInFlight = ch
-		p.wbiLastAttempt = now
+		p.wbiGen++
+		gen := p.wbiGen
 		p.wbiMu.Unlock()
 
-		mixinKey, callerCanceled := p.fetchWBIMixinKeyRemote(ctx, cookie)
+		bgCtx := context.WithoutCancel(ctx)
+		go func() {
+			mixinKey := p.fetchWBIMixinKeyRemote(bgCtx, safeCookie)
 
-		p.wbiMu.Lock()
-		if mixinKey != "" {
-			p.wbiMixinKey = mixinKey
-			p.wbiExpiresAt = time.Now().Add(wbiKeyCacheTTL)
-		} else if callerCanceled {
-			p.wbiLastAttempt = time.Time{}
+			p.wbiMu.Lock()
+			if p.wbiGen == gen {
+				if mixinKey != "" {
+					p.wbiMixinKey = mixinKey
+					p.wbiExpiresAt = time.Now().Add(wbiKeyCacheTTL)
+					p.wbiFailCount = 0
+					p.wbiLastAttempt = time.Time{}
+				} else {
+					p.wbiFailCount++
+					p.wbiLastAttempt = time.Now()
+				}
+				if p.wbiInFlight == ch {
+					p.wbiInFlight = nil
+				}
+			}
+			close(ch)
+			p.wbiMu.Unlock()
+		}()
+
+		select {
+		case <-ch:
+			p.wbiMu.Lock()
+			key := ""
+			if p.wbiMixinKey != "" && time.Now().Before(p.wbiExpiresAt) {
+				key = p.wbiMixinKey
+			}
+			p.wbiMu.Unlock()
+			return key
+		case <-ctx.Done():
+			return ""
 		}
-		p.wbiInFlight = nil
-		close(ch)
-		p.wbiMu.Unlock()
-		return mixinKey
 	}
 }
 
-func (p *Parser) fetchWBIMixinKeyRemote(ctx context.Context, cookie string) (string, bool) {
+func (p *Parser) fetchWBIMixinKeyRemote(ctx context.Context, safeCookie string) string {
+	navEndpoint := p.apiBaseURL + "/x/web-interface/nav"
+	if key := p.fetchWBIMixinKeyOnce(ctx, navEndpoint, safeCookie); key != "" {
+		return key
+	}
+	if safeCookie != "" {
+		// Retry once anonymously so an invalid or expired caller cookie never poisons WBI discovery.
+		return p.fetchWBIMixinKeyOnce(ctx, navEndpoint, "")
+	}
+	return ""
+}
+
+func (p *Parser) fetchWBIMixinKeyOnce(ctx context.Context, navEndpoint, cookie string) string {
 	navCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	navEndpoint := p.apiBaseURL + "/x/web-interface/nav"
-	body, status, err := p.doBiliGet(navCtx, navEndpoint, ensureBuvidCookie(cookie))
-	if err != nil {
-		return "", ctx.Err() != nil
-	}
-	if status < 200 || status >= 300 {
-		return "", false
-	}
 	var nav struct {
 		Data *struct {
 			WbiImg struct {
@@ -250,10 +283,11 @@ func (p *Parser) fetchWBIMixinKeyRemote(ctx context.Context, cookie string) (str
 			} `json:"wbi_img"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &nav); err != nil || nav.Data == nil {
-		return "", false
+	_, status, err := p.biliGetJSON(navCtx, navEndpoint, cookie, &nav)
+	if err != nil || status < 200 || status >= 300 || nav.Data == nil {
+		return ""
 	}
 	imgKey := extractWBIKeyFromURL(nav.Data.WbiImg.ImgURL)
 	subKey := extractWBIKeyFromURL(nav.Data.WbiImg.SubURL)
-	return deriveWBIMixinKey(imgKey, subKey), false
+	return deriveWBIMixinKey(imgKey, subKey)
 }

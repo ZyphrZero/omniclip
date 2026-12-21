@@ -764,6 +764,82 @@ func TestSecurityE2E_AuthCrossSiteBlockingCORSRestrictionAndQRCreateRateLimit(t 
 		t.Fatalf("cross-site requests must never reach auth provider: create=%d logout=%d", dyAuth.createCalls.Load(), dyAuth.logoutCalls.Load())
 	}
 
+	// Cross-port local Origin (e.g. http://127.0.0.1:3000 -> 127.0.0.1:8080 where browsers send Sec-Fetch-Site: same-site)
+	// and opaque Origin: null MUST also be blocked with HTTP 403 + code:401 + 0 provider calls!
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		origin string
+		sfs    string
+	}{
+		{"cross-port POST logout", http.MethodPost, "/api/v1/auth/douyin/logout", "http://127.0.0.1:3000", "same-site"},
+		{"cross-port DELETE logout", http.MethodDelete, "/api/v1/auth/douyin/logout", "http://127.0.0.1:3000", "same-site"},
+		{"null Origin POST qrcode/create", http.MethodPost, "/api/v1/auth/douyin/qrcode/create", "null", "same-origin"},
+		{"evil Origin POST qrcode/create", http.MethodPost, "/api/v1/auth/douyin/qrcode/create", "https://evil.example", ""},
+		{"cross-port GET qrcode/create", http.MethodGet, "/api/v1/auth/douyin/qrcode/create", "http://127.0.0.1:3000", "same-site"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Host = "127.0.0.1:8080"
+		req.RemoteAddr = "127.0.0.1:40003"
+		req.Header.Set("Origin", tc.origin)
+		if tc.sfs != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.sfs)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected HTTP 403, got %d (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"code":401`) || !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Fatalf("%s: expected code:401 + data:[], got %s", tc.name, rec.Body.String())
+		}
+	}
+	if dyAuth.createCalls.Load() != 0 || dyAuth.logoutCalls.Load() != 0 {
+		t.Fatalf("cross-origin/null-origin requests must never reach auth provider: create=%d logout=%d", dyAuth.createCalls.Load(), dyAuth.logoutCalls.Load())
+	}
+
+	// Same-origin POST /logout with matching Origin succeeds cleanly.
+	sameOriginLogout := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/logout", nil)
+	sameOriginLogout.Host = "127.0.0.1:8080"
+	sameOriginLogout.RemoteAddr = "127.0.0.1:40004"
+	sameOriginLogout.Header.Set("Origin", "http://127.0.0.1:8080")
+	sameOriginLogout.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameOriginLogoutRec := httptest.NewRecorder()
+	h.ServeHTTP(sameOriginLogoutRec, sameOriginLogout)
+	if sameOriginLogoutRec.Code != http.StatusOK || dyAuth.logoutCalls.Load() != 1 {
+		t.Fatalf("same-origin logout expected 200, got %d body=%s", sameOriginLogoutRec.Code, sameOriginLogoutRec.Body.String())
+	}
+
+	// POST /qrcode/image returns HTTP 405 with Allow: GET, HEAD; HEAD /qrcode/image errors return 0-byte body.
+	postImgReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/douyin/qrcode/image?session_id=dy_qr_sec_test", nil)
+	postImgRec := httptest.NewRecorder()
+	h.ServeHTTP(postImgRec, postImgReq)
+	if postImgRec.Code != http.StatusMethodNotAllowed || postImgRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /qrcode/image expected 405 + Allow: GET, HEAD, got %d Allow=%q", postImgRec.Code, postImgRec.Header().Get("Allow"))
+	}
+
+	headImgErrReq := httptest.NewRequest(http.MethodHead, "/api/v1/auth/douyin/qrcode/image", nil)
+	headImgErrRec := httptest.NewRecorder()
+	h.ServeHTTP(headImgErrRec, headImgErrReq)
+	if headImgErrRec.Code != http.StatusBadRequest || headImgErrRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /qrcode/image error expected 400 & 0-byte body, got %d len=%d", headImgErrRec.Code, headImgErrRec.Body.Len())
+	}
+
+	// OPTIONS /api/v1/proxy preflight exposes X-Proxy and Range/cache headers matching proxy.go.
+	proxyOptReq := httptest.NewRequest(http.MethodOptions, "/api/v1/proxy", nil)
+	proxyOptRec := httptest.NewRecorder()
+	h.ServeHTTP(proxyOptRec, proxyOptReq)
+	if proxyOptRec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /api/v1/proxy expected 204, got %d", proxyOptRec.Code)
+	}
+	exposeHdr := proxyOptRec.Header().Get("Access-Control-Expose-Headers")
+	for _, wantExposed := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified", "Content-Disposition", "X-Proxy"} {
+		if !strings.Contains(exposeHdr, wantExposed) {
+			t.Errorf("OPTIONS /api/v1/proxy Access-Control-Expose-Headers = %q, missing %q", exposeHdr, wantExposed)
+		}
+	}
+
 	// Dedicated per-IP QR-create rate limiter: first 3 succeed (burst=3), 4th returns code:429 without invoking CreateAuthQRCode.
 	const ipA = "198.51.100.42:5555"
 	for i := 1; i <= 3; i++ {

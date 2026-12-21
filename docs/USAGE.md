@@ -71,12 +71,12 @@ go test -v ./...
 go run ./cmd/omniclip
 ```
 
-服务默认监听 `:8080`（可通过 `PORT` 或 `LISTEN_ADDR` 修改），收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时自动执行优雅停机，等待进行中的请求完成后退出。
+服务默认监听 `:8080`（可通过 `PORT` 或 `LISTEN_ADDR` 修改），收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时自动取消进行中的 HTTP 请求上下文、在 15 秒窗口内排空连接，并冲刷 B 站下载分片续传断点与关闭浏览器/解析器资源后退出。
 
 ### 3. 编译生产单二进制
 
 ```bash
-# Linux amd64（推荐静态无 CGO 编译，可直接放入 scratch / distroless / alpine 镜像）
+# Linux amd64（推荐静态无 CGO 编译，可直接放入 scratch / distroless / alpine 镜像；只读根文件系统容器可设 BILIBILI_DOWNLOAD_DIR=off 禁用落盘下载）
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/omniclip ./cmd/omniclip
 
 # Windows amd64
@@ -98,12 +98,12 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 | --- | --- | --- |
 | `PORT` | `8080` | 监听端口（当 `LISTEN_ADDR` / `ADDR` 未设置时生效） |
 | `LISTEN_ADDR` / `ADDR` | `:8080` | 完整监听地址，例如 `127.0.0.1:8080` 或 `0.0.0.0:9000` |
-| `API_KEY` | 空（不启用鉴权） | 设置后开启访问鉴权；客户端需在 `X-API-Key` 请求头（推荐）、`Authorization: Bearer <KEY>` 或 `?key=` 中携带密钥，校验失败返回 `{"code":401,"msg":"...","data":[]}` |
+| `API_KEY` | 空（不启用鉴权） | 设置后开启访问鉴权（`/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 及内置 Web 工作台静态外壳 `/ui`、`/ui/*` 免鉴权）；客户端需在 `X-API-Key` 请求头（推荐）、`Authorization: Bearer <KEY>` 或 `?key=` 中携带密钥，校验失败返回 `{"code":401,"msg":"...","data":[]}` |
 | `PARSE_TIMEOUT_SEC` | `25` | 单次解析请求上下文超时时间（秒）；当开启在线 `include_comments=1`（未传离线 `comments_data`）且配置值在 `[15s, 60s)` 区间内时，服务端会自动将有效超时扩容至 `60s`（`<15s` 短超时与 `>=60s` 长超时原样保留） |
 | `AUTH_TIMEOUT_SEC` | `30` | 单次 Web 扫码创建二维码或状态轮询请求超时时间（秒） |
 | `PROXY_TIMEOUT_SEC` | `300` | 单次媒体流式代理最大传输时间（秒） |
-| `MAX_PARSE_BODY_BYTES` | `4194304`（4 MiB） | 解析端点 `POST` 请求体字节上限（兼容客户端预提取的 `initial_state` 与多页离线 `comments_data` JSON；超限时返回 400 并提示通过该环境变量调整） |
-| `RATE_LIMIT_RPS` | `30` | 单客户端 IP 每秒令牌补充速率（设为 `0` 关闭限流；开启时 `/api/v1/auth/*/qrcode/create` 额外施加独立的 `0.2 RPS / Burst 3` 防滥用限流） |
+| `MAX_PARSE_BODY_BYTES` | `4194304`（4 MiB） | 解析端点以及 B 站下载任务创建/恢复端点（`POST /api/v1/bilibili/downloads`、`POST /api/v1/bilibili/downloads/{id}/resume`）请求体字节上限（兼容客户端预提取的 `initial_state` 与多页离线 `comments_data` JSON；超限时返回 400 并提示通过该环境变量调整） |
+| `RATE_LIMIT_RPS` | `30` | 单客户端 IP 每秒令牌补充速率（设为 `0` 关闭限流；开启时 `/api/v1/auth/*/qrcode/create` 额外施加独立的 `0.2 RPS / Burst 3` 限流，`POST /api/v1/bilibili/downloads` 额外施加独立的 `1 RPS / Burst 10` 限流） |
 | `RATE_LIMIT_BURST` | `60` | 单客户端 IP 突发令牌桶容量；超限返回 `{"code":429,"msg":"...","data":[]}` |
 | `TRUST_PROXY_HEADERS` | `false` | 部署在受信任反向代理（Nginx/Cloudflare）后时设为 `true`，才信任 `X-Forwarded-For` / `X-Real-IP` 提取真实客户端 IP |
 | `PROXY_WHITELIST_FILE` | 空（允许所有公网 80/443 域名） | 可选代理目标白名单文件路径（可直接指向仓库自带的 `download_whitelist.txt`） |
@@ -149,7 +149,7 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端 B 站下载产物、附属资源与 `.state/` 隔离目录（严格防路径穿越与符号链接逃逸，已加入 `.gitignore`） |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端 B 站下载产物、附属资源与 `.state/` 隔离目录（严格防路径穿越与符号链接逃逸，已加入 `.gitignore`；显式设为空串 `""` 或 `off`/`false`/`none`/`disabled` 可完全禁用服务端落盘下载，适合只读容器环境） |
 | `BILIBILI_DOWNLOAD_CONCURRENCY` | `2`（范围 `1..8`） | 同时活跃下载任务并发上限 |
 | `BILIBILI_DOWNLOAD_THREADS` | `4`（范围 `1..10`） | 单文件默认多线程 Range 分片并发数 |
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（范围 `1..32`） | Range 分片块大小（MiB） |
@@ -163,11 +163,12 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 
 ## 四、现代 REST API 路由完整清单
 
-### 1. 系统、解析、认证、代理与下载路由（共 20 个端点）
+### 1. 系统、解析、认证、代理、下载与 Web 工作台路由（20 个 OpenAPI REST 端点 + `/ui` 前端工作台）
 
 | 功能说明 | REST 路由 | 支持方法 |
 | --- | --- | --- |
-| 服务元信息与端点清单 | `/` | `GET` |
+| 服务元信息与端点清单 | `/` | `GET`, `HEAD` |
+| 内嵌 Web 工作台界面与静态资源（免 `API_KEY` 鉴权） | `/ui`、`/ui/*` | `GET`, `HEAD` |
 | 健康探针（免鉴权/免限流） | `/healthz` | `GET`, `HEAD` |
 | OpenAPI 3.0.3 规范文档（免鉴权，支持 Swagger / Apifox / Postman 直接导入） | `/openapi.yaml`、`/api/v1/openapi.yaml` | `GET`, `HEAD` |
 | 已注册平台能力发现 | `/api/v1/platforms` | `GET`, `HEAD` |
@@ -270,7 +271,7 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 - `type`：`auto`（默认，按目标 CDN 域名自动匹配平台 `Referer`）或显式指定 `douyin` / `weibo` / `bilibili`（`bili`） / `xiaohongshu`（`xhs`） / `rednote` / `kuaishou`（`ks`） / `toutiao` / `pipixia` / `zuiyou` / `netease`（`wyy`） / `doubao` / `jimeng`；
 - `mediatype`：可选媒体类型提示（`image` / `video` / `audio`），用于向下游设置精准 `Accept` 请求头并在上游缺少 `Content-Type` 或 `HEAD` 探测时辅助判断媒体类别；
 - `dl`（或 `download`）：传 `1` / `true` 时添加 `Content-Disposition: attachment` 触发浏览器下载；可配合可选 `filename` 参数指定经安全净化后的下载文件名（输出 ASCII 回退与 RFC 5987 `filename*=UTF-8''...`）；
-- `audio_url`（或 Base64 `audioproxyurl`）：可选 DASH 配套音频流直链，提供时自动以纯 Go 标准库无损流式混流为完整双轨有声 `video/mp4`。
+- `audio_url`（或 Base64 `audioproxyurl`）：可选 DASH 配套音频流直链，提供时自动以纯 Go 标准库无损流式混流为完整双轨有声 `video/mp4`（响应携带 `X-Proxy: <preset>-video-mux-proxy` 与 `Accept-Ranges: none`；允许 HTML5 `<video>` 首帧 `Range: bytes=0-` 请求并返回 `200 OK`，非零偏移的 `Range` 请求返回 HTTP `416`）。
 
 ```bash
 # 1. 自动识别平台 Referer 并支持 Range 分段流式播放
@@ -283,7 +284,7 @@ curl -OJ "http://127.0.0.1:8080/api/v1/proxy?proxyurl=aHR0cHM6Ly9mLnZpZGVvLndlaW
 
 ### 4. Web 扫码登录与持久化会话管理（抖音 `douyin`/`dy`/`iesdouyin`、小红书 `xiaohongshu`/`xhs`/`xhsjx`/`rednote` & 哔哩哔哩 `bilibili`/`bili`/`b23`/`bili2233`）
 
-所有 `/api/v1/auth/{platform}/*` 端点均自动添加 `Cache-Control: no-store` 头，并遵循全局 `X-API-Key` 鉴权与 IP 限流规则；此外，`/qrcode/create` 在开启限流时额外受独立 per-IP 防滥用限流（`0.2 RPS / Burst 3`）保护，且未配置 `API_KEY` 时所有 `/api/v1/auth/*` 端点**不下发** `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拒绝携带 `Sec-Fetch-Site: cross-site` 的跨站请求。其中哔哩哔哩（`/api/v1/auth/bilibili/*`，别名 `bili`/`b23`/`bili2233`）走原生官方 Passport HTTP 接口并由纯标准库生成标准 QR PNG，**无需本机浏览器**，默认有效期 `180` 秒，登录成功后自动持久化至 `BILIBILI_SESSION_DIR/web_session.json` 并复用于 B 站高画质解析。以下以抖音（`/api/v1/auth/douyin/*`，亦可使用别名 `/api/v1/auth/dy/*`、`/api/v1/auth/iesdouyin/*`）为例：
+所有 `/api/v1/auth/{platform}/*` 端点均自动添加 `Cache-Control: no-store` 头，并遵循全局 `X-API-Key` 鉴权与 IP 限流规则；此外，`/qrcode/create` 在开启限流时额外受独立 per-IP 防滥用限流（`0.2 RPS / Burst 3`）保护，且未配置 `API_KEY` 时所有 `/api/v1/auth/*` 端点**不下发** `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拒绝携带 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 的跨站请求。其中哔哩哔哩（`/api/v1/auth/bilibili/*`，别名 `bili`/`b23`/`bili2233`）走原生官方 Passport HTTP 接口并由纯标准库生成标准 QR PNG，**无需本机浏览器**，默认有效期 `180` 秒，登录成功后自动持久化至 `BILIBILI_SESSION_DIR/web_session.json` 并复用于 B 站高画质解析。以下以抖音（`/api/v1/auth/douyin/*`，亦可使用别名 `/api/v1/auth/dy/*`、`/api/v1/auth/iesdouyin/*`）为例：
 
 1. **创建扫码会话并获取二维码（`GET|POST /api/v1/auth/douyin/qrcode/create`）**：
    ```bash
@@ -350,7 +351,7 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 
 ### 6. B 站服务端多线程高速下载队列（`/api/v1/bilibili/downloads/*`）
 
-支持 UGC 视频/多 P、番剧（`ep`/`ss`/`md`）、课堂（`cheese`）、UP 空间、收藏夹（`ml`）与合集/系列；内置 Range 多线程分片、3 级容错重试与 CDN 镜像回退、ETag/MD5 校验、断点续传、可选附属资源（封面、SRT/ASS/JSON 字幕、XML/ASS 弹幕、章节、NFO/JSON 元数据）以及 Web 工作台「B 站高速下载」标签页（`/ui?tab=downloads`）。未配置 `API_KEY` 时写操作受跨站 `Origin` / `Sec-Fetch-Site` 保护，且 Cookie 仅存内存绝不落盘或回显。
+支持 UGC 视频/多 P、番剧（`ep`/`ss`/`md`）、课堂（`cheese`）、UP 空间、收藏夹（`ml`）与合集/系列；内置 Range 多线程分片、3 级容错重试与 CDN 镜像回退、ETag/MD5 校验、断点续传、可选附属资源（封面、SRT/ASS/JSON 字幕、XML/ASS 弹幕、章节、NFO/JSON 元数据）以及 Web 工作台「B 站高速下载」标签页（`/ui?tab=downloads`）。开启限流时 `POST /api/v1/bilibili/downloads` 受独立按 IP `1 RPS / Burst 10` 限流保护；未配置 `API_KEY` 时写操作受跨站 `Origin` / `Sec-Fetch-Site` 保护，且 Cookie 仅存内存绝不落盘或回显。
 
 ```bash
 # 1. 查询引擎能力（FFmpeg vs 纯 Go fMP4 模式）与默认配置
@@ -369,7 +370,7 @@ curl -X POST "http://127.0.0.1:8080/api/v1/bilibili/downloads" \
     "extras": {"cover": true, "subtitles": true, "subtitle_format": "srt", "metadata": true, "metadata_format": "nfo"}
   }'
 
-# 3. 查询任务队列（支持 ?status=all|active|queued|paused|completed|failed）
+# 3. 查询任务队列（支持 ?status=all|active|queued|resolving|downloading|merging|assets|paused|completed|failed）
 curl "http://127.0.0.1:8080/api/v1/bilibili/downloads?status=active"
 
 # 4. 暂停、恢复（可空 body 或附带新 Cookie）与删除（?delete_files=true|false，默认 true）

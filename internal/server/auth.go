@@ -163,24 +163,25 @@ func (s *Server) handleAuthQRCodeStatus(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleAuthQRCodeImage(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		writeJSON(w, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
+		w.Header().Set("Allow", "GET, HEAD")
+		writeAuthBinaryError(w, r, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
 		return
 	}
 	provider, err := s.resolveQRAuthProvider(r.PathValue("platform"))
 	if err != nil {
-		writeJSON(w, httpStatusForAuthBinaryError(err), contract.FromError(err))
+		writeAuthBinaryError(w, r, httpStatusForAuthBinaryError(err), contract.FromError(err))
 		return
 	}
 	q := r.URL.Query()
 	sessionID := firstNonEmpty(q.Get("session_id"), q.Get("sessionId"), q.Get("id"))
 	if sessionID == "" {
 		badErr := contract.ErrBadRequest("缺少扫码会话参数 session_id")
-		writeJSON(w, http.StatusBadRequest, contract.FromError(badErr))
+		writeAuthBinaryError(w, r, http.StatusBadRequest, contract.FromError(badErr))
 		return
 	}
 	pngBytes, err := provider.GetAuthQRCodeImage(sessionID)
 	if err != nil {
-		writeJSON(w, httpStatusForAuthBinaryError(err), contract.FromError(err))
+		writeAuthBinaryError(w, r, httpStatusForAuthBinaryError(err), contract.FromError(err))
 		return
 	}
 	w.Header().Set("Content-Type", "image/png")
@@ -192,6 +193,21 @@ func (s *Server) handleAuthQRCodeImage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func writeAuthBinaryError(w http.ResponseWriter, r *http.Request, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	if r != nil && r.Method == http.MethodHead {
+		return
+	}
+	raw, err := contract.Marshal(payload)
+	if err != nil {
+		_, _ = w.Write([]byte(`{"code":500,"msg":"响应序列化失败","data":[]}`))
+		return
+	}
+	_, _ = w.Write(raw)
+}
+
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -200,7 +216,17 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	}
 	provider, err := s.resolveQRAuthProvider(r.PathValue("platform"))
 	if err != nil {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		writeJSON(w, http.StatusOK, contract.FromError(err))
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	info := provider.GetAuthSession()

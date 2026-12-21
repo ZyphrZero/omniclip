@@ -579,3 +579,78 @@ func TestHasAuthenticatedSessDataRequiresRealSESSDATA(t *testing.T) {
 		t.Fatalf("expected progressive stream mode for non-SESSDATA cookie, got %v", res.Media.Extra["stream_mode"])
 	}
 }
+
+func TestBareBilibiliURLSupportInParseExpandAndDownload(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "b23.tv" && r.URL.Path == "/bareShort":
+			http.Redirect(w, r, "https://www.bilibili.com/video/BV17x411w7KC", http.StatusFound)
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"bvid":  "BV17x411w7KC",
+					"aid":   170001,
+					"title": "裸链直接解析测试",
+					"pages": []map[string]any{{"cid": 1101, "page": 1, "part": "P1", "duration": 45}},
+				},
+			})
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/playurl":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality": 80,
+					"format":  "mp4",
+					"durl":    []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/bare.mp4", "length": 45000, "size": 2048}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	// 1. Bare short URL in Parse()
+	res1, err := p.Parse(ctx, &registry.ParseRequest{URL: "b23.tv/bareShort"})
+	if err != nil || res1.Media == nil || res1.Media.Title != "裸链直接解析测试" {
+		t.Fatalf("Parse bare short URL failed: res=%+v err=%v", res1, err)
+	}
+
+	// 2. Bare video URL inside RawText copywriting in Parse()
+	res2, err := p.Parse(ctx, &registry.ParseRequest{RawText: "推荐好课 www.bilibili.com/video/BV17x411w7KC 快看！"})
+	if err != nil || res2.Media == nil || res2.Media.Extra["bvid"] != "BV17x411w7KC" {
+		t.Fatalf("Parse bare RawText URL failed: res=%+v err=%v", res2, err)
+	}
+
+	// 3. Bare URL in ExpandEpisodes() and ResolveMediaForDownload()
+	col, err := p.ExpandEpisodes(ctx, "www.bilibili.com/video/BV17x411w7KC", "", 1, 20)
+	if err != nil || len(col.Episodes) != 1 || col.Episodes[0].BVID != "BV17x411w7KC" {
+		t.Fatalf("ExpandEpisodes bare URL failed: col=%+v err=%v", col, err)
+	}
+	rm, err := p.ResolveMediaForDownload(ctx, "b23.tv/bareShort", DownloadResolveOptions{})
+	if err != nil || rm.BVID != "BV17x411w7KC" {
+		t.Fatalf("ResolveMediaForDownload bare URL failed: rm=%+v err=%v", rm, err)
+	}
+
+	// 4. Bare non-Bilibili or unknown hosts must fail with 400 and 0 network hits.
+	before := hits.Load()
+	for _, badBare := range []string{
+		"evil.example.com/video/BV17x411w7KC",
+		"www.douyin.com/video/7350000000000000001",
+	} {
+		_, err := p.Parse(ctx, &registry.ParseRequest{URL: badBare})
+		var ae *contract.AppError
+		if !errors.As(err, &ae) || ae.Code != contract.CodeBadRequest {
+			t.Fatalf("Parse(%q) expected CodeBadRequest, got %v", badBare, err)
+		}
+	}
+	if hits.Load() != before {
+		t.Fatalf("expected 0 network calls on rejected bare URLs, got %d", hits.Load()-before)
+	}
+}

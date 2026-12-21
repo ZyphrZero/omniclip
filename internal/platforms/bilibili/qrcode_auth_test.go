@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -716,12 +717,12 @@ func TestQRCodeFallbackCrossDomainExpiryEvictionAndErrors(t *testing.T) {
 		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/poll":
 			switch mode.Load() {
 			case 0:
-				// No Set-Cookie headers at all; fallback to crossDomain query parameters.
+				// No Set-Cookie headers at all; fallback to crossDomain query parameters (realistic single-encoded %2C / %2A).
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"code": 0,
 					"data": map[string]any{
 						"code": 0,
-						"url":  "https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=888999&DedeUserID__ckMd5=md5ok&Expires=15552000&SESSDATA=888999%252C1893456000%252Cfallback%252A11&bili_jct=jct_fallback&gourl=https%3A%2F%2Fwww.bilibili.com",
+						"url":  "https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=888999&DedeUserID__ckMd5=md5ok&Expires=15552000&SESSDATA=888999%2C1893456000%2Cfallback%2A11&bili_jct=jct_fallback&gourl=https%3A%2F%2Fwww.bilibili.com",
 					},
 				})
 			case 1:
@@ -939,6 +940,7 @@ func TestParserCookiePriorityAndShortLinkIsolation(t *testing.T) {
 	// 5. Credential host boundary enforcement.
 	for _, disallowed := range []string{
 		"http://api.bilibili.com/x/web-interface/view",
+		"https://passport.bilibili.com/login/exit/v2",
 		"https://b23.tv/abc",
 		"https://bili2233.cn/abc",
 		"https://bili.im/abc",
@@ -946,6 +948,336 @@ func TestParserCookiePriorityAndShortLinkIsolation(t *testing.T) {
 	} {
 		if got := ResolveBilibiliCookieHeader(disallowed, "SESSDATA=req", p.SessionStore(), "SESSDATA=env"); got != "" {
 			t.Errorf("ResolveBilibiliCookieHeader(%q) leaked %q, want empty", disallowed, got)
+		}
+	}
+}
+
+func TestCookieParsingQuotesTombstonesAndOverrides(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantFmt  string
+		wantAuth bool
+	}{
+		{`SESSDATA="quoted_tok%2C1"`, "SESSDATA=quoted_tok%2C1", true},
+		{`SESSDATA=""`, "", false},
+		{`SESSDATA=deleted`, "", false},
+		{`SESSDATA="deleted"`, "", false},
+		{`SESSDATA=null`, "", false},
+		{`SESSDATA="null"`, "", false},
+		{`SESSDATA=old_tok; SESSDATA=`, "", false},
+		{`SESSDATA=old_tok; SESSDATA=""`, "", false},
+		{`sessdata=old_tok; SESSDATA=deleted`, "", false},
+		{`SESSDATA=old_tok; buvid3="B3_OK"; SESSDATA=null`, "buvid3=B3_OK", false},
+		{`SESSDATA=raw,comma; buvid3=B3_OK`, "buvid3=B3_OK", false},
+		{`SESSDATA=raw\slash; buvid3=B3_OK`, "buvid3=B3_OK", false},
+		{`SESSDATA=inner"quote; buvid3=B3_OK`, "buvid3=B3_OK", false},
+		{`SESSDATA=first_tok; SESSDATA="second_tok"`, "SESSDATA=second_tok", true},
+	}
+	for _, tc := range cases {
+		gotFmt := parseBiliSafeCookies(tc.raw).format()
+		if gotFmt != tc.wantFmt {
+			t.Errorf("parseBiliSafeCookies(%q).format() = %q, want %q", tc.raw, gotFmt, tc.wantFmt)
+		}
+		if gotAuth := hasAuthenticatedSessData(tc.raw); gotAuth != tc.wantAuth {
+			t.Errorf("hasAuthenticatedSessData(%q) = %v, want %v", tc.raw, gotAuth, tc.wantAuth)
+		}
+	}
+
+	// Tombstone SESSDATA must also be rejected by IsAuthenticatedBilibiliCookies / SessionStore.Save.
+	st := NewSessionStore(t.TempDir())
+	for _, badVal := range []string{"", `""`, "deleted", "DELETED", "null", "NULL", "bad,comma"} {
+		cookies := []StoredCookie{{Name: "SESSDATA", Value: badVal, Domain: ".bilibili.com", Path: "/", Secure: true}}
+		if IsAuthenticatedBilibiliCookies(cookies) {
+			t.Errorf("IsAuthenticatedBilibiliCookies accepted %q", badVal)
+		}
+		if err := st.Save(cookies, "", nil); err == nil {
+			t.Errorf("SessionStore.Save unexpectedly accepted SESSDATA=%q", badVal)
+		}
+	}
+
+	// extractBiliPollCookies preserves single-encoded %2C/%2A and rejects %20 / tombstones.
+	good := extractBiliPollCookies(nil, "https://passport.biligame.com/crossDomain?SESSDATA=12345%2C1893456000%2Cabc%2A11&bili_jct=csrf1", time.Now())
+	if !IsAuthenticatedBilibiliCookies(good) || extractBiliSessDataValue(good) != "12345%2C1893456000%2Cabc%2A11" {
+		t.Fatalf("expected single-encoded %%2C SESSDATA preserved, got %+v", good)
+	}
+	badPoll := extractBiliPollCookies(nil, "https://passport.biligame.com/crossDomain?SESSDATA=bad%20space&bili_jct=csrf1", time.Now())
+	if IsAuthenticatedBilibiliCookies(badPoll) {
+		t.Fatalf("expected %%20 space in crossDomain SESSDATA to be rejected, got %+v", badPoll)
+	}
+}
+
+func TestLogoutNoRedirectCookieScopingAndConcurrentPollRace(t *testing.T) {
+	var (
+		exitHits       atomic.Int32
+		redirectHits   atomic.Int32
+		exitCookieSeen atomic.Value
+		navEntered     = make(chan struct{}, 1)
+		navRelease     = make(chan struct{})
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/login/exit/v2":
+			exitHits.Add(1)
+			exitCookieSeen.Store(r.Header.Get("Cookie"))
+			// Attempt 302 redirect downgrade/cross-host leak; client MUST NOT follow!
+			w.Header().Set("Location", "https://passport.bilibili.com/redirect-leak")
+			w.WriteHeader(http.StatusFound)
+
+		case r.URL.Path == "/redirect-leak":
+			redirectHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/generate":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"url":        "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=race_key",
+					"qrcode_key": "race_key",
+				},
+			})
+
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/poll":
+			http.SetCookie(w, &http.Cookie{Name: "SESSDATA", Value: "race_sess_tok", Domain: ".bilibili.com", Path: "/", Secure: true})
+			http.SetCookie(w, &http.Cookie{Name: "bili_jct", Value: "race_csrf", Domain: ".bilibili.com", Path: "/", Secure: true})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"code": 0, "url": ""},
+			})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/frontend/finger/spi":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"b_3": "B3-RACE"}})
+
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/nav":
+			select {
+			case navEntered <- struct{}{}:
+			default:
+			}
+			<-navRelease
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"isLogin": true, "mid": 777, "uname": "并发扫码号"},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sessionDir := t.TempDir()
+	p := NewWithOptions(Options{
+		Client:       httpxtest.NewHostRewriteClient(srv),
+		EnableQRAuth: true,
+		SessionDir:   sessionDir,
+	})
+	t.Cleanup(func() { _ = p.Close() })
+
+	// 1. Save cookies with mixed domains/paths; verify Logout only sends cookies matching passport.bilibili.com/login/exit/v2
+	//    and NEVER follows 302 redirects.
+	if err := p.SessionStore().Save([]StoredCookie{
+		{Name: "SESSDATA", Value: "root_sess", Domain: ".bilibili.com", Path: "/", Secure: true},
+		{Name: "bili_jct", Value: "root_csrf", Domain: ".bilibili.com", Path: "/", Secure: true},
+		{Name: "passport_only", Value: "p_ok", Domain: "passport.bilibili.com", Path: "/login", Secure: true},
+		{Name: "api_host_only", Value: "must_not_leak", Domain: "api.bilibili.com", Path: "/", Secure: true},
+		{Name: "www_host_only", Value: "must_not_leak2", Domain: "www.bilibili.com", Path: "/", Secure: true},
+		{Name: "wrong_path", Value: "must_not_leak3", Domain: ".bilibili.com", Path: "/x/web-interface", Secure: true},
+	}, "", nil); err != nil {
+		t.Fatalf("Save mixed cookies failed: %v", err)
+	}
+
+	if err := p.LogoutAuthSession(); err != nil {
+		t.Fatalf("LogoutAuthSession failed: %v", err)
+	}
+	if exitHits.Load() != 1 || redirectHits.Load() != 0 {
+		t.Fatalf("expected 1 exit POST and 0 redirect hops, got exit=%d redirect=%d", exitHits.Load(), redirectHits.Load())
+	}
+	sentCk, _ := exitCookieSeen.Load().(string)
+	if !strings.Contains(sentCk, "SESSDATA=root_sess") || !strings.Contains(sentCk, "passport_only=p_ok") {
+		t.Fatalf("missing expected passport-scoped cookies on exit: %q", sentCk)
+	}
+	for _, forbidden := range []string{"api_host_only", "www_host_only", "wrong_path"} {
+		if strings.Contains(sentCk, forbidden) {
+			t.Fatalf("exit Cookie header leaked out-of-scope cookie %q: %q", forbidden, sentCk)
+		}
+	}
+
+	// Non-HTTPS PassportBaseURL must refuse to send exit credentials.
+	if ck, csrf := p.SessionStore().passportExitCredentials("http://passport.bilibili.com/login/exit/v2"); ck != "" || csrf != "" {
+		t.Fatalf("expected empty exit credentials for http:// downgrade")
+	}
+
+	// 2. Concurrent Logout while GetQRCodeStatus confirmation is mid-flight on /nav must NOT resurrect session!
+	crAny, err := p.CreateAuthQRCode(context.Background(), "")
+	if err != nil {
+		t.Fatalf("CreateAuthQRCode failed: %v", err)
+	}
+	sessID := crAny.(*QRCodeCreateResult).SessionID
+
+	pollDone := make(chan *QRCodeStatusResult, 1)
+	go func() {
+		res, _ := p.GetAuthQRCodeStatus(context.Background(), sessID)
+		if sr, ok := res.(*QRCodeStatusResult); ok {
+			pollDone <- sr
+		} else {
+			pollDone <- nil
+		}
+	}()
+
+	<-navEntered
+	// Execute Logout while GetQRCodeStatus is paused inside /nav enrichment.
+	if err := p.LogoutAuthSession(); err != nil {
+		t.Fatalf("concurrent LogoutAuthSession failed: %v", err)
+	}
+	close(navRelease)
+
+	sr := <-pollDone
+	if sr == nil || sr.LoggedIn || sr.Status == "confirmed" {
+		t.Fatalf("expected in-flight QR poll terminated by Logout to stay unconfirmed, got %+v", sr)
+	}
+	if info := p.GetAuthSession().(AuthSessionInfo); info.LoggedIn {
+		t.Fatalf("session was resurrected after concurrent Logout: %+v", info)
+	}
+}
+
+func TestQRFlowUnlockedPollMemoryCapAndSessionStoreFileHardening(t *testing.T) {
+	pollBlocked := make(chan struct{}, 1)
+	releasePoll := make(chan struct{})
+	var blockPolls atomic.Bool
+	var seq atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/generate":
+			n := seq.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"url":        "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=cap_" + strings.Repeat("x", 8),
+					"qrcode_key": "cap_key_" + string(rune('0'+n%10)),
+				},
+			})
+
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/x/passport-login/web/qrcode/poll":
+			if blockPolls.Load() {
+				select {
+				case pollBlocked <- struct{}{}:
+				default:
+				}
+				<-releasePoll
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"code": 86038, "message": "已过期"},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := NewWithOptions(Options{
+		Client:       httpxtest.NewHostRewriteClient(srv),
+		EnableQRAuth: true,
+		SessionDir:   t.TempDir(),
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	ctx := context.Background()
+
+	// 1. Verify GetQRCodeImage and CreateAuthQRCode do NOT block while GetQRCodeStatus is awaiting slow HTTP poll.
+	blockPolls.Store(true)
+	c1Any, err := p.CreateAuthQRCode(ctx, "")
+	if err != nil {
+		t.Fatalf("CreateAuthQRCode failed: %v", err)
+	}
+	c1 := c1Any.(*QRCodeCreateResult)
+
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		_, _ = p.GetAuthQRCodeStatus(ctx, c1.SessionID)
+	}()
+	<-pollBlocked
+
+	// Both GetAuthQRCodeImage(c1.SessionID) and CreateAuthQRCode must succeed promptly while poll is blocked!
+	doneFast := make(chan error, 1)
+	go func() {
+		if img, imgErr := p.GetAuthQRCodeImage(c1.SessionID); imgErr != nil || len(img) == 0 {
+			doneFast <- errors.New("GetAuthQRCodeImage blocked or failed during active poll")
+			return
+		}
+		if _, crErr := p.CreateAuthQRCode(ctx, ""); crErr != nil {
+			doneFast <- crErr
+			return
+		}
+		doneFast <- nil
+	}()
+	select {
+	case fastErr := <-doneFast:
+		if fastErr != nil {
+			t.Fatalf("concurrent QR op failed during slow poll: %v", fastErr)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("GetAuthQRCodeImage / CreateAuthQRCode deadlocked or stalled on slow GetQRCodeStatus poll!")
+	}
+
+	blockPolls.Store(false)
+	close(releasePoll)
+	pollWG.Wait()
+
+	// After c1 transitioned to terminal "expired" (86038), its qrPNGBytes and qrDataURI must be zeroed.
+	f1, err := p.qrAuth.lookupFlow(c1.SessionID)
+	if err != nil {
+		t.Fatalf("lookupFlow(c1) failed: %v", err)
+	}
+	f1.mu.Lock()
+	hasBytes, hasURI := len(f1.qrPNGBytes) > 0, f1.qrDataURI != ""
+	f1.mu.Unlock()
+	if hasBytes || hasURI {
+		t.Fatalf("expected qrPNGBytes and qrDataURI zeroed on terminal flow, got bytes=%v uri=%v", hasBytes, hasURI)
+	}
+
+	// 2. Hard cap maxRetainedQRFlows (32): creating 40 flows must never exceed 32 retained entries in m.flows / m.order.
+	for i := 0; i < maxRetainedQRFlows+8; i++ {
+		if _, err := p.CreateAuthQRCode(ctx, ""); err != nil {
+			t.Fatalf("CreateAuthQRCode #%d failed: %v", i, err)
+		}
+	}
+	p.qrAuth.mu.Lock()
+	flowCount := len(p.qrAuth.flows)
+	orderCount := len(p.qrAuth.order)
+	p.qrAuth.mu.Unlock()
+	if flowCount > maxRetainedQRFlows || orderCount > maxRetainedQRFlows {
+		t.Fatalf("retained flows exceeded cap %d: flows=%d order=%d", maxRetainedQRFlows, flowCount, orderCount)
+	}
+
+	// 3. SessionStore.loadFromDisk hardening: reject >1 MiB oversized file and symlinks.
+	oversizedDir := t.TempDir()
+	oversizedFile := filepath.Join(oversizedDir, bilibiliSessionFileName)
+	bigPad := strings.Repeat("a", int(maxBilibiliSessionFileBytes)+128)
+	if err := os.WriteFile(oversizedFile, []byte(`{"primary_scope":"bilibili.com","refresh_token":"`+bigPad+`"}`), 0o600); err != nil {
+		t.Fatalf("write oversized session file: %v", err)
+	}
+	if stBig := NewSessionStore(oversizedDir); stBig.Info().LoggedIn || stBig.Info().Persisted {
+		t.Fatal("NewSessionStore must reject session file exceeding 1 MiB")
+	}
+
+	realDir := t.TempDir()
+	stReal := NewSessionStore(realDir)
+	if err := stReal.Save([]StoredCookie{
+		{Name: "SESSDATA", Value: "real_tok", Domain: ".bilibili.com", Path: "/", Secure: true},
+	}, "", nil); err != nil {
+		t.Fatalf("Save real session: %v", err)
+	}
+	symDir := t.TempDir()
+	symPath := filepath.Join(symDir, bilibiliSessionFileName)
+	if err := os.Symlink(filepath.Join(realDir, bilibiliSessionFileName), symPath); err == nil {
+		if stSym := NewSessionStore(symDir); stSym.Info().LoggedIn || stSym.Info().Persisted {
+			t.Fatal("NewSessionStore must reject symlinked web_session.json")
 		}
 	}
 }

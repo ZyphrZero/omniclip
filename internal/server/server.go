@@ -207,6 +207,16 @@ func (s *Server) buildMux() *http.ServeMux {
 	// Default catch-all returning 3.0-formatted 404 JSON instead of plain text
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Allow", "GET, HEAD")
+				writeJSON(w, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
+				return
+			}
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
 			writeJSON(w, http.StatusOK, contract.OK(map[string]any{
 				"service": "omniclip",
 				"version": "3.0-go",
@@ -234,6 +244,11 @@ func (s *Server) buildMux() *http.ServeMux {
 			}, "OmniClip 服务运行中"))
 			return
 		}
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		writeJSON(w, http.StatusNotFound, contract.Fail(contract.CodeNotFound, "接口路径不存在: "+r.URL.Path))
 	})
 
@@ -243,6 +258,11 @@ func (s *Server) buildMux() *http.ServeMux {
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET/HEAD 请求"))
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	writeJSON(w, http.StatusOK, contract.OK(map[string]any{
@@ -300,6 +320,11 @@ func (s *Server) handleWebUIAsset(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePlatforms(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeJSON(w, http.StatusOK, contract.Fail(contract.CodeBadRequest, "仅支持 GET/HEAD 请求"))
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 	platforms := s.reg.List()
@@ -440,10 +465,15 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 		// 2. CORS headers & sensitive-route cross-site guard
 		if (isAuthPath(r.URL.Path) || isBilibiliDownloadPath(r.URL.Path)) && s.cfg.APIKey == "" {
 			// Without API_KEY, do not emit wildcard CORS on /api/v1/auth/* or /api/v1/bilibili/downloads/*,
-			// and reject cross-site browser requests on auth endpoints.
+			// and reject cross-site / cross-origin browser requests on auth endpoints.
 			if isAuthPath(r.URL.Path) {
 				setNoStoreHeaders(rec)
-				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				if isDisallowedCrossOrigin(r) {
+					if r.Method == http.MethodHead {
+						rec.Header().Set("Content-Type", "application/json; charset=utf-8")
+						rec.WriteHeader(http.StatusForbidden)
+						return
+					}
 					writeJSON(rec, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站访问认证接口，请同源调用或配置 API_KEY"))
 					return
 				}
@@ -458,6 +488,8 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Rednote-Cookie, X-Tt-Token-Supplement, Range, If-Range")
 			if isBilibiliDownloadPath(r.URL.Path) {
 				rec.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition")
+			} else if isProxyPath(r.URL.Path) {
+				rec.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Content-Disposition, X-Proxy")
 			}
 			if r.Method == http.MethodOptions {
 				rec.WriteHeader(http.StatusNoContent)
@@ -1083,8 +1115,9 @@ func (s *Server) decodeBatchRequest(r *http.Request) (*batchParseRequest, error)
 	// Clean control/meta keys before forwarding shared params to sub-requests
 	forwarded := make(map[string]string)
 	for _, allowedKey := range []string{
-		"codec", "format", "stream_mode", "image_format", "include_comments", "comment_max_pages", "comment_all", "paginate_comments",
+		"codec", "codec_pref", "format", "stream_mode", "image_format", "include_comments", "comment_max_pages", "comment_all", "paginate_comments",
 		"resolve_red_id", "probe_size", "rednote_cookie", "token_supplement", "level", "qn",
+		"pn", "ps", "page_size", "content_type",
 	} {
 		if v := strings.TrimSpace(params[allowedKey]); v != "" {
 			forwarded[allowedKey] = v
@@ -1233,12 +1266,21 @@ func parseBoolFlag(raw string) bool {
 
 var knownOuterParamKeys = map[string]bool{
 	"url": true, "text": true, "id": true, "ids": true, "aweme_id": true, "item_id": true,
-	"bvid": true, "aid": true, "sec_uid": true, "quality": true, "level": true, "qn": true,
-	"page": true, "p": true, "count": true, "cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
+	"bvid": true, "aid": true, "ep_id": true, "epid": true, "season_id": true, "ssid": true,
+	"media_id": true, "mdid": true, "mlid": true, "mid": true, "content_type": true,
+	"sec_uid": true, "quality": true, "level": true, "qn": true,
+	"page": true, "p": true, "pn": true, "ps": true, "page_size": true,
+	"count": true, "max_cursor": true, "cursor": true,
+	"cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
 	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true, "comments_data": true,
-	"codec": true, "format": true, "stream_mode": true, "image_format": true, "include_comments": true, "comment_max_pages": true,
+	"codec": true, "codec_pref": true, "format": true, "stream_mode": true, "image_format": true,
+	"include_comments": true, "comment_max_pages": true,
 	"comment_all": true, "paginate_comments": true, "resolve_red_id": true, "probe_size": true,
 	"mode": true, "key": true,
+}
+
+func isProxyPath(p string) bool {
+	return path.Clean(p) == "/api/v1/proxy"
 }
 
 func isAuthPath(p string) bool {

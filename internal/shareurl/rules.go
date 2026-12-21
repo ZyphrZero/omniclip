@@ -175,6 +175,9 @@ func init() {
 			hosts:           []string{"bilibili.com", "www.bilibili.com", "m.bilibili.com", "space.bilibili.com"},
 			shortHosts:      []string{"b23.tv", "bili2233.cn", "bili.im"},
 			credentialHosts: []string{"bilibili.com", "www.bilibili.com", "m.bilibili.com", "space.bilibili.com", "api.bilibili.com"},
+			extraCredentialScopes: map[string]string{
+				"passport.bilibili.com": "passport.bilibili.com",
+			},
 		},
 		{
 			name:            "weibo",

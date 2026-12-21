@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ZyphrZero/omniclip/internal/ssrf"
 )
@@ -754,5 +755,694 @@ func TestProxyFMP4MuxUnencodedQueryFilenameAndErrorLogging(t *testing.T) {
 	}
 	if strings.Contains(logged, secretToken) || strings.Contains(logged, "bilivideo.com") {
 		t.Fatalf("slog output leaked upstream URL or secret token: %q", logged)
+	}
+}
+
+type zeroGenReader struct {
+	remaining int64
+}
+
+func (z *zeroGenReader) Read(p []byte) (int, error) {
+	if z.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > z.remaining {
+		n = int(z.remaining)
+	}
+	clear(p[:n])
+	z.remaining -= int64(n)
+	return n, nil
+}
+
+func makeTestBox64(boxType string, payload []byte) []byte {
+	out := make([]byte, 16+len(payload))
+	binary.BigEndian.PutUint32(out[0:4], 1)
+	copy(out[4:8], boxType)
+	binary.BigEndian.PutUint64(out[8:16], uint64(len(out)))
+	copy(out[16:], payload)
+	return out
+}
+
+func TestFMP4Mux32BitOverflow64BitBoxesAndInterveningBoxes(t *testing.T) {
+	// 1. #29 High #1: iterBoxesSlice must reject huge uint32 child sizes without signed 32-bit int overflow.
+	mvhd := makeTestFullBox("mvhd", 0, 0, make([]byte, 96)) // off = 108 > 0
+	for _, bogusSz := range []uint32{0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 7} {
+		var buf bytes.Buffer
+		buf.Write(mvhd)
+		var hdr [8]byte
+		binary.BigEndian.PutUint32(hdr[0:4], bogusSz)
+		copy(hdr[4:8], "trak")
+		buf.Write(hdr[:])
+		buf.Write(make([]byte, 16))
+		if _, err := iterBoxesSlice(buf.Bytes()); !errors.Is(err, ErrInvalidFMP4) {
+			t.Fatalf("iterBoxesSlice(sz=0x%x) err = %v, want ErrInvalidFMP4", bogusSz, err)
+		}
+	}
+
+	// Valid 64-bit child box + size==0 final child box in iterBoxesSlice.
+	child64 := makeTestBox64("free", []byte("ABCD"))
+	var sizeZeroChild bytes.Buffer
+	sizeZeroChild.Write([]byte{0, 0, 0, 0})
+	sizeZeroChild.WriteString("uuid")
+	sizeZeroChild.WriteString("TAIL_PAYLOAD")
+	combinedSlice := append(append([]byte(nil), child64...), sizeZeroChild.Bytes()...)
+	parsedKids, err := iterBoxesSlice(combinedSlice)
+	if err != nil || len(parsedKids) != 2 || parsedKids[0].hdrLen != 16 || parsedKids[1].boxType != "uuid" {
+		t.Fatalf("iterBoxesSlice(64-bit + size0) = (%v, %v)", parsedKids, err)
+	}
+
+	// Oversized >4 MiB moov and >16 MiB skipped box rejected without OOM allocation.
+	var hugeMoovHdr [8]byte
+	binary.BigEndian.PutUint32(hugeMoovHdr[0:4], maxFMP4MetaBoxBytes+1024)
+	copy(hugeMoovHdr[4:8], "moov")
+	_, err = openFMP4TrackStream(context.Background(), io.MultiReader(bytes.NewReader(hugeMoovHdr[:]), &zeroGenReader{remaining: maxFMP4MetaBoxBytes + 1024}), 1)
+	if !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected >4 MiB moov to fail with ErrInvalidFMP4, got %v", err)
+	}
+
+	var hugeSkipHdr [16]byte
+	binary.BigEndian.PutUint32(hugeSkipHdr[0:4], 1)
+	copy(hugeSkipHdr[4:8], "free")
+	binary.BigEndian.PutUint64(hugeSkipHdr[8:16], maxFMP4SkipBoxBytes+1024)
+	_, err = openFMP4TrackStream(context.Background(), io.MultiReader(bytes.NewReader(hugeSkipHdr[:]), &zeroGenReader{remaining: maxFMP4SkipBoxBytes + 1024}), 1)
+	if !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected >16 MiB skipped box to fail with ErrInvalidFMP4, got %v", err)
+	}
+
+	// 2. #29 High #2: Intervening boxes (emsg/prft/free) between moof and mdat must be preserved
+	// verbatim so trun.data_offset points to the exact first sample byte inside mdat!
+	buildWithIntervening := func(trackID, timescale uint32, interBox []byte, sample []byte, use64Mdat bool) []byte {
+		mvhdBody := make([]byte, 96)
+		binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)
+		binary.BigEndian.PutUint32(mvhdBody[92:96], trackID+1)
+		mvhdBox := makeTestFullBox("mvhd", 0, 0, mvhdBody)
+
+		tkhdBody := make([]byte, 80)
+		binary.BigEndian.PutUint32(tkhdBody[8:12], trackID)
+		tkhdBox := makeTestFullBox("tkhd", 0, 3, tkhdBody)
+
+		mdhdBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(mdhdBody[8:12], timescale)
+		mdhdBox := makeTestFullBox("mdhd", 0, 0, mdhdBody)
+		moovBox := wrapContainerBox("moov", mvhdBox, wrapContainerBox("trak", tkhdBox, wrapContainerBox("mdia", mdhdBox)))
+
+		mfhdBody := make([]byte, 4)
+		binary.BigEndian.PutUint32(mfhdBody[0:4], 1)
+		mfhd := makeTestFullBox("mfhd", 0, 0, mfhdBody)
+
+		tfhdBody := make([]byte, 4)
+		binary.BigEndian.PutUint32(tfhdBody[0:4], trackID)
+		tfhd := makeTestFullBox("tfhd", 0, 0x020000, tfhdBody)
+
+		tfdtBody := make([]byte, 4)
+		binary.BigEndian.PutUint32(tfdtBody[0:4], 0)
+		tfdt := makeTestFullBox("tfdt", 0, 0, tfdtBody)
+
+		trunBody := make([]byte, 8)
+		binary.BigEndian.PutUint32(trunBody[0:4], 1)
+		trun := makeTestFullBox("trun", 0, 0x000001, trunBody)
+		moof := wrapContainerBox("moof", mfhd, wrapContainerBox("traf", tfhd, tfdt, trun))
+
+		var mdat []byte
+		mdatHdrLen := 8
+		if use64Mdat {
+			mdat = makeTestBox64("mdat", sample)
+			mdatHdrLen = 16
+		} else {
+			mdat = makeTestBox("mdat", sample)
+		}
+		// Compute exact trun.data_offset = len(moof) + len(interBox) + mdatHdrLen, and patch it into moof!
+		exactDataOffset := uint32(len(moof) + len(interBox) + mdatHdrLen)
+		binary.BigEndian.PutUint32(moof[len(moof)-4:], exactDataOffset)
+
+		var out bytes.Buffer
+		// Intentionally omit ftyp and mvex to also exercise buildDefaultFMP4Ftyp & buildDefaultTrex!
+		out.Write(moovBox)
+		out.Write(moof)
+		out.Write(interBox)
+		out.Write(mdat)
+		return out.Bytes()
+	}
+
+	emsg := makeTestBox("emsg", []byte("DASH_EVENT_MSG_PAYLOAD_12345"))
+	prft := makeTestBox("prft", []byte("PRODUCER_REF_TIME_67890"))
+	vidInter := buildWithIntervening(1, 90000, emsg, []byte("EXACT_VIDEO_SAMPLE_BYTES"), true)
+	audInter := buildWithIntervening(1, 48000, prft, []byte("EXACT_AUDIO_SAMPLE_BYTES"), false)
+
+	var merged bytes.Buffer
+	if err := MuxFMP4(context.Background(), bytes.NewReader(vidInter), bytes.NewReader(audInter), &merged); err != nil {
+		t.Fatalf("MuxFMP4 with intervening boxes & 64-bit mdat failed: %v", err)
+	}
+
+	// Verify trun.data_offset in EVERY emitted moof lands on the exact sample bytes!
+	rawMerged := merged.Bytes()
+	off := 0
+	foundSamples := 0
+	for off < len(rawMerged) {
+		rd := bytes.NewReader(rawMerged[off:])
+		h, err := readFMP4BoxHeader(rd)
+		if err != nil {
+			t.Fatalf("read merged header at %d: %v", off, err)
+		}
+		boxLen := int(h.totalSize)
+		if h.boxType == "moof" {
+			moofBytes := rawMerged[off : off+boxLen]
+			dataOffset := int(binary.BigEndian.Uint32(moofBytes[len(moofBytes)-4:]))
+			sampleStart := off + dataOffset
+			if sampleStart >= len(rawMerged) {
+				t.Fatalf("trun.data_offset %d out of bounds (len=%d)", sampleStart, len(rawMerged))
+			}
+			gotPrefix := string(rawMerged[sampleStart : sampleStart+24])
+			if gotPrefix != "EXACT_VIDEO_SAMPLE_BYTES" && gotPrefix != "EXACT_AUDIO_SAMPLE_BYTES" {
+				t.Fatalf("trun.data_offset corrupted! landed on %q instead of sample start", gotPrefix)
+			}
+			foundSamples++
+		}
+		off += boxLen
+	}
+	if foundSamples != 2 {
+		t.Fatalf("expected 2 valid fragments verified via trun.data_offset, got %d", foundSamples)
+	}
+
+	// 3. #29 High #3: size == 0 ("extends to EOF") mdat mid-mux MUST be rejected with ErrUnsupportedFMP4Codec!
+	sizeZeroMdatVid := func() []byte {
+		base := buildSyntheticFMP4(1, 1000, []struct {
+			decodeTime uint32
+			payload    []byte
+		}{{decodeTime: 0, payload: []byte("V0_EOF_MDAT")}})
+		idx := bytes.LastIndex(base, []byte("mdat"))
+		// Overwrite 4-byte size preceding "mdat" with 0x00000000.
+		binary.BigEndian.PutUint32(base[idx-4:idx], 0)
+		return base
+	}()
+	var discardOut bytes.Buffer
+	if err := MuxFMP4(context.Background(), bytes.NewReader(sizeZeroMdatVid), bytes.NewReader(audInter), &discardOut); !errors.Is(err, ErrUnsupportedFMP4Codec) {
+		t.Fatalf("size==0 mdat err = %v, want ErrUnsupportedFMP4Codec", err)
+	}
+}
+
+func TestFMP4MuxMissingTFDTTimescaleRescaleMultiTrackAndSkipCaps(t *testing.T) {
+	// 1. #29 Medium #5: Missing tfdt interleaving via trun sample durations / tfhd & trex defaults!
+	buildNoTFDTStream := func(trackID, timescale, trexDefaultDur, tfhdDefaultDur uint32, trunSampleDur uint32, payloads []string) []byte {
+		mvhdBody := make([]byte, 96)
+		binary.BigEndian.PutUint32(mvhdBody[8:12], 1000)
+		binary.BigEndian.PutUint32(mvhdBody[92:96], trackID+1)
+		mvhd := makeTestFullBox("mvhd", 0, 0, mvhdBody)
+
+		tkhdBody := make([]byte, 80)
+		binary.BigEndian.PutUint32(tkhdBody[8:12], trackID)
+		tkhd := makeTestFullBox("tkhd", 0, 3, tkhdBody)
+
+		mdhdBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(mdhdBody[8:12], timescale)
+		mdhd := makeTestFullBox("mdhd", 0, 0, mdhdBody)
+		trak := wrapContainerBox("trak", tkhd, wrapContainerBox("mdia", mdhd))
+
+		trexBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(trexBody[0:4], trackID)
+		binary.BigEndian.PutUint32(trexBody[4:8], 1)
+		binary.BigEndian.PutUint32(trexBody[8:12], trexDefaultDur)
+		trex := makeTestFullBox("trex", 0, 0, trexBody)
+		moov := wrapContainerBox("moov", mvhd, trak, wrapContainerBox("mvex", trex))
+
+		var out bytes.Buffer
+		out.Write(buildDefaultFMP4Ftyp())
+		out.Write(moov)
+
+		for i, p := range payloads {
+			mfhdBody := make([]byte, 4)
+			binary.BigEndian.PutUint32(mfhdBody[0:4], uint32(i+1))
+			mfhd := makeTestFullBox("mfhd", 0, 0, mfhdBody)
+
+			var tfhd []byte
+			if tfhdDefaultDur > 0 {
+				tfhdBody := make([]byte, 8)
+				binary.BigEndian.PutUint32(tfhdBody[0:4], trackID)
+				binary.BigEndian.PutUint32(tfhdBody[4:8], tfhdDefaultDur)
+				tfhd = makeTestFullBox("tfhd", 0, 0x020008, tfhdBody)
+			} else {
+				tfhdBody := make([]byte, 4)
+				binary.BigEndian.PutUint32(tfhdBody[0:4], trackID)
+				tfhd = makeTestFullBox("tfhd", 0, 0x020000, tfhdBody)
+			}
+
+			var trun []byte
+			if trunSampleDur > 0 {
+				// 2 samples per fragment with explicit sample_duration in trun (flags 0x000101)
+				trunBody := make([]byte, 16)
+				binary.BigEndian.PutUint32(trunBody[0:4], 2)
+				binary.BigEndian.PutUint32(trunBody[4:8], 0)
+				binary.BigEndian.PutUint32(trunBody[8:12], trunSampleDur)
+				binary.BigEndian.PutUint32(trunBody[12:16], trunSampleDur)
+				trun = makeTestFullBox("trun", 0, 0x000101, trunBody)
+			} else {
+				// 1 sample relying on tfhd/trex default_sample_duration
+				trunBody := make([]byte, 8)
+				binary.BigEndian.PutUint32(trunBody[0:4], 1)
+				binary.BigEndian.PutUint32(trunBody[4:8], 0)
+				trun = makeTestFullBox("trun", 0, 0x000001, trunBody)
+			}
+
+			// Notice: NO tfdt box in traf!
+			moof := wrapContainerBox("moof", mfhd, wrapContainerBox("traf", tfhd, trun))
+			mdat := makeTestBox("mdat", []byte(p))
+			out.Write(moof)
+			out.Write(mdat)
+		}
+		return out.Bytes()
+	}
+
+	// Video: 2.0s per fragment via trun sample_duration (2 * 1000 / 1000) -> decode times 0s, 2s
+	noTFDTVid := buildNoTFDTStream(7, 1000, 0, 0, 1000, []string{"V_0S", "V_2S"})
+	// Audio: 1.0s per fragment via trex default_sample_duration (48000 / 48000) -> decode times 0s, 1s, 2s, 3s
+	noTFDTAud := buildNoTFDTStream(9, 48000, 48000, 0, 0, []string{"A_0S", "A_1S", "A_2S", "A_3S"})
+
+	var interOut bytes.Buffer
+	if err := MuxFMP4(context.Background(), bytes.NewReader(noTFDTVid), bytes.NewReader(noTFDTAud), &interOut); err != nil {
+		t.Fatalf("MuxFMP4 without tfdt failed: %v", err)
+	}
+	var gotOrder []string
+	rd := bytes.NewReader(interOut.Bytes())
+	for {
+		h, err := readFMP4BoxHeader(rd)
+		if err != nil {
+			break
+		}
+		b, err := readFMP4FullBox(rd, h, maxFMP4MetaBoxBytes)
+		if err != nil {
+			t.Fatalf("read box: %v", err)
+		}
+		if h.boxType == "mdat" {
+			gotOrder = append(gotOrder, string(b[h.headerLen:]))
+		}
+	}
+	wantOrder := "V_0S,A_0S,A_1S,V_2S,A_2S,A_3S"
+	if strings.Join(gotOrder, ",") != wantOrder {
+		t.Fatalf("missing-tfdt interleave order = %q, want %q", strings.Join(gotOrder, ","), wantOrder)
+	}
+
+	// Reject mdhd.timescale == 0 and truncated tfdt v1 (len < 12).
+	zeroTSVid := buildSyntheticFMP4(1, 0, []struct {
+		decodeTime uint32
+		payload    []byte
+	}{{decodeTime: 0, payload: []byte("V")}})
+	if err := MuxFMP4(context.Background(), bytes.NewReader(zeroTSVid), bytes.NewReader(noTFDTAud), &bytes.Buffer{}); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected mdhd.timescale==0 to return ErrInvalidFMP4, got %v", err)
+	}
+
+	truncTFDTV1Moof := wrapContainerBox("moof",
+		makeTestFullBox("mfhd", 0, 0, make([]byte, 4)),
+		wrapContainerBox("traf",
+			makeTestFullBox("tfhd", 0, 0x020000, []byte{0, 0, 0, 1}),
+			makeTestFullBox("tfdt", 1, 0, make([]byte, 4)), // v1 requires 8-byte decode time (len(p)==12), only 4 given
+		),
+	)
+	if _, _, _, err := extractMoofTimingSec(truncTFDTV1Moof, 1, 1000, 0); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected truncated tfdt v1 to return ErrInvalidFMP4, got %v", err)
+	}
+
+	// 2. #29 Medium #6: v1 64-bit mvhd/tkhd/mdhd/elst rescaling when video mvhd.timescale != audio mvhd.timescale,
+	// plus hdlr verification, multi-trak / multi-traf rejection, and tfhd.track_ID mismatch rejection!
+	buildV1Moov := func(mvhdTS uint32, trackID uint32, tkhdDur uint64, mdhdTS uint32, handler string, elstDur uint64, elstMediaTime int64) []byte {
+		mvhdBody := make([]byte, 108)
+		binary.BigEndian.PutUint32(mvhdBody[16:20], mvhdTS)
+		binary.BigEndian.PutUint64(mvhdBody[20:28], tkhdDur)
+		binary.BigEndian.PutUint32(mvhdBody[104:108], trackID+1)
+		mvhd := makeTestFullBox("mvhd", 1, 0, mvhdBody)
+
+		tkhdBody := make([]byte, 92)
+		binary.BigEndian.PutUint32(tkhdBody[16:20], trackID)
+		binary.BigEndian.PutUint64(tkhdBody[24:32], tkhdDur)
+		tkhd := makeTestFullBox("tkhd", 1, 3, tkhdBody)
+
+		mdhdBody := make([]byte, 32)
+		binary.BigEndian.PutUint32(mdhdBody[16:20], mdhdTS)
+		mdhd := makeTestFullBox("mdhd", 1, 0, mdhdBody)
+
+		hdlrBody := make([]byte, 20)
+		copy(hdlrBody[4:8], handler)
+		hdlr := makeTestFullBox("hdlr", 0, 0, hdlrBody)
+
+		elstBody := make([]byte, 4+20)
+		binary.BigEndian.PutUint32(elstBody[0:4], 1)
+		binary.BigEndian.PutUint64(elstBody[4:12], elstDur)
+		binary.BigEndian.PutUint64(elstBody[12:20], uint64(elstMediaTime))
+		binary.BigEndian.PutUint16(elstBody[20:22], 1)
+		elst := makeTestFullBox("elst", 1, 0, elstBody)
+		edts := wrapContainerBox("edts", elst)
+
+		trak := wrapContainerBox("trak", tkhd, edts, wrapContainerBox("mdia", mdhd, hdlr))
+
+		// Include two trex entries so mergeFMP4Moov must match origTrackID specifically.
+		otherTrexBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(otherTrexBody[0:4], 99)
+		binary.BigEndian.PutUint32(otherTrexBody[8:12], 777777)
+		matchTrexBody := make([]byte, 20)
+		binary.BigEndian.PutUint32(matchTrexBody[0:4], trackID)
+		binary.BigEndian.PutUint32(matchTrexBody[4:8], 1)
+		binary.BigEndian.PutUint32(matchTrexBody[8:12], 1024)
+		mvex := wrapContainerBox("mvex",
+			makeTestFullBox("trex", 0, 0, otherTrexBody),
+			makeTestFullBox("trex", 0, 0, matchTrexBody),
+		)
+		return wrapContainerBox("moov", mvhd, trak, mvex)
+	}
+
+	// Video mvhd.timescale = 90000, Audio mvhd.timescale = 1000 (5000 -> 450000, elst 2000 -> 180000, media_time 1024 unchanged).
+	vMoov := buildV1Moov(90000, 3, 450000, 90000, "vide", 450000, 0)
+	aMoov := buildV1Moov(1000, 5, 5000, 48000, "soun", 2000, 1024)
+	meta, err := mergeFMP4Moov(vMoov, aMoov)
+	if err != nil {
+		t.Fatalf("mergeFMP4Moov(v1 rescale) failed: %v", err)
+	}
+	if meta.vOrigTrackID != 3 || meta.aOrigTrackID != 5 || meta.aDefaultDur != 1024 {
+		t.Fatalf("unexpected mergedMoovMeta: %+v", meta)
+	}
+
+	// Inspect rescaled audio trak inside meta.moov
+	moovKids, err := iterChildBoxes(meta.moov)
+	if err != nil {
+		t.Fatalf("iterChildBoxes(merged moov): %v", err)
+	}
+	trakIdx := 0
+	for _, ch := range moovKids {
+		if ch.boxType != "trak" {
+			continue
+		}
+		trakIdx++
+		if trakIdx == 2 {
+			aKids, _ := iterChildBoxes(ch.raw)
+			for _, ak := range aKids {
+				switch ak.boxType {
+				case "tkhd":
+					p := ak.raw[ak.hdrLen:]
+					if gotDur := binary.BigEndian.Uint64(p[28:36]); gotDur != 450000 {
+						t.Fatalf("rescaled audio tkhd.duration = %d, want 450000", gotDur)
+					}
+				case "edts":
+					eKids, _ := iterChildBoxes(ak.raw)
+					p := eKids[0].raw[eKids[0].hdrLen:]
+					if gotSeg := binary.BigEndian.Uint64(p[8:16]); gotSeg != 180000 {
+						t.Fatalf("rescaled audio elst.segment_duration = %d, want 180000", gotSeg)
+					}
+					if gotMedia := int64(binary.BigEndian.Uint64(p[16:24])); gotMedia != 1024 {
+						t.Fatalf("audio elst.media_time should not rescale: got %d, want 1024", gotMedia)
+					}
+				}
+			}
+		}
+	}
+
+	// Reject mismatched hdlr ("soun" passed as videoMoov) & zero mvhd.timescale & multi-trak moov & multi-traf moof & mismatched tfhd.track_ID
+	if _, err := mergeFMP4Moov(aMoov, aMoov); !errors.Is(err, ErrUnsupportedFMP4Codec) {
+		t.Fatalf("expected soun hdlr in videoMoov to return ErrUnsupportedFMP4Codec, got %v", err)
+	}
+	zeroMvhdMoov := buildV1Moov(0, 1, 1000, 1000, "vide", 1000, 0)
+	if _, err := mergeFMP4Moov(zeroMvhdMoov, aMoov); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected zero mvhd.timescale to return ErrInvalidFMP4, got %v", err)
+	}
+	vKidsForDup, _ := iterChildBoxes(vMoov)
+	var dupTrakChildren [][]byte
+	for _, c := range vKidsForDup {
+		dupTrakChildren = append(dupTrakChildren, c.raw)
+		if c.boxType == "trak" {
+			dupTrakChildren = append(dupTrakChildren, c.raw)
+		}
+	}
+	multiTrakMoov := wrapContainerBox("moov", dupTrakChildren...)
+	if _, err := mergeFMP4Moov(multiTrakMoov, aMoov); !errors.Is(err, ErrUnsupportedFMP4Codec) {
+		t.Fatalf("expected multi-trak moov to return ErrUnsupportedFMP4Codec, got %v", err)
+	}
+
+	singleTraf := wrapContainerBox("traf", makeTestFullBox("tfhd", 0, 0x020000, []byte{0, 0, 0, 3}))
+	multiTrafMoof := wrapContainerBox("moof", makeTestFullBox("mfhd", 0, 0, make([]byte, 4)), singleTraf, singleTraf)
+	if _, _, _, err := extractMoofTimingSec(multiTrafMoof, 3, 90000, 0); !errors.Is(err, ErrUnsupportedFMP4Codec) {
+		t.Fatalf("expected multi-traf moof to return ErrUnsupportedFMP4Codec, got %v", err)
+	}
+	if _, _, _, err := extractMoofTimingSec(wrapContainerBox("moof", singleTraf), 99, 90000, 0); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected mismatched tfhd.track_ID to return ErrInvalidFMP4, got %v", err)
+	}
+
+	// 3. #29 Medium #7: Duplicate moov, >64 skipped boxes cap, and >32 MiB cumulative skipped bytes cap!
+	validStream := buildSyntheticFMP4(1, 1000, []struct {
+		decodeTime uint32
+		payload    []byte
+	}{{decodeTime: 0, payload: []byte("OK")}})
+
+	// Duplicate moov before moof
+	var dupMoovStream bytes.Buffer
+	dupMoovStream.Write(vMoov)
+	dupMoovStream.Write(vMoov)
+	if _, err := openFMP4TrackStream(context.Background(), &dupMoovStream, 1); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected duplicate moov to return ErrInvalidFMP4, got %v", err)
+	}
+
+	// >64 small free boxes before moof
+	var manyFreeStream bytes.Buffer
+	manyFreeStream.Write(vMoov)
+	smallFree := makeTestBox("free", []byte("1234"))
+	for i := 0; i <= maxFMP4CumulativeSkipBoxes; i++ {
+		manyFreeStream.Write(smallFree)
+	}
+	if _, err := openFMP4TrackStream(context.Background(), &manyFreeStream, 1); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected >64 skipped boxes to return ErrInvalidFMP4, got %v", err)
+	}
+
+	// >32 MiB cumulative skipped bytes (3 * 12 MiB free boxes, each under 16 MiB single limit)
+	const twelveMiB = 12 << 20
+	var twelveMiBHdr [8]byte
+	binary.BigEndian.PutUint32(twelveMiBHdr[0:4], twelveMiB+8)
+	copy(twelveMiBHdr[4:8], "free")
+	cumReader := io.MultiReader(
+		bytes.NewReader(vMoov),
+		bytes.NewReader(twelveMiBHdr[:]), &zeroGenReader{remaining: twelveMiB},
+		bytes.NewReader(twelveMiBHdr[:]), &zeroGenReader{remaining: twelveMiB},
+		bytes.NewReader(twelveMiBHdr[:]), &zeroGenReader{remaining: twelveMiB},
+	)
+	if _, err := openFMP4TrackStream(context.Background(), cumReader, 1); !errors.Is(err, ErrInvalidFMP4) {
+		t.Fatalf("expected >32 MiB cumulative skipped boxes to return ErrInvalidFMP4, got %v", err)
+	}
+
+	// 4. #29 Low #10: MuxFMP4Files closes input files before atomic rename (even when outputPath == videoPath on Windows!).
+	dir := t.TempDir()
+	inPlaceVid := filepath.Join(dir, "inplace_video.mp4")
+	inPlaceAud := filepath.Join(dir, "inplace_audio.m4s")
+	if err := os.WriteFile(inPlaceVid, validStream, 0o600); err != nil {
+		t.Fatalf("WriteFile(inPlaceVid): %v", err)
+	}
+	if err := os.WriteFile(inPlaceAud, noTFDTAud, 0o600); err != nil {
+		t.Fatalf("WriteFile(inPlaceAud): %v", err)
+	}
+	if err := MuxFMP4Files(context.Background(), inPlaceVid, inPlaceAud, inPlaceVid); err != nil {
+		t.Fatalf("MuxFMP4Files(outputPath == videoPath) failed: %v", err)
+	}
+}
+
+func TestProxyServeFMP4MuxHeadRangeFastFailPOSTAndErrors(t *testing.T) {
+	videoM4S := buildSyntheticFMP4WithCodec(1, 1000, "avc1", 0x020000, []struct {
+		decodeTime uint64
+		payload    []byte
+	}{{decodeTime: 0, payload: []byte("MUX_VID_0")}})
+	audioM4S := buildSyntheticFMP4WithCodec(1, 48000, "mp4a", 0x020000, []struct {
+		decodeTime uint64
+		payload    []byte
+	}{{decodeTime: 0, payload: []byte("MUX_AUD_0")}})
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Path {
+		case "/v_ok.m4s":
+			w.Header().Set("Content-Type", "video/mp4")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(videoM4S)
+			}
+		case "/a_ok.m4s":
+			w.Header().Set("Content-Type", "audio/mp4")
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(audioM4S)
+			}
+		case "/head_405.m4s":
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if r.Header.Get("Range") == "bytes=0-0" {
+				w.Header().Set("Content-Type", "audio/mp4")
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(audioM4S)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(audioM4S[:1])
+				return
+			}
+			w.Header().Set("Content-Type", "audio/mp4")
+			_, _ = w.Write(audioM4S)
+		case "/err_403.m4s":
+			w.WriteHeader(http.StatusForbidden)
+		case "/err_404.m4s":
+			w.WriteHeader(http.StatusNotFound)
+		case "/err_429.m4s":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/html_block.m4s":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>blocked</html>"))
+		case "/redir_ssrf.m4s":
+			http.Redirect(w, r, "http://127.0.0.1/internal", http.StatusFound)
+		case "/slow_hang.m4s":
+			select {
+			case <-time.After(5 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+				return
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	targetURL, _ := url.Parse(upstream.URL)
+	h := NewHandler(Config{
+		Guard:       ssrf.NewGuard(ssrf.Config{}),
+		IdleTimeout: 120 * time.Millisecond,
+		Transport: &hostRewriteRT{
+			target: targetURL,
+			base:   upstream.Client().Transport,
+		},
+	})
+
+	const host = "https://upos-sz-mirrorhw.bilivideo.com"
+
+	// 1. HEAD 200 OK & HEAD 405 -> GET Range: bytes=0-0 fallback both return 200 + Accept-Ranges: none + 0-byte body.
+	for _, audPath := range []string{"/a_ok.m4s", "/head_405.m4s"} {
+		q := url.Values{}
+		q.Set("url", host+"/v_ok.m4s")
+		q.Set("audio_url", host+audPath)
+		q.Set("dl", "1")
+		q.Set("filename", "demo.mkv") // also verify .mkv stripped to .mp4 on mux HEAD
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/api/v1/proxy?"+q.Encode(), nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Fatalf("HEAD mux (%s): status=%d bodyLen=%d", audPath, rec.Code, rec.Body.Len())
+		}
+		if ar := rec.Header().Get("Accept-Ranges"); ar != "none" {
+			t.Fatalf("HEAD mux Accept-Ranges = %q, want none", ar)
+		}
+		if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, `"demo.mp4"`) {
+			t.Fatalf("HEAD mux Content-Disposition double-extension not stripped: %q", cd)
+		}
+	}
+
+	// 2. HEAD error on mux (upstream 404 and non-zero Range 416) returns 0-byte body.
+	qErr := url.Values{}
+	qErr.Set("url", host+"/v_ok.m4s")
+	qErr.Set("audio_url", host+"/err_404.m4s")
+	recHead404 := httptest.NewRecorder()
+	h.ServeHTTP(recHead404, httptest.NewRequest(http.MethodHead, "/api/v1/proxy?"+qErr.Encode(), nil))
+	if recHead404.Code != http.StatusNotFound || recHead404.Body.Len() != 0 {
+		t.Fatalf("HEAD mux 404: status=%d bodyLen=%d", recHead404.Code, recHead404.Body.Len())
+	}
+
+	// 3. Range semantics on mux: `Range: bytes=0-` -> 200 OK + Accept-Ranges: none;
+	// `Range: bytes=100000-` (no If-Range) -> 416 with 0 upstream hits; with If-Range -> 200 OK!
+	qOK := url.Values{}
+	qOK.Set("url", host+"/v_ok.m4s")
+	qOK.Set("audio_url", host+"/a_ok.m4s")
+
+	reqZeroRange := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+qOK.Encode(), nil)
+	reqZeroRange.Header.Set("Range", "bytes=0-")
+	recZeroRange := httptest.NewRecorder()
+	h.ServeHTTP(recZeroRange, reqZeroRange)
+	if recZeroRange.Code != http.StatusOK || recZeroRange.Header().Get("Accept-Ranges") != "none" || recZeroRange.Body.Len() == 0 {
+		t.Fatalf("Range bytes=0- mux failed: status=%d ar=%q len=%d", recZeroRange.Code, recZeroRange.Header().Get("Accept-Ranges"), recZeroRange.Body.Len())
+	}
+
+	hitsBefore416 := upstreamHits.Load()
+	for _, badRng := range []string{"bytes=100000-", "bytes=10-99", "bytes=-500", "bytes=0-10, 20-30", "items=0-5"} {
+		req416 := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+qOK.Encode(), nil)
+		req416.Header.Set("Range", badRng)
+		rec416 := httptest.NewRecorder()
+		h.ServeHTTP(rec416, req416)
+		if rec416.Code != http.StatusRequestedRangeNotSatisfiable || rec416.Header().Get("Accept-Ranges") != "none" || !strings.Contains(rec416.Body.String(), `"data":[]`) {
+			t.Fatalf("Range %q expected 416 + Accept-Ranges:none + data:[], got %d ar=%q body=%s", badRng, rec416.Code, rec416.Header().Get("Accept-Ranges"), rec416.Body.String())
+		}
+	}
+	if upstreamHits.Load() != hitsBefore416 {
+		t.Fatalf("416 range rejection must not hit upstream, got %d hits", upstreamHits.Load()-hitsBefore416)
+	}
+
+	reqIfRange := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+qOK.Encode(), nil)
+	reqIfRange.Header.Set("Range", "bytes=100000-")
+	reqIfRange.Header.Set("If-Range", `"stale-etag"`)
+	recIfRange := httptest.NewRecorder()
+	h.ServeHTTP(recIfRange, reqIfRange)
+	if recIfRange.Code != http.StatusOK {
+		t.Fatalf("Range with If-Range should fall back to 200 OK full mux, got %d", recIfRange.Code)
+	}
+
+	// 4. Fast-fail sibling cancellation in BOTH directions (video fails while audio hangs 5s, and audio fails while video hangs 5s)!
+	fastFailCases := []struct {
+		name       string
+		vPath      string
+		aPath      string
+		wantStatus int
+	}{
+		{"video_403_cancels_slow_audio", "/err_403.m4s", "/slow_hang.m4s", http.StatusForbidden},
+		{"audio_404_cancels_slow_video", "/slow_hang.m4s", "/err_404.m4s", http.StatusNotFound},
+		{"audio_429_cancels_slow_video", "/slow_hang.m4s", "/err_429.m4s", http.StatusTooManyRequests},
+		{"video_html_502_cancels_slow_audio", "/html_block.m4s", "/slow_hang.m4s", http.StatusBadGateway},
+		{"audio_redirect_ssrf_400_cancels_slow_video", "/slow_hang.m4s", "/redir_ssrf.m4s", http.StatusBadRequest},
+	}
+	for _, tc := range fastFailCases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := url.Values{}
+			q.Set("url", host+tc.vPath)
+			q.Set("audio_url", host+tc.aPath)
+			start := time.Now()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+			elapsed := time.Since(start)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			// Note: IdleTimeout is 120ms, slow_hang is 5s; fast-fail cancels immediately (<80ms, well below 5s and preserving true status instead of 504!).
+			if elapsed >= 500*time.Millisecond {
+				t.Fatalf("sibling fast-fail took too long: %v", elapsed)
+			}
+		})
+	}
+
+	// 5. Both stalled -> 504 Gateway Timeout.
+	qTimeout := url.Values{}
+	qTimeout.Set("url", host+"/slow_hang.m4s")
+	qTimeout.Set("audio_url", host+"/slow_hang.m4s")
+	rec504 := httptest.NewRecorder()
+	h.ServeHTTP(rec504, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+qTimeout.Encode(), nil))
+	if rec504.Code != http.StatusGatewayTimeout || !strings.Contains(rec504.Body.String(), `"code":504`) {
+		t.Fatalf("expected 504 Gateway Timeout on stalled mux, got %d: %s", rec504.Code, rec504.Body.String())
+	}
+
+	// 6. POST JSON and POST form-urlencoded mux requests with audio_url, filename, and dl.
+	jsonBody := fmt.Sprintf(`{"url":%q,"audio_url":%q,"filename":"json_clip.webm","dl":true}`, host+"/v_ok.m4s", host+"/a_ok.m4s")
+	postJSONReq := httptest.NewRequest(http.MethodPost, "/api/v1/proxy", strings.NewReader(jsonBody))
+	postJSONReq.Header.Set("Content-Type", "application/json")
+	postJSONRec := httptest.NewRecorder()
+	h.ServeHTTP(postJSONRec, postJSONReq)
+	if postJSONRec.Code != http.StatusOK || !strings.Contains(postJSONRec.Header().Get("Content-Disposition"), `"json_clip.mp4"`) {
+		t.Fatalf("POST JSON mux failed: status=%d cd=%q body=%s", postJSONRec.Code, postJSONRec.Header().Get("Content-Disposition"), postJSONRec.Body.String())
+	}
+
+	formVals := url.Values{}
+	formVals.Set("url", host+"/v_ok.m4s")
+	formVals.Set("audio_url", host+"/a_ok.m4s")
+	formVals.Set("filename", "form_clip.flv")
+	formVals.Set("dl", "1")
+	postFormReq := httptest.NewRequest(http.MethodPost, "/api/v1/proxy", strings.NewReader(formVals.Encode()))
+	postFormReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postFormRec := httptest.NewRecorder()
+	h.ServeHTTP(postFormRec, postFormReq)
+	if postFormRec.Code != http.StatusOK || !strings.Contains(postFormRec.Header().Get("Content-Disposition"), `"form_clip.mp4"`) {
+		t.Fatalf("POST form mux failed: status=%d cd=%q", postFormRec.Code, postFormRec.Header().Get("Content-Disposition"))
 	}
 }

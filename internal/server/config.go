@@ -28,7 +28,7 @@ type Config struct {
 	AuthTimeout time.Duration
 	// ProxyTimeout bounds single-request media streaming time (env: PROXY_TIMEOUT_SEC, default 300s).
 	ProxyTimeout time.Duration
-	// MaxParseBodyBytes caps POST body size on parse endpoints (env: MAX_PARSE_BODY_BYTES, default 4 MiB).
+	// MaxParseBodyBytes caps POST body size on parse and Bilibili download create/resume endpoints (env: MAX_PARSE_BODY_BYTES, default 4 MiB).
 	MaxParseBodyBytes int64
 	// RateLimitRPS sets per-IP token refill rate per second; <= 0 disables rate limiting (env: RATE_LIMIT_RPS, default 30).
 	RateLimitRPS float64
@@ -54,7 +54,8 @@ type Config struct {
 	DouyinBrowserProxy string
 	// BilibiliSessionDir overrides the restricted local directory for persisted Bilibili Web sessions (env: BILIBILI_SESSION_DIR).
 	BilibiliSessionDir string
-	// BilibiliDownloadDir sets the jailed root directory for server-side Bilibili downloads (env: BILIBILI_DOWNLOAD_DIR, default ".downloads/bilibili").
+	// BilibiliDownloadDir sets the jailed root directory for server-side Bilibili downloads
+	// (env: BILIBILI_DOWNLOAD_DIR, default ".downloads/bilibili"; set to "" or "off"/"false"/"none"/"disabled" to disable).
 	BilibiliDownloadDir string
 	// BilibiliDownloadConcurrency bounds simultaneous active Bilibili download tasks (env: BILIBILI_DOWNLOAD_CONCURRENCY, default 2, clamp 1..8).
 	BilibiliDownloadConcurrency int
@@ -112,9 +113,14 @@ func ConfigFromEnv() Config {
 		}
 	}
 
-	biliDownloadDir := strings.TrimSpace(os.Getenv("BILIBILI_DOWNLOAD_DIR"))
-	if biliDownloadDir == "" {
-		biliDownloadDir = bilibili.DefaultDownloadDir
+	biliDownloadDir := bilibili.DefaultDownloadDir
+	if rawDir, ok := os.LookupEnv("BILIBILI_DOWNLOAD_DIR"); ok {
+		trimmedDir := strings.TrimSpace(rawDir)
+		if isBilibiliDownloadDisabledToken(trimmedDir) {
+			biliDownloadDir = ""
+		} else {
+			biliDownloadDir = trimmedDir
+		}
 	}
 	biliDownloadConcurrency := clampInt(
 		envInt("BILIBILI_DOWNLOAD_CONCURRENCY", bilibili.DefaultDownloadMaxConcurrency),
@@ -252,6 +258,15 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return v
+}
+
+func isBilibiliDownloadDisabledToken(trimmed string) bool {
+	switch strings.ToLower(trimmed) {
+	case "", "off", "false", "none", "disabled":
+		return true
+	default:
+		return false
+	}
 }
 
 func envBool(key string, fallback bool) bool {

@@ -34,11 +34,12 @@ const (
 
 // Bilibili official BV1 <-> AID conversion constants.
 const (
-	bvidXORCode  uint64 = 23442827791579
-	bvidMaskCode uint64 = (1 << 51) - 1
-	bvidMaxAID   uint64 = 1 << 51
-	bvidBase     uint64 = 58
-	bvidAlphabet        = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
+	bvidXORCode          uint64 = 23442827791579
+	bvidMaskCode         uint64 = (1 << 51) - 1
+	bvidMaxAID           uint64 = 1 << 51
+	bvidBase             uint64 = 58
+	bvidAlphabet                = "FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf"
+	maxFestivalHTMLBytes int64  = 4 << 20 // 4 MiB cap on festival HTML scraping
 )
 
 var (
@@ -96,6 +97,9 @@ func BVIDToAID(bvid string) (int64, bool) {
 			return 0, false
 		}
 		tmp = tmp*bvidBase + uint64(idx)
+	}
+	if (tmp >> 51) != 1 {
+		return 0, false
 	}
 	aid := (tmp & bvidMaskCode) ^ bvidXORCode
 	if aid == 0 || aid >= bvidMaxAID {
@@ -166,19 +170,29 @@ type EpisodeCollection struct {
 }
 
 type parsedBiliTarget struct {
-	kind        ContentType
-	bvid        string
-	aid         string
-	epID        string
-	seasonID    string
-	mediaID     string // md_id for bangumi or fid/ml_id for favlist
-	mid         string
-	listID      string // season_id or series_id
-	listHint    string // "season" | "series" | "" (needs disambiguation)
-	festivalURL string // non-empty when festival HTML needs BVID scraping
-	page        int
-	pageSize    int
-	rawURL      string
+	kind           ContentType
+	bvid           string
+	aid            string
+	epID           string
+	seasonID       string
+	mediaID        string // md_id for bangumi or fid/ml_id for favlist
+	mid            string
+	listID         string // season_id or series_id
+	listHint       string // "season" | "series" | "" (needs disambiguation)
+	festivalURL    string // non-empty when festival HTML needs BVID scraping
+	page           int    // 1-based video multi-P / episode index
+	collectionPage int    // 1-based list pagination (`pn`) for favlist / season / series / space
+	pageSize       int
+	rawURL         string
+}
+
+func isCollectionTargetKind(kind ContentType) bool {
+	switch kind {
+	case ContentTypeFavlist, ContentTypeSeasonList, ContentTypeSeriesList, ContentTypeSpace:
+		return true
+	default:
+		return false
+	}
 }
 
 // parseBiliURLTarget matches full Bilibili URLs in strict priority order:
@@ -413,16 +427,48 @@ func clampPageSize(n int) int {
 	return n
 }
 
-func (p *Parser) resolveBiliTarget(ctx context.Context, req *registry.ParseRequest) (*parsedBiliTarget, error) {
-	explicitPage := resolveExplicitPage(req)
-	explicitPN := 0
-	if req != nil {
-		if v := req.Param("pn", ""); v != "" {
-			if n, err := strconv.Atoi(v); err == nil && n > 0 {
-				explicitPN = n
+func extractQueryPositiveInt(rawURL string, keys ...string) int {
+	u, err := url.Parse(rawURL)
+	if err != nil || u == nil {
+		return 0
+	}
+	q := u.Query()
+	for _, key := range keys {
+		if raw := strings.TrimSpace(q.Get(key)); raw != "" {
+			if n, convErr := strconv.Atoi(raw); convErr == nil && n > 0 {
+				return n
 			}
 		}
 	}
+	return 0
+}
+
+func resolveParamPositiveInt(req *registry.ParseRequest, keys ...string) int {
+	if req == nil {
+		return 0
+	}
+	for _, key := range keys {
+		if raw := strings.TrimSpace(req.Param(key, "")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func firstPositiveInt(vals ...int) int {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func (p *Parser) resolveBiliTarget(ctx context.Context, req *registry.ParseRequest) (*parsedBiliTarget, error) {
+	explicitPage := resolveExplicitPage(req)
+	explicitPN := resolveParamPositiveInt(req, "pn", "collection_page")
 	if explicitPage <= 0 && explicitPN > 0 {
 		explicitPage = explicitPN
 	}
@@ -460,13 +506,70 @@ func (p *Parser) resolveBiliTarget(ctx context.Context, req *registry.ParseReque
 		if target == nil {
 			return nil, contract.ErrBadRequest("无法从链接中识别有效的哔哩哔哩视频或列表地址")
 		}
-		if explicitPage > 0 {
-			target.page = explicitPage
-		} else if target.page <= 0 {
-			if pFromFinal := extractPageFromURL(res.FinalURL); pFromFinal > 0 {
-				target.page = pFromFinal
-			} else if pFromRaw := extractPageFromURL(rawURL); pFromRaw > 0 {
-				target.page = pFromRaw
+
+		// Backfill target.bvid / target.aid from outer request params when an unencoded
+		// GET URL (e.g. `/list/ml123?ftype=2&bvid=BV...` or `/festival/...&bvid=BV...`) had
+		// its inner `&bvid=` / `&aid=` split into req.Params by server query recovery.
+		if req != nil && target.bvid == "" && target.aid == "" {
+			if bv := matchBVID(req.Param("bvid", "")); bv != "" {
+				target.bvid = bv
+				target.festivalURL = ""
+			} else if av := strings.TrimSpace(req.Param("aid", "")); rePositiveDigitsID.MatchString(av) {
+				target.aid = av
+				target.festivalURL = ""
+			}
+		}
+
+		urlPN := firstPositiveInt(
+			extractQueryPositiveInt(res.FinalURL, "pn", "collection_page"),
+			extractQueryPositiveInt(rawURL, "pn", "collection_page"),
+		)
+		urlPartP := firstPositiveInt(
+			extractPageFromURL(res.FinalURL),
+			extractPageFromURL(rawURL),
+		)
+
+		if isCollectionTargetKind(target.kind) {
+			if target.bvid != "" || target.aid != "" {
+				// Collection URL targeting a specific video: keep list pagination (`pn` / `collection_page`,
+				// default 1) strictly separate from multi-P video part (`?p=2` / `page` / `req.Page`).
+				target.collectionPage = max(1, firstPositiveInt(explicitPN, urlPN, 1))
+				partPage := 0
+				if req != nil && req.Page > 0 {
+					partPage = req.Page
+				}
+				if partPage <= 0 {
+					partPage = resolveParamPositiveInt(req, "p", "page")
+				}
+				if partPage <= 0 {
+					partPage = urlPartP
+				}
+				target.page = max(1, partPage)
+			} else {
+				// Pure collection URL without a specific video: `pn` / `page` / `req.Page` controls list pagination.
+				urlGenericPage := firstPositiveInt(
+					extractQueryPositiveInt(res.FinalURL, "page", "p"),
+					extractQueryPositiveInt(rawURL, "page", "p"),
+				)
+				reqPage := 0
+				if req != nil && req.Page > 0 {
+					reqPage = req.Page
+				}
+				target.collectionPage = max(1, firstPositiveInt(
+					explicitPN,
+					reqPage,
+					resolveParamPositiveInt(req, "page", "p"),
+					urlPN,
+					urlGenericPage,
+					1,
+				))
+				target.page = 1
+			}
+		} else {
+			if explicitPage > 0 {
+				target.page = explicitPage
+			} else if target.page <= 0 && urlPartP > 0 {
+				target.page = urlPartP
 			}
 		}
 		target.pageSize = pageSize
@@ -522,15 +625,22 @@ func (p *Parser) resolveBiliTarget(ctx context.Context, req *registry.ParseReque
 		if fidParam := firstNonEmpty(req.Param("fid", ""), req.Param("mlid", "")); fidParam != "" {
 			fidDigits := strings.TrimPrefix(strings.ToLower(fidParam), "ml")
 			if rePositiveDigitsID.MatchString(fidDigits) {
-				return &parsedBiliTarget{kind: ContentTypeFavlist, mediaID: fidDigits, page: explicitPage, pageSize: pageSize}, nil
+				colPage := max(1, firstPositiveInt(explicitPN, explicitPage, 1))
+				return &parsedBiliTarget{kind: ContentTypeFavlist, mediaID: fidDigits, page: 1, collectionPage: colPage, pageSize: pageSize}, nil
 			}
 		}
 		if midParam := req.Param("mid", ""); midParam != "" && rePositiveDigitsID.MatchString(midParam) {
-			return &parsedBiliTarget{kind: ContentTypeSpace, mid: midParam, page: explicitPage, pageSize: pageSize}, nil
+			colPage := max(1, firstPositiveInt(explicitPN, explicitPage, 1))
+			return &parsedBiliTarget{kind: ContentTypeSpace, mid: midParam, page: 1, collectionPage: colPage, pageSize: pageSize}, nil
 		}
 		for _, candidate := range []string{req.ID, req.URL, req.RawText} {
 			if bare := parseBareBiliTarget(candidate); bare != nil {
-				bare.page = explicitPage
+				if isCollectionTargetKind(bare.kind) {
+					bare.collectionPage = max(1, firstPositiveInt(explicitPN, explicitPage, 1))
+					bare.page = 1
+				} else {
+					bare.page = explicitPage
+				}
 				bare.pageSize = pageSize
 				return bare, nil
 			}
@@ -553,7 +663,11 @@ func (p *Parser) resolveFestivalBVID(ctx context.Context, festivalURL string, re
 	if cookie != "" {
 		headers["Cookie"] = ensureBuvidCookie(cookie)
 	}
-	body, status, _, err := p.client.GetBytes(ctx, festivalURL, headers, p.client.MaxBodyBytes())
+	maxBytes := maxFestivalHTMLBytes
+	if clientMax := p.client.MaxBodyBytes(); clientMax > 0 && clientMax < maxBytes {
+		maxBytes = clientMax
+	}
+	body, status, _, err := p.client.GetBytes(ctx, festivalURL, headers, maxBytes)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return "", contract.WrapError(contract.CodeGatewayTimeout, "哔哩哔哩专题页请求超时", err)
@@ -600,14 +714,26 @@ func (p *Parser) resolveFestivalBVID(ctx context.Context, festivalURL string, re
 }
 
 func extractWindowInitialStateJSON(html string) string {
-	const marker = "window.__INITIAL_STATE__="
-	idx := strings.Index(html, marker)
-	if idx < 0 {
-		return ""
-	}
-	rest := strings.TrimSpace(html[idx+len(marker):])
-	if len(rest) == 0 || rest[0] != '{' {
-		return ""
+	const keyMarker = "window.__INITIAL_STATE__"
+	search := html
+	var rest string
+	for {
+		idx := strings.Index(search, keyMarker)
+		if idx < 0 {
+			return ""
+		}
+		afterKey := strings.TrimLeft(search[idx+len(keyMarker):], " \t\r\n")
+		if len(afterKey) == 0 || afterKey[0] != '=' || (len(afterKey) > 1 && afterKey[1] == '=') {
+			search = search[idx+len(keyMarker):]
+			continue
+		}
+		cand := strings.TrimLeft(afterKey[1:], " \t\r\n")
+		if len(cand) == 0 || cand[0] != '{' {
+			search = search[idx+len(keyMarker):]
+			continue
+		}
+		rest = cand
+		break
 	}
 	depth := 0
 	inStr := false
@@ -651,6 +777,8 @@ type biliSupportFormat struct {
 	NewDescription string   `json:"new_description"`
 	DisplayDesc    string   `json:"display_desc"`
 	Codecs         []string `json:"codecs"`
+	NeedLogin      bool     `json:"need_login"`
+	NeedVip        bool     `json:"need_vip"`
 }
 
 func highestDashVideoID(pd *biliPlayData) int {
@@ -719,13 +847,15 @@ func mergeSupplementPlayData(base, sup *biliPlayData) {
 	}
 }
 
-func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool) (qualities []QualityOption, codecs []string, isVIPRequired bool) {
+func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool, hasAuthCookie bool) (qualities []QualityOption, codecs []string, isVIPRequired bool) {
 	if pd == nil {
 		return nil, nil, false
 	}
+	hasDASH := pd.Dash != nil && len(pd.Dash.Video) > 0
 	highestID := highestDashVideoID(pd)
 	qMap := make(map[int]*QualityOption)
 	codecSet := make(map[string]struct{})
+	hasExplicitLockedHighTier := false
 
 	addCodec := func(list *[]string, raw string, codecID int) {
 		c := normalizeDashCodecWithID(raw, codecID)
@@ -742,11 +872,20 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool) (
 		if sf.Quality <= 0 {
 			continue
 		}
+		explicitLocked := sf.NeedVip || sf.NeedLogin
+		if explicitLocked && sf.Quality > 80 {
+			hasExplicitLockedHighTier = true
+		}
+		unlocked := sf.Quality <= highestID && !explicitLocked
+		if !hasDASH && hasAuthCookie && !explicitLocked && pd.IsPreview != 1 {
+			// Progressive `fnval=1` caps `pd.Quality` at 64/80 by format limitation, not account entitlement.
+			unlocked = true
+		}
 		opt := &QualityOption{
 			ID:       sf.Quality,
 			Label:    qnToLabel(sf.Quality),
 			Desc:     strings.TrimSpace(firstNonEmpty(sf.NewDescription, sf.DisplayDesc)),
-			Unlocked: sf.Quality <= highestID,
+			Unlocked: unlocked,
 		}
 		for _, rawC := range sf.Codecs {
 			addCodec(&opt.Codecs, rawC, 0)
@@ -763,11 +902,15 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool) (
 			if i < len(pd.AcceptDescription) {
 				desc = strings.TrimSpace(pd.AcceptDescription[i])
 			}
+			unlocked := aq <= highestID
+			if !hasDASH && hasAuthCookie && pd.IsPreview != 1 && !hasExplicitLockedHighTier {
+				unlocked = true
+			}
 			qMap[aq] = &QualityOption{
 				ID:       aq,
 				Label:    qnToLabel(aq),
 				Desc:     desc,
-				Unlocked: aq <= highestID,
+				Unlocked: unlocked,
 			}
 		}
 	}
@@ -802,9 +945,13 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool) (
 
 	qualities = make([]QualityOption, 0, len(qMap))
 	maxAdvertised := 0
+	hasLockedAboveGuest := false
 	for _, opt := range qMap {
 		if opt.ID > maxAdvertised {
 			maxAdvertised = opt.ID
+		}
+		if !opt.Unlocked && opt.ID > 80 {
+			hasLockedAboveGuest = true
 		}
 		slices.SortFunc(opt.Codecs, func(a, b string) int {
 			return cmp.Compare(dashCodecRank(a, ""), dashCodecRank(b, ""))
@@ -824,9 +971,13 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool) (
 
 	if pd.IsPreview == 1 {
 		isVIPRequired = true
+	} else if !hasDASH && hasAuthCookie {
+		// On authenticated progressive MP4 (`pd.Dash == nil`), only flag VIP when upstream
+		// `support_formats` explicitly marks tiers above guest ceiling as locked.
+		isVIPRequired = hasExplicitLockedHighTier && hasLockedAboveGuest
 	} else if explicitQN && requestedQN > highestID && isQNAdvertised(pd, requestedQN) {
 		isVIPRequired = true
-	} else if maxAdvertised > highestID && maxAdvertised >= 112 {
+	} else if (maxAdvertised > highestID && maxAdvertised >= 112) || hasLockedAboveGuest {
 		isVIPRequired = true
 	}
 	return qualities, codecs, isVIPRequired
@@ -1197,7 +1348,7 @@ func (p *Parser) fetchBangumiPlayData(
 		}
 	}
 
-	pd, apiCode, apiMsg, err := fetchOnce(initialQN, false)
+	pd, apiCode, apiMsg, err := fetchOnce(targetQN, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1342,10 +1493,11 @@ func (p *Parser) fetchCheesePlayData(
 	initialQN int,
 	targetQN int,
 	explicitQN bool,
+	preferFormat string,
 ) (*biliPlayData, error) {
 	playCookie := appendPlayURLPreferenceCookies(activeCookie)
 
-	fetchOnce := func(qn int) (*biliPlayData, int, string, error) {
+	buildQuery := func(qn int, dashMode bool) url.Values {
 		q := url.Values{}
 		if ep.Aid > 0 {
 			q.Set("avid", strconv.FormatInt(ep.Aid, 10))
@@ -1358,9 +1510,17 @@ func (p *Parser) fetchCheesePlayData(
 		}
 		q.Set("qn", strconv.Itoa(qn))
 		q.Set("fnver", "0")
-		q.Set("fnval", "16")
 		q.Set("fourk", "1")
-		endpoint := p.apiBaseURL + "/pugv/player/web/playurl?" + q.Encode()
+		if dashMode {
+			q.Set("fnval", "4048")
+		} else {
+			q.Set("fnval", "1")
+		}
+		return q
+	}
+
+	fetchOnce := func(qn int, dashMode bool) (*biliPlayData, int, string, error) {
+		endpoint := p.apiBaseURL + "/pugv/player/web/playurl?" + buildQuery(qn, dashMode).Encode()
 
 		var resp biliPlayResponse
 		_, status, err := p.biliGetJSON(ctx, endpoint, playCookie, &resp)
@@ -1382,18 +1542,32 @@ func (p *Parser) fetchCheesePlayData(
 		return resp.Data, 0, "", nil
 	}
 
-	pd, apiCode, apiMsg, err := fetchOnce(initialQN)
+	wantDASH := preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive"
+	if wantDASH {
+		pd, apiCode, apiMsg, err := fetchOnce(initialQN, true)
+		if err != nil {
+			return nil, err
+		}
+		if pd != nil && hasPlayableStream(pd) {
+			if explicitQN && targetQN > 0 && targetQN != initialQN &&
+				targetQN <= highestDashVideoID(pd) && !hasDashVideoQN(pd, targetQN) && isQNAdvertised(pd, targetQN) {
+				if sup, _, _, supErr := fetchOnce(targetQN, true); supErr == nil && sup != nil {
+					mergeSupplementPlayData(pd, sup)
+				}
+			}
+			return pd, nil
+		}
+		if apiCode != 0 && preferFormat == "dash" {
+			return nil, mapBiliAPIError(apiCode, apiMsg)
+		}
+	}
+
+	pd, apiCode, apiMsg, err := fetchOnce(targetQN, false)
 	if err != nil {
 		return nil, err
 	}
 	if pd == nil {
 		return nil, mapBiliAPIError(apiCode, apiMsg)
-	}
-	if explicitQN && targetQN > 0 && targetQN != initialQN &&
-		targetQN <= highestDashVideoID(pd) && !hasDashVideoQN(pd, targetQN) && isQNAdvertised(pd, targetQN) {
-		if sup, _, _, supErr := fetchOnce(targetQN); supErr == nil && sup != nil {
-			mergeSupplementPlayData(pd, sup)
-		}
 	}
 	return pd, nil
 }

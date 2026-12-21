@@ -1302,3 +1302,898 @@ func TestDownloadManagerPauseResumeColdRestartAndTier3Refresh(t *testing.T) {
 		_ = runtime.GOOS
 	})
 }
+
+// --- 8. Review #31 Regression & Concurrency Tests (Worker Counter Decoupling, HostHealth Demotion, SSRF Guard, Resume Races, Assets Resume) ---
+
+func TestNewStreamingHTTPClientNilEnforcesSSRFGuard(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	hc := newStreamingHTTPClient(nil)
+	if hc == nil {
+		t.Fatal("newStreamingHTTPClient(nil) returned nil")
+	}
+	if hc.Timeout != 0 {
+		t.Fatalf("expected Timeout=0 on streaming client, got %v", hc.Timeout)
+	}
+	if hc.Transport == nil || hc.Transport == http.DefaultTransport {
+		t.Fatalf("newStreamingHTTPClient(nil) must not use bare http.DefaultTransport: %#v", hc.Transport)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/stream.m4s", nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext failed: %v", err)
+	}
+	resp, err := hc.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("expected newStreamingHTTPClient(nil) to block loopback 127.0.0.1 via SSRF guard, but request succeeded")
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("loopback server was contacted %d times despite SSRF guard!", hits.Load())
+	}
+}
+
+func TestDownloadWorkerDecoupledSizeResetsMD5AndHostDemotion(t *testing.T) {
+	payload := make([]byte, 12*1024) // 12 KiB -> 3 chunks of 4 KiB
+	for i := range payload {
+		payload[i] = byte((i*11 + 5) % 251)
+	}
+	wantMD5 := md5Hex(payload)
+	altMD5 := "ffffffffffffffffffffffffffffffff"
+
+	t.Run("double_etag_mismatch_returns_true_error_and_demotes_host", func(t *testing.T) {
+		var chunk1Calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Header.Get("Range"), "bytes=4096-") {
+				chunk1Calls.Add(1)
+				serveRangedBytes(w, r, payload, "video/mp4", `"`+altMD5+`"`)
+				return
+			}
+			serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+		}))
+		defer srv.Close()
+
+		client := httpxtest.NewHostRewriteClient(srv)
+		hh := NewHostHealth()
+		partPath := filepath.Join(t.TempDir(), "etag_mismatch.part")
+
+		_, err := downloadStreamWithIntegrity(context.Background(), streamDownloadRequest{
+			PartPath:         partPath,
+			Candidates:       []CDNCandidate{{URL: "https://splitbrain.bilivideo.com/v.m4s", Host: "splitbrain.bilivideo.com", IsOriginal: true}},
+			Threads:          1,
+			ChunkSize:        4096,
+			HostHealth:       hh,
+			ProbeClient:      client,
+			StreamClient:     newStreamingHTTPClient(client),
+			RetryBaseDelay:   5 * time.Millisecond,
+			ReadStallTimeout: 5 * time.Second,
+		})
+		if !errors.Is(err, ErrETagMismatch) {
+			t.Fatalf("expected ErrETagMismatch after exhausting sizeResets, got %v", err)
+		}
+		if errors.Is(err, ErrMD5ChecksumMismatch) {
+			t.Fatalf("must NOT misreport ErrMD5ChecksumMismatch on ETag mismatch: %v", err)
+		}
+		if chunk1Calls.Load() != 3 {
+			t.Fatalf("expected initial attempt + 2 sizeResets (3 chunk1 calls), got %d", chunk1Calls.Load())
+		}
+		if !hh.IsDemoted("splitbrain.bilivideo.com", true) {
+			t.Fatal("expected offending host splitbrain.bilivideo.com to be demoted in HostHealth")
+		}
+	})
+
+	t.Run("double_remote_size_changed_returns_true_error_and_demotes_host", func(t *testing.T) {
+		biggerPayload := make([]byte, 16*1024)
+		copy(biggerPayload, payload)
+		var chunk1Calls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.Header.Get("Range"), "bytes=4096-") {
+				chunk1Calls.Add(1)
+				serveRangedBytes(w, r, biggerPayload, "video/mp4", `"`+wantMD5+`"`)
+				return
+			}
+			serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+		}))
+		defer srv.Close()
+
+		client := httpxtest.NewHostRewriteClient(srv)
+		hh := NewHostHealth()
+		partPath := filepath.Join(t.TempDir(), "size_changed.part")
+
+		_, err := downloadStreamWithIntegrity(context.Background(), streamDownloadRequest{
+			PartPath:         partPath,
+			Candidates:       []CDNCandidate{{URL: "https://resizing.bilivideo.com/v.m4s", Host: "resizing.bilivideo.com", IsOriginal: true}},
+			Threads:          1,
+			ChunkSize:        4096,
+			HostHealth:       hh,
+			ProbeClient:      client,
+			StreamClient:     newStreamingHTTPClient(client),
+			RetryBaseDelay:   5 * time.Millisecond,
+			ReadStallTimeout: 5 * time.Second,
+		})
+		if !errors.Is(err, ErrRemoteSizeChanged) {
+			t.Fatalf("expected ErrRemoteSizeChanged after exhausting sizeResets, got %v", err)
+		}
+		if errors.Is(err, ErrMD5ChecksumMismatch) {
+			t.Fatalf("must NOT misreport ErrMD5ChecksumMismatch on remote size change: %v", err)
+		}
+		if chunk1Calls.Load() != 3 {
+			t.Fatalf("expected initial attempt + 2 sizeResets (3 chunk1 calls), got %d", chunk1Calls.Load())
+		}
+		if !hh.IsDemoted("resizing.bilivideo.com", true) {
+			t.Fatal("expected offending host resizing.bilivideo.com to be demoted in HostHealth")
+		}
+	})
+
+	t.Run("etag_mismatch_demotes_conflicting_cdn_and_rotates_to_healthy_node", func(t *testing.T) {
+		var badChunk1Hits, goodHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+			if origHost == "bad-etag.bilivideo.com" {
+				if strings.HasPrefix(r.Header.Get("Range"), "bytes=4096-") {
+					badChunk1Hits.Add(1)
+					serveRangedBytes(w, r, payload, "video/mp4", `"`+altMD5+`"`)
+					return
+				}
+				serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+				return
+			}
+			goodHits.Add(1)
+			serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+		}))
+		defer srv.Close()
+
+		client := httpxtest.NewHostRewriteClient(srv)
+		hh := NewHostHealth()
+		partPath := filepath.Join(t.TempDir(), "rotate_etag.part")
+
+		res, err := downloadStreamWithIntegrity(context.Background(), streamDownloadRequest{
+			PartPath: partPath,
+			Candidates: []CDNCandidate{
+				{URL: "https://bad-etag.bilivideo.com/v.m4s", Host: "bad-etag.bilivideo.com", IsOriginal: true},
+				{URL: "https://good-etag.bilivideo.com/v.m4s", Host: "good-etag.bilivideo.com", IsOriginal: true},
+			},
+			Threads:          1,
+			ChunkSize:        4096,
+			HostHealth:       hh,
+			ProbeClient:      client,
+			StreamClient:     newStreamingHTTPClient(client),
+			RetryBaseDelay:   5 * time.Millisecond,
+			ReadStallTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("expected recovery after rotating away from bad-etag host, got %v", err)
+		}
+		if !hh.IsDemoted("bad-etag.bilivideo.com", true) {
+			t.Fatal("expected bad-etag.bilivideo.com to be demoted in HostHealth")
+		}
+		if badChunk1Hits.Load() != 1 || goodHits.Load() == 0 || res.CDNHost != "good-etag.bilivideo.com" {
+			t.Fatalf("expected 1 bad hit then rotation to good-etag.bilivideo.com, bad=%d good=%d res=%+v",
+				badChunk1Hits.Load(), goodHits.Load(), res)
+		}
+	})
+
+	t.Run("remote_size_changed_followed_by_md5_mismatch_succeeds_on_md5_redownload", func(t *testing.T) {
+		biggerPayload := make([]byte, 16*1024)
+		copy(biggerPayload, payload)
+		corruptPayload := slices.Clone(payload)
+		corruptPayload[len(corruptPayload)-1] ^= 0xFF
+
+		var probeRound atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rh := r.Header.Get("Range")
+			if rh == "bytes=0-0" {
+				probeRound.Add(1)
+				serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+				return
+			}
+			switch probeRound.Load() {
+			case 1:
+				// Attempt 1: trigger ErrRemoteSizeChanged on chunk 1 (consumes 1 sizeReset, 0 md5Attempts).
+				if strings.HasPrefix(rh, "bytes=4096-") {
+					serveRangedBytes(w, r, biggerPayload, "video/mp4", `"`+wantMD5+`"`)
+					return
+				}
+				serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+			case 2:
+				// Attempt 2: serve corrupted payload with wantMD5 ETag -> triggers ErrMD5ChecksumMismatch!
+				serveRangedBytes(w, r, corruptPayload, "video/mp4", `"`+wantMD5+`"`)
+			default:
+				// Attempt 3: MD5 auto-redownload attempt -> serve clean payload!
+				serveRangedBytes(w, r, payload, "video/mp4", `"`+wantMD5+`"`)
+			}
+		}))
+		defer srv.Close()
+
+		client := httpxtest.NewHostRewriteClient(srv)
+		partPath := filepath.Join(t.TempDir(), "size_then_md5.part")
+
+		res, err := downloadStreamWithIntegrity(context.Background(), streamDownloadRequest{
+			PartPath:         partPath,
+			Candidates:       []CDNCandidate{{URL: "https://recover.bilivideo.com/v.m4s", Host: "recover.bilivideo.com", IsOriginal: true}},
+			Threads:          1,
+			ChunkSize:        4096,
+			HostHealth:       NewHostHealth(),
+			ProbeClient:      client,
+			StreamClient:     newStreamingHTTPClient(client),
+			RetryBaseDelay:   5 * time.Millisecond,
+			ReadStallTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("expected 1 sizeReset + 1 MD5 mismatch to succeed on MD5 auto-redownload, got %v", err)
+		}
+		if probeRound.Load() != 3 {
+			t.Fatalf("expected 3 probe rounds (sizeReset -> MD5 mismatch -> clean redownload), got %d", probeRound.Load())
+		}
+		got, err := os.ReadFile(partPath)
+		if err != nil || !bytes.Equal(got, payload) || res.MD5 != wantMD5 {
+			t.Fatalf("recovered payload mismatch (len=%d err=%v res=%+v)", len(got), err, res)
+		}
+	})
+}
+
+func TestDownloadManagerConcurrentResumeAndAssetsStageResume(t *testing.T) {
+	t.Run("concurrent_resume_calls_racing_on_prev_done_unwind", func(t *testing.T) {
+		videoBytes := buildTestFMP4Stream(1, 1000, 3, 4096, 0x21)
+		audioBytes := buildTestFMP4Stream(1, 48000, 2, 2048, 0x61)
+
+		var (
+			blockChunk1        atomic.Bool
+			reachedChunk1Ch    = make(chan struct{}, 1)
+			cancelObservedOnce sync.Once
+			cancelObservedCh   = make(chan struct{})
+			releaseUnwindCh    = make(chan struct{})
+		)
+		blockChunk1.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+			switch {
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"bvid": "BV1xx411c7mD", "aid": 2, "title": "并发恢复竞态测试",
+						"pages": []map[string]any{{"cid": 1001, "page": 1, "part": "P1", "duration": 60}},
+					},
+				})
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/playurl":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"quality": 80,
+						"dash": map[string]any{
+							"duration": 60,
+							"video":    []map[string]any{{"id": 80, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/race_v.m4s", "codecid": 7, "codecs": "avc1"}},
+							"audio":    []map[string]any{{"id": 30280, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/race_a.m4s", "codecs": "mp4a.40.2"}},
+						},
+					},
+				})
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/race_v.m4s":
+				if strings.HasPrefix(r.Header.Get("Range"), "bytes=4096-") && blockChunk1.Load() {
+					select {
+					case reachedChunk1Ch <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+					cancelObservedOnce.Do(func() { close(cancelObservedCh) })
+					<-releaseUnwindCh
+					return
+				}
+				serveRangedBytes(w, r, videoBytes, "video/mp4", `"`+md5Hex(videoBytes)+`"`)
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/race_a.m4s":
+				serveRangedBytes(w, r, audioBytes, "audio/mp4", `"`+md5Hex(audioBytes)+`"`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := httpxtest.NewHostRewriteClient(srv)
+		dm, err := NewDownloadManager(New(client), DownloadConfig{
+			DownloadDir:    t.TempDir(),
+			DisableFFmpeg:  true,
+			DefaultThreads: 1,
+			ChunkSizeBytes: 4096,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewDownloadManager failed: %v", err)
+		}
+		defer func() { _ = dm.Close() }()
+
+		tasks, err := dm.CreateTasks(context.Background(), CreateDownloadRequest{
+			URL:     "BV1xx411c7mD",
+			Threads: 1,
+		})
+		if err != nil {
+			t.Fatalf("CreateTasks failed: %v", err)
+		}
+		taskID := tasks[0].ID
+
+		select {
+		case <-reachedChunk1Ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for chunk 1 gate")
+		}
+
+		// Start PauseTask in background: it marks Status=Paused, unlocks m.mu, cancels ctx, and waits on <-doneCh.
+		pauseErrCh := make(chan error, 1)
+		go func() {
+			_, pErr := dm.PauseTask(taskID)
+			pauseErrCh <- pErr
+		}()
+
+		// Wait until handler observes ctx cancellation (so Status == Paused AND prevDone != nil is unwinding).
+		select {
+		case <-cancelObservedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for PauseTask cancellation")
+		}
+		blockChunk1.Store(false)
+
+		// Launch 8 concurrent ResumeTask calls that all park on <-prevDone and then race on re-locking m.mu!
+		const racers = 8
+		var wg sync.WaitGroup
+		resumeErrs := make(chan error, racers)
+		for i := 0; i < racers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				snap, rErr := dm.ResumeTask(taskID, "")
+				if rErr != nil {
+					resumeErrs <- rErr
+					return
+				}
+				if snap == nil {
+					resumeErrs <- errors.New("ResumeTask returned nil snapshot")
+				}
+			}()
+		}
+
+		// Give racers a brief moment to enter <-prevDone wait, then release the unwinding Gen 1 worker.
+		time.Sleep(25 * time.Millisecond)
+		close(releaseUnwindCh)
+
+		if pErr := <-pauseErrCh; pErr != nil {
+			t.Fatalf("PauseTask returned error: %v", pErr)
+		}
+		wg.Wait()
+		close(resumeErrs)
+		for rErr := range resumeErrs {
+			t.Fatalf("concurrent ResumeTask error: %v", rErr)
+		}
+
+		done := waitForTaskStatus(t, dm, taskID, DownloadStatusCompleted, 10*time.Second)
+		if !done.FileReady || done.OutputSize <= 0 {
+			t.Fatalf("expected task to complete cleanly after concurrent ResumeTask race: %+v", done)
+		}
+	})
+
+	t.Run("pause_and_resume_during_assets_reuses_primary_mp4_without_orphans_or_duplicate_assets", func(t *testing.T) {
+		videoBytes := buildTestFMP4Stream(1, 1000, 2, 4096, 0x41)
+		audioBytes := buildTestFMP4Stream(1, 48000, 2, 2048, 0x81)
+		tinyJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9}
+
+		var (
+			videoHits     atomic.Int32
+			audioHits     atomic.Int32
+			blockDanmaku  atomic.Bool
+			inDanmakuGate = make(chan struct{}, 1)
+			unblockDmCh   = make(chan struct{})
+		)
+		blockDanmaku.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+			switch {
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/nav":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"wbi_img": map[string]any{
+							"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+							"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+						},
+					},
+				})
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"bvid":     "BV17x411w7KC",
+						"aid":      170001,
+						"title":    "附属资源阶段暂停恢复测试",
+						"desc":     "不重复封装测试",
+						"pic":      "https://i0.hdslb.com/bfs/archive/assets_resume.jpg",
+						"pubdate":  1735660800,
+						"duration": 60,
+						"owner":    map[string]any{"mid": 42, "name": "测试UP", "face": "https://i0.hdslb.com/face.jpg"},
+						"pages":    []map[string]any{{"cid": 5001, "page": 1, "part": "P1", "duration": 60}},
+					},
+				})
+			case origHost == "api.bilibili.com" && (r.URL.Path == "/x/player/playurl" || r.URL.Path == "/x/player/wbi/playurl"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"quality": 80,
+						"dash": map[string]any{
+							"duration": 60,
+							"video":    []map[string]any{{"id": 80, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/ar_v.m4s", "codecid": 7, "codecs": "avc1"}},
+							"audio":    []map[string]any{{"id": 30280, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/ar_a.m4s", "codecs": "mp4a.40.2"}},
+						},
+					},
+				})
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/wbi/v2":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"subtitle": map[string]any{
+							"subtitles": []map[string]any{
+								{"id": 1, "lan": "zh-CN", "lan_doc": "中文", "subtitle_url": "//aisubtitle.hdslb.com/bfs/subtitle/ar_sub.json"},
+							},
+						},
+					},
+				})
+			case origHost == "aisubtitle.hdslb.com" && r.URL.Path == "/bfs/subtitle/ar_sub.json":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"body": []map[string]any{{"from": 0.5, "to": 2.0, "location": 2, "content": "字幕测试"}},
+				})
+			case origHost == "i0.hdslb.com" && r.URL.Path == "/bfs/archive/assets_resume.jpg":
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(tinyJPEG)
+			case (origHost == "api.bilibili.com" && r.URL.Path == "/x/v2/dm/web/seg.so") || origHost == "comment.bilibili.com":
+				if blockDanmaku.Load() {
+					select {
+					case inDanmakuGate <- struct{}{}:
+					default:
+					}
+					select {
+					case <-r.Context().Done():
+						return
+					case <-unblockDmCh:
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<i><d p="1.0,1,25,16777215,1735660800,0,abc,101">弹幕OK</d></i>`))
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/ar_v.m4s":
+				videoHits.Add(1)
+				serveRangedBytes(w, r, videoBytes, "video/mp4", `"`+md5Hex(videoBytes)+`"`)
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/ar_a.m4s":
+				audioHits.Add(1)
+				serveRangedBytes(w, r, audioBytes, "audio/mp4", `"`+md5Hex(audioBytes)+`"`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		dlDir := t.TempDir()
+		client := httpxtest.NewHostRewriteClient(srv)
+		dm, err := NewDownloadManager(New(client), DownloadConfig{
+			DownloadDir:    dlDir,
+			DisableFFmpeg:  true,
+			ChunkSizeBytes: 4096,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewDownloadManager failed: %v", err)
+		}
+		defer func() { _ = dm.Close() }()
+
+		created, err := dm.CreateTasks(context.Background(), CreateDownloadRequest{
+			URL: "https://www.bilibili.com/video/BV17x411w7KC",
+			Extras: DownloadExtrasOptions{
+				Cover:          true,
+				Subtitles:      true,
+				SubtitleFormat: "srt",
+				Danmaku:        true,
+				DanmakuFormat:  "xml",
+				Metadata:       true,
+				MetadataFormat: "nfo",
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateTasks failed: %v", err)
+		}
+		taskID := created[0].ID
+
+		// Wait until primary muxing is completely done and runAssetsPipeline blocks at danmaku (after writing cover + subtitle).
+		select {
+		case <-inDanmakuGate:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for DownloadStatusAssets danmaku gate")
+		}
+
+		midSnap, err := dm.GetTask(taskID)
+		if err != nil {
+			t.Fatalf("GetTask mid-assets failed: %v", err)
+		}
+		if midSnap.Status != DownloadStatusAssets || !midSnap.FileReady || midSnap.OutputFile == "" {
+			t.Fatalf("expected Status=assets and FileReady=true at danmaku gate, got %+v", midSnap)
+		}
+		if len(midSnap.Assets) < 2 {
+			t.Fatalf("expected cover and subtitle already recorded before danmaku gate, got %+v", midSnap.Assets)
+		}
+		origOutputFile := midSnap.OutputFile
+		origOutputSize := midSnap.OutputSize
+		vHitsBefore := videoHits.Load()
+		aHitsBefore := audioHits.Load()
+
+		paused, err := dm.PauseTask(taskID)
+		if err != nil || paused.Status != DownloadStatusPaused {
+			t.Fatalf("PauseTask during DownloadStatusAssets failed: task=%+v err=%v", paused, err)
+		}
+
+		// Unblock danmaku and resume: must NOT hit CDN video/audio or create a second .mp4!
+		blockDanmaku.Store(false)
+		close(unblockDmCh)
+
+		if _, err := dm.ResumeTask(taskID, ""); err != nil {
+			t.Fatalf("ResumeTask after assets pause failed: %v", err)
+		}
+		done := waitForTaskStatus(t, dm, taskID, DownloadStatusCompleted, 10*time.Second)
+
+		if done.OutputFile != origOutputFile || done.OutputSize != origOutputSize {
+			t.Fatalf("expected primary output reused (%q, %d), got (%q, %d)",
+				origOutputFile, origOutputSize, done.OutputFile, done.OutputSize)
+		}
+		if videoHits.Load() != vHitsBefore || audioHits.Load() != aHitsBefore {
+			t.Fatalf("CDN media must NOT be re-downloaded on assets-only resume (video %d->%d, audio %d->%d)",
+				vHitsBefore, videoHits.Load(), aHitsBefore, audioHits.Load())
+		}
+
+		// Verify zero duplicate Asset kinds and zero orphaned/suffixed .mp4 files on disk.
+		seenKinds := map[string]int{}
+		for _, a := range done.Assets {
+			seenKinds[a.Kind]++
+		}
+		for _, wantKind := range []string{"cover", "subtitle", "danmaku", "metadata"} {
+			if seenKinds[wantKind] != 1 {
+				t.Fatalf("expected exactly 1 %q asset after resume, got count=%d in %+v", wantKind, seenKinds[wantKind], done.Assets)
+			}
+		}
+
+		entries, err := os.ReadDir(dlDir)
+		if err != nil {
+			t.Fatalf("ReadDir(dlDir) failed: %v", err)
+		}
+		var mp4Files []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".mp4") {
+				mp4Files = append(mp4Files, e.Name())
+			}
+		}
+		if len(mp4Files) != 1 || mp4Files[0] != origOutputFile {
+			t.Fatalf("expected sole .mp4 %q in DownloadDir, found %v", origOutputFile, mp4Files)
+		}
+	})
+
+	t.Run("resume_after_assets_pause_when_primary_mp4_missing_falls_back_to_full_download", func(t *testing.T) {
+		videoBytes := buildTestFMP4Stream(1, 1000, 2, 4096, 0x51)
+		audioBytes := buildTestFMP4Stream(1, 48000, 2, 2048, 0x91)
+		tinyJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9}
+
+		var (
+			blockDanmaku  atomic.Bool
+			inDanmakuGate = make(chan struct{}, 1)
+			unblockDmCh   = make(chan struct{})
+		)
+		blockDanmaku.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+			switch {
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"bvid": "BV1xx411c7mD", "aid": 2, "title": "丢失主文件自动重下测试",
+						"pic":   "https://i0.hdslb.com/bfs/archive/missing_mp4.jpg",
+						"pages": []map[string]any{{"cid": 1001, "page": 1, "part": "P1", "duration": 30}},
+					},
+				})
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/playurl":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"quality": 80,
+						"dash": map[string]any{
+							"duration": 30,
+							"video":    []map[string]any{{"id": 80, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/miss_v.m4s", "codecid": 7, "codecs": "avc1"}},
+							"audio":    []map[string]any{{"id": 30280, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/miss_a.m4s", "codecs": "mp4a.40.2"}},
+						},
+					},
+				})
+			case origHost == "i0.hdslb.com" && r.URL.Path == "/bfs/archive/missing_mp4.jpg":
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(tinyJPEG)
+			case (origHost == "api.bilibili.com" && r.URL.Path == "/x/v2/dm/web/seg.so") || origHost == "comment.bilibili.com":
+				if blockDanmaku.Load() {
+					select {
+					case inDanmakuGate <- struct{}{}:
+					default:
+					}
+					select {
+					case <-r.Context().Done():
+						return
+					case <-unblockDmCh:
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<i><d p="1.0,1,25,16777215,1735660800,0,abc,101">弹幕恢复</d></i>`))
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/miss_v.m4s":
+				serveRangedBytes(w, r, videoBytes, "video/mp4", `"`+md5Hex(videoBytes)+`"`)
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/miss_a.m4s":
+				serveRangedBytes(w, r, audioBytes, "audio/mp4", `"`+md5Hex(audioBytes)+`"`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		dlDir := t.TempDir()
+		client := httpxtest.NewHostRewriteClient(srv)
+		dm, err := NewDownloadManager(New(client), DownloadConfig{
+			DownloadDir:    dlDir,
+			DisableFFmpeg:  true,
+			ChunkSizeBytes: 4096,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewDownloadManager failed: %v", err)
+		}
+		defer func() { _ = dm.Close() }()
+
+		created, err := dm.CreateTasks(context.Background(), CreateDownloadRequest{
+			URL: "BV1xx411c7mD",
+			Extras: DownloadExtrasOptions{
+				Cover:   true,
+				Danmaku: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateTasks failed: %v", err)
+		}
+		taskID := created[0].ID
+
+		select {
+		case <-inDanmakuGate:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for danmaku gate")
+		}
+		mid, _ := dm.GetTask(taskID)
+		if _, err := dm.PauseTask(taskID); err != nil {
+			t.Fatalf("PauseTask failed: %v", err)
+		}
+
+		// Delete primary .mp4 while paused so ResumeTask must reset FileReady and perform a clean full re-download.
+		if err := os.Remove(filepath.Join(dlDir, mid.OutputFile)); err != nil {
+			t.Fatalf("remove primary output failed: %v", err)
+		}
+		blockDanmaku.Store(false)
+		close(unblockDmCh)
+
+		if _, err := dm.ResumeTask(taskID, ""); err != nil {
+			t.Fatalf("ResumeTask failed: %v", err)
+		}
+		done := waitForTaskStatus(t, dm, taskID, DownloadStatusCompleted, 10*time.Second)
+		if !done.FileReady || len(done.Assets) != 2 {
+			t.Fatalf("expected clean full re-download with 2 assets (cover+danmaku), got %+v", done)
+		}
+		if _, _, _, err := dm.ResolveTaskFile(taskID, ""); err != nil {
+			t.Fatalf("ResolveTaskFile primary failed after full re-download: %v", err)
+		}
+	})
+
+	t.Run("close_cold_restart_during_assets_reuses_primary_mp4", func(t *testing.T) {
+		videoBytes := buildTestFMP4Stream(1, 1000, 2, 4096, 0x37)
+		audioBytes := buildTestFMP4Stream(1, 48000, 2, 2048, 0x73)
+		tinyJPEG := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9}
+
+		var (
+			videoHits     atomic.Int32
+			audioHits     atomic.Int32
+			blockDanmaku  atomic.Bool
+			inDanmakuGate = make(chan struct{}, 1)
+		)
+		blockDanmaku.Store(true)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+			switch {
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"bvid": "BV1xx411c7mD", "aid": 2, "title": "冷启动附属资源恢复测试",
+						"pic":   "https://i0.hdslb.com/bfs/archive/cold_assets.jpg",
+						"pages": []map[string]any{{"cid": 1001, "page": 1, "part": "P1", "duration": 30}},
+					},
+				})
+			case origHost == "api.bilibili.com" && r.URL.Path == "/x/player/playurl":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"quality": 80,
+						"dash": map[string]any{
+							"duration": 30,
+							"video":    []map[string]any{{"id": 80, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/cold_v.m4s", "codecid": 7, "codecs": "avc1"}},
+							"audio":    []map[string]any{{"id": 30280, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/cold_a.m4s", "codecs": "mp4a.40.2"}},
+						},
+					},
+				})
+			case origHost == "i0.hdslb.com" && r.URL.Path == "/bfs/archive/cold_assets.jpg":
+				w.Header().Set("Content-Type", "image/jpeg")
+				_, _ = w.Write(tinyJPEG)
+			case (origHost == "api.bilibili.com" && r.URL.Path == "/x/v2/dm/web/seg.so") || origHost == "comment.bilibili.com":
+				if blockDanmaku.Load() {
+					select {
+					case inDanmakuGate <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<i><d p="1.0,1,25,16777215,1735660800,0,abc,101">冷启动弹幕</d></i>`))
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/cold_v.m4s":
+				videoHits.Add(1)
+				serveRangedBytes(w, r, videoBytes, "video/mp4", `"`+md5Hex(videoBytes)+`"`)
+			case origHost == "upos-sz-mirrorhw.bilivideo.com" && r.URL.Path == "/cold_a.m4s":
+				audioHits.Add(1)
+				serveRangedBytes(w, r, audioBytes, "audio/mp4", `"`+md5Hex(audioBytes)+`"`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		dlDir := t.TempDir()
+		client := httpxtest.NewHostRewriteClient(srv)
+		dm1, err := NewDownloadManager(New(client), DownloadConfig{
+			DownloadDir:    dlDir,
+			DisableFFmpeg:  true,
+			ChunkSizeBytes: 4096,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewDownloadManager #1 failed: %v", err)
+		}
+
+		created, err := dm1.CreateTasks(context.Background(), CreateDownloadRequest{
+			URL: "BV1xx411c7mD",
+			Extras: DownloadExtrasOptions{
+				Cover:    true,
+				Danmaku:  true,
+				Metadata: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateTasks failed: %v", err)
+		}
+		taskID := created[0].ID
+
+		select {
+		case <-inDanmakuGate:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for danmaku gate before Close()")
+		}
+		mid, _ := dm1.GetTask(taskID)
+		origOutputFile := mid.OutputFile
+		vHitsBefore := videoHits.Load()
+		aHitsBefore := audioHits.Load()
+
+		// Close() cancels active DownloadStatusAssets worker and persists paused task with FileReady=true.
+		if err := dm1.Close(); err != nil {
+			t.Fatalf("dm1.Close() failed: %v", err)
+		}
+		blockDanmaku.Store(false)
+
+		dm2, err := NewDownloadManager(New(client), DownloadConfig{
+			DownloadDir:    dlDir,
+			DisableFFmpeg:  true,
+			ChunkSizeBytes: 4096,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewDownloadManager #2 failed: %v", err)
+		}
+		defer func() { _ = dm2.Close() }()
+
+		reloaded, err := dm2.GetTask(taskID)
+		if err != nil || reloaded.Status != DownloadStatusPaused || !reloaded.FileReady || reloaded.OutputFile != origOutputFile {
+			t.Fatalf("unexpected reloaded task after Close() during assets: %+v err=%v", reloaded, err)
+		}
+		if _, err := dm2.ResumeTask(taskID, ""); err != nil {
+			t.Fatalf("dm2.ResumeTask failed: %v", err)
+		}
+		done := waitForTaskStatus(t, dm2, taskID, DownloadStatusCompleted, 10*time.Second)
+		if done.OutputFile != origOutputFile || videoHits.Load() != vHitsBefore || audioHits.Load() != aHitsBefore {
+			t.Fatalf("cold-restart assets resume re-downloaded or renamed primary output: file=%q (want %q), videoHits %d->%d, audioHits %d->%d",
+				done.OutputFile, origOutputFile, vHitsBefore, videoHits.Load(), aHitsBefore, audioHits.Load())
+		}
+		if len(done.Assets) != 3 {
+			t.Fatalf("expected 3 deduplicated assets (cover, danmaku, metadata), got %+v", done.Assets)
+		}
+	})
+
+	t.Run("concurrent_persist_state_preserves_monotonic_snapshot_order", func(t *testing.T) {
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-blockCh:
+			}
+		}))
+		defer srv.Close()
+
+		dlDir := t.TempDir()
+		client := httpxtest.NewHostRewriteClient(srv)
+		dm, err := NewDownloadManager(New(client), DownloadConfig{
+			DownloadDir:    dlDir,
+			DisableFFmpeg:  true,
+			MaxConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("NewDownloadManager failed: %v", err)
+		}
+		defer func() { _ = dm.Close() }()
+
+		urls := slices.Repeat([]string{"BV1xx411c7mD"}, 6)
+		created, err := dm.CreateTasks(context.Background(), CreateDownloadRequest{URLs: urls})
+		if err != nil {
+			t.Fatalf("CreateTasks failed: %v", err)
+		}
+
+		stopFlusher := make(chan struct{})
+		var flushWG sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			flushWG.Add(1)
+			go func(seed int) {
+				defer flushWG.Done()
+				for {
+					select {
+					case <-stopFlusher:
+						return
+					default:
+						targetID := created[seed%len(created)].ID
+						dm.saveTaskTrackState(targetID, "video", &trackTransferState{
+							TotalSize: 8192,
+							ChunkSize: 4096,
+							Chunks:    []chunkRange{{Index: 0, Start: 0, End: 4095, Current: 1024}},
+						})
+					}
+				}
+			}(w)
+		}
+
+		for _, task := range created {
+			if _, delErr := dm.DeleteTask(task.ID, true); delErr != nil {
+				t.Fatalf("DeleteTask(%s) failed: %v", task.ID, delErr)
+			}
+		}
+		close(stopFlusher)
+		flushWG.Wait()
+
+		persisted, err := dm.store.Load()
+		if err != nil {
+			t.Fatalf("store.Load() failed: %v", err)
+		}
+		if len(persisted.Tasks) != 0 || len(persisted.Order) != 0 {
+			t.Fatalf("out-of-order persistState resurrected deleted tasks: order=%v tasks=%d",
+				persisted.Order, len(persisted.Tasks))
+		}
+	})
+}

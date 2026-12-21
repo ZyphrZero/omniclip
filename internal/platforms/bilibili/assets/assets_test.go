@@ -887,4 +887,22 @@ func TestDownloadCover_AtomicWriteAndSniffing(t *testing.T) {
 	if _, _, err := DownloadCover(context.Background(), client, "https://i0.hdslb.com/not-image", filepath.Join(tmpDir, "bad")); err == nil {
 		t.Fatalf("expected HTML response to be rejected as non-image")
 	}
+
+	// 5. Direct writeFileAtomically + removeFileWithWindowsRetry idempotency checks.
+	atomTarget := filepath.Join(tmpDir, "atomic_retry_test.bin")
+	if err := writeFileAtomically(atomTarget, []byte("v1")); err != nil {
+		t.Fatalf("writeFileAtomically v1 failed: %v", err)
+	}
+	if err := writeFileAtomically(atomTarget, []byte("v2_replaced")); err != nil {
+		t.Fatalf("writeFileAtomically v2 overwrite failed: %v", err)
+	}
+	if got, err := os.ReadFile(atomTarget); err != nil || string(got) != "v2_replaced" {
+		t.Fatalf("writeFileAtomically content = %q, err=%v", string(got), err)
+	}
+	if err := removeFileWithWindowsRetry(atomTarget); err != nil {
+		t.Fatalf("removeFileWithWindowsRetry existing file failed: %v", err)
+	}
+	if err := removeFileWithWindowsRetry(atomTarget); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("removeFileWithWindowsRetry missing file unexpected error: %v", err)
+	}
 }

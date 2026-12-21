@@ -172,9 +172,32 @@ func waitForServerDownloadStatus(t *testing.T, dm *bilibili.DownloadManager, id 
 
 // --- 1. Environment Configuration Tests ---
 
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		k := key
+		orig, had := os.LookupEnv(k)
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("os.Unsetenv(%q): %v", k, err)
+		}
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(k, orig)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
+}
+
 func TestConfigFromEnvBilibiliDownloadSettings(t *testing.T) {
-	// Default values when unset
-	for _, key := range []string{
+	// 1. Default values when genuinely unset in the environment.
+	unsetEnvForTest(t,
+		"LISTEN_ADDR",
+		"ADDR",
+		"PORT",
+		"PARSE_TIMEOUT_SEC",
+		"PROXY_ALLOWED_SUFFIXES",
 		"BILIBILI_DOWNLOAD_DIR",
 		"BILIBILI_DOWNLOAD_CONCURRENCY",
 		"BILIBILI_DOWNLOAD_THREADS",
@@ -184,11 +207,12 @@ func TestConfigFromEnvBilibiliDownloadSettings(t *testing.T) {
 		"BILIBILI_DOWNLOAD_FILENAME_TEMPLATE",
 		"BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK",
 		"FFMPEG_PATH",
-	} {
-		t.Setenv(key, "")
-	}
+	)
 
 	defCfg := ConfigFromEnv()
+	if defCfg.Addr != ":8080" {
+		t.Errorf("default Addr = %q, want :8080", defCfg.Addr)
+	}
 	if defCfg.BilibiliDownloadDir != ".downloads/bilibili" {
 		t.Errorf("default BilibiliDownloadDir = %q, want .downloads/bilibili", defCfg.BilibiliDownloadDir)
 	}
@@ -217,7 +241,52 @@ func TestConfigFromEnvBilibiliDownloadSettings(t *testing.T) {
 		t.Errorf("default FFmpegPath = %q, want empty", defCfg.FFmpegPath)
 	}
 
-	// Clamping & custom values
+	// 2. Explicit disablement tokens ("" / whitespace / off / false / none / disabled) set BilibiliDownloadDir = "".
+	for _, disableVal := range []string{"", "   ", "off", "OFF", "false", "FALSE", "none", "None", "disabled", "DISABLED"} {
+		t.Setenv("BILIBILI_DOWNLOAD_DIR", disableVal)
+		disCfg := ConfigFromEnv()
+		if disCfg.BilibiliDownloadDir != "" {
+			t.Errorf("BILIBILI_DOWNLOAD_DIR=%q -> BilibiliDownloadDir = %q, want empty (disabled)", disableVal, disCfg.BilibiliDownloadDir)
+		}
+	}
+
+	// 3. Invalid non-numeric values fall back cleanly to defaults, plus server env vars parsing.
+	t.Setenv("PORT", "9090")
+	t.Setenv("PARSE_TIMEOUT_SEC", "45s")
+	t.Setenv("PROXY_ALLOWED_SUFFIXES", " bilivideo.com , hdslb.com ,, ")
+	t.Setenv("BILIBILI_DOWNLOAD_CONCURRENCY", "not-a-number")
+	t.Setenv("BILIBILI_DOWNLOAD_THREADS", "invalid")
+	t.Setenv("BILIBILI_DOWNLOAD_CHUNK_MB", "bad")
+	t.Setenv("BILIBILI_DOWNLOAD_MERGE_CONCURRENCY", "oops")
+	t.Setenv("BILIBILI_DOWNLOAD_SPEED_LIMIT_KB", "nan")
+	t.Setenv("BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK", "invalid-bool")
+
+	fallbackCfg := ConfigFromEnv()
+	if fallbackCfg.Addr != ":9090" {
+		t.Errorf("PORT=9090 -> Addr = %q, want :9090", fallbackCfg.Addr)
+	}
+	if fallbackCfg.ParseTimeout != 45*time.Second {
+		t.Errorf("PARSE_TIMEOUT_SEC=45s -> ParseTimeout = %v, want 45s", fallbackCfg.ParseTimeout)
+	}
+	if len(fallbackCfg.ProxyAllowedSuffixes) != 2 || fallbackCfg.ProxyAllowedSuffixes[0] != "bilivideo.com" || fallbackCfg.ProxyAllowedSuffixes[1] != "hdslb.com" {
+		t.Errorf("unexpected ProxyAllowedSuffixes: %v", fallbackCfg.ProxyAllowedSuffixes)
+	}
+	if fallbackCfg.BilibiliDownloadConcurrency != 2 || fallbackCfg.BilibiliDownloadThreads != 4 ||
+		fallbackCfg.BilibiliDownloadChunkMB != 4 || fallbackCfg.BilibiliDownloadMergeConcurrency != 1 ||
+		fallbackCfg.BilibiliDownloadSpeedLimitKB != 0 || fallbackCfg.BilibiliDownloadCDNMirrorFallback == nil || !*fallbackCfg.BilibiliDownloadCDNMirrorFallback {
+		t.Errorf("invalid non-numeric env vars did not fall back to defaults: %+v", fallbackCfg)
+	}
+
+	t.Setenv("ADDR", "127.0.0.1:7070")
+	if got := ConfigFromEnv().Addr; got != "127.0.0.1:7070" {
+		t.Errorf("ADDR precedence failed: got %q, want 127.0.0.1:7070", got)
+	}
+	t.Setenv("LISTEN_ADDR", "127.0.0.1:6060")
+	if got := ConfigFromEnv().Addr; got != "127.0.0.1:6060" {
+		t.Errorf("LISTEN_ADDR precedence failed: got %q, want 127.0.0.1:6060", got)
+	}
+
+	// 4. Clamping & custom values
 	t.Setenv("BILIBILI_DOWNLOAD_DIR", "/data/bili")
 	t.Setenv("BILIBILI_DOWNLOAD_CONCURRENCY", "99")
 	t.Setenv("BILIBILI_DOWNLOAD_THREADS", "0")
@@ -544,21 +613,94 @@ func TestBilibiliDownloadAPIFullLifecycleAndFileServing(t *testing.T) {
 		t.Errorf("GET /file?inline=1 unexpected HTTP %d CD=%q", inlineRec.Code, inlineRec.Header().Get("Content-Disposition"))
 	}
 
-	// ?asset=<cover> serves the companion cover JPEG
-	var coverAssetName string
+	// ?asset=<cover> serves the companion cover JPEG, and ?asset=<metadata.info.json> serves valid 200 application/json
+	var coverAssetName, metaAssetName string
 	for _, a := range gotTask.Assets {
-		if a.Kind == "cover" {
+		switch a.Kind {
+		case "cover":
 			coverAssetName = a.Name
-			break
+		case "metadata":
+			metaAssetName = a.Name
 		}
 	}
-	if coverAssetName == "" {
-		t.Fatalf("expected cover asset in %+v", gotTask.Assets)
+	if coverAssetName == "" || metaAssetName == "" {
+		t.Fatalf("expected cover and metadata (.info.json) assets in %+v", gotTask.Assets)
 	}
 	assetRec := httptest.NewRecorder()
 	h.ServeHTTP(assetRec, httptest.NewRequest(http.MethodGet, "/api/v1/bilibili/downloads/"+singleID+"/file?asset="+url.QueryEscape(coverAssetName), nil))
 	if assetRec.Code != http.StatusOK || assetRec.Header().Get("Content-Type") != "image/jpeg" || !bytes.Equal(assetRec.Body.Bytes(), coverBytes) {
 		t.Fatalf("GET /file?asset=%s failed: HTTP %d ct=%q len=%d", coverAssetName, assetRec.Code, assetRec.Header().Get("Content-Type"), assetRec.Body.Len())
+	}
+
+	metaRec := httptest.NewRecorder()
+	h.ServeHTTP(metaRec, httptest.NewRequest(http.MethodGet, "/api/v1/bilibili/downloads/"+singleID+"/file?asset="+url.QueryEscape(metaAssetName), nil))
+	if metaRec.Code != http.StatusOK || !strings.HasPrefix(metaRec.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("GET /file?asset=%s expected HTTP 200 application/json, got %d ct=%q", metaAssetName, metaRec.Code, metaRec.Header().Get("Content-Type"))
+	}
+	var metaPayload map[string]any
+	if err := json.Unmarshal(metaRec.Body.Bytes(), &metaPayload); err != nil || metaPayload["bvid"] != "BV1api000001" {
+		t.Fatalf("GET /file?asset=%s unexpected JSON metadata: err=%v body=%s", metaAssetName, err, metaRec.Body.String())
+	}
+
+	// Conditional If-Modified-Since -> 304 Not Modified on GET and HEAD
+	lastMod := headRec.Header().Get("Last-Modified")
+	if lastMod == "" {
+		t.Fatal("expected Last-Modified header on HEAD /file")
+	}
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		imsReq := httptest.NewRequest(m, "/api/v1/bilibili/downloads/"+singleID+"/file", nil)
+		imsReq.Header.Set("If-Modified-Since", lastMod)
+		imsRec := httptest.NewRecorder()
+		h.ServeHTTP(imsRec, imsReq)
+		if imsRec.Code != http.StatusNotModified || imsRec.Body.Len() != 0 {
+			t.Fatalf("%s /file with If-Modified-Since expected 304 & 0-byte body, got %d len=%d", m, imsRec.Code, imsRec.Body.Len())
+		}
+	}
+
+	// Unsatisfiable Range -> 416 with 3.0 ErrorResponse JSON on GET, and 0-byte body on HEAD
+	badRangeGet := httptest.NewRequest(http.MethodGet, "/api/v1/bilibili/downloads/"+singleID+"/file", nil)
+	badRangeGet.Header.Set("Range", "bytes=99999999-")
+	badRangeGetRec := httptest.NewRecorder()
+	h.ServeHTTP(badRangeGetRec, badRangeGet)
+	if badRangeGetRec.Code != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("GET /file out-of-bounds Range expected 416, got %d", badRangeGetRec.Code)
+	}
+	if !strings.HasPrefix(badRangeGetRec.Header().Get("Content-Type"), "application/json") ||
+		!strings.Contains(badRangeGetRec.Body.String(), `"code":400`) ||
+		!strings.Contains(badRangeGetRec.Body.String(), `"data":[]`) {
+		t.Fatalf("GET /file 416 expected 3.0 ErrorResponse JSON, got ct=%q body=%s", badRangeGetRec.Header().Get("Content-Type"), badRangeGetRec.Body.String())
+	}
+	if wantCR416 := fmt.Sprintf("bytes */%d", len(fullBytes)); badRangeGetRec.Header().Get("Content-Range") != wantCR416 {
+		t.Errorf("GET /file 416 Content-Range = %q, want %q", badRangeGetRec.Header().Get("Content-Range"), wantCR416)
+	}
+
+	badRangeHead := httptest.NewRequest(http.MethodHead, "/api/v1/bilibili/downloads/"+singleID+"/file", nil)
+	badRangeHead.Header.Set("Range", "bytes=99999999-")
+	badRangeHeadRec := httptest.NewRecorder()
+	h.ServeHTTP(badRangeHeadRec, badRangeHead)
+	if badRangeHeadRec.Code != http.StatusRequestedRangeNotSatisfiable || badRangeHeadRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /file 416 expected 0-byte body, got status=%d len=%d", badRangeHeadRec.Code, badRangeHeadRec.Body.Len())
+	}
+
+	// HEAD /file 400 and 404 error responses also emit 0-byte body
+	for _, tc := range []struct {
+		target string
+		want   int
+	}{
+		{"/api/v1/bilibili/downloads/no-such-id/file", http.StatusNotFound},
+		{"/api/v1/bilibili/downloads/" + singleID + "/file?asset=..%2Fevil", http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, tc.target, nil))
+		if rec.Code != tc.want || rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s expected HTTP %d & 0-byte body, got %d len=%d", tc.target, tc.want, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// Invalid ?delete_files=foo returns code:400 + data:[] without deleting task
+	badDelEnv := doJSONRequest(t, h, http.MethodDelete, "/api/v1/bilibili/downloads/"+singleID+"?delete_files=foo", nil)
+	if badDelEnv.Code != contract.CodeBadRequest || strings.TrimSpace(string(badDelEnv.Data)) != "[]" {
+		t.Fatalf("DELETE ?delete_files=foo expected code:400 data:[], got %+v", badDelEnv)
 	}
 
 	// POST /file returns 405 Method Not Allowed
@@ -614,14 +756,17 @@ func TestBilibiliDownloadAPIFullLifecycleAndFileServing(t *testing.T) {
 	pauseActive.Store(false)
 	close(pauseRelease)
 
-	resumeEnv := doJSONRequest(t, h, http.MethodPost, "/api/v1/bilibili/downloads/"+pauseID+"/resume",
-		[]byte(`{"cookie":"SESSDATA=resumed_cookie_123"}`))
-	if resumeEnv.Code != contract.CodeOK {
-		t.Fatalf("POST /{id}/resume failed: %+v", resumeEnv)
+	// Resume via X-Platform-Cookie header fallback (empty JSON body)
+	resHdrReq := httptest.NewRequest(http.MethodPost, "/api/v1/bilibili/downloads/"+pauseID+"/resume", nil)
+	resHdrReq.Header.Set("X-Platform-Cookie", "SESSDATA=resumed_cookie_123")
+	resHdrRec := httptest.NewRecorder()
+	h.ServeHTTP(resHdrRec, resHdrReq)
+	if resHdrRec.Code != http.StatusOK || !strings.Contains(resHdrRec.Body.String(), `"code":200`) {
+		t.Fatalf("POST /{id}/resume with X-Platform-Cookie failed: HTTP %d body=%s", resHdrRec.Code, resHdrRec.Body.String())
 	}
 	waitForServerDownloadStatus(t, dm, pauseID, bilibili.DownloadStatusCompleted, 5*time.Second)
 	if !resumeSawCookie.Load() {
-		t.Errorf("expected resumed task to forward refreshed cookie to api.bilibili.com")
+		t.Errorf("expected resumed task to forward X-Platform-Cookie header fallback to api.bilibili.com")
 	}
 
 	// 9. DELETE /api/v1/bilibili/downloads/{id} with ?delete_files=false vs default (true)
@@ -804,5 +949,156 @@ func TestBilibiliDownloadAutoWiringRateLimitAndEmptyBodyResume(t *testing.T) {
 	}
 	if err := srv.Close(); err != nil {
 		t.Fatalf("second srv.Close() returned error: %v", err)
+	}
+}
+
+func TestBilibiliDownloadDisabledModeAndBodySizeCaps(t *testing.T) {
+	// 1. Disabled mode (BilibiliDownloadDir == "" -> dm == nil) across all 6 download endpoints.
+	disabledSrv, err := New(Dependencies{
+		Config: Config{
+			RateLimitRPS:        0,
+			BilibiliDownloadDir: "",
+		},
+		Registry: NewDefaultRegistry(nil),
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New disabled downloads failed: %v", err)
+	}
+	defer func() { _ = disabledSrv.Close() }()
+	if disabledSrv.BilibiliDownloadManager() != nil {
+		t.Fatal("expected nil BilibiliDownloadManager when BilibiliDownloadDir is empty")
+	}
+	dh := disabledSrv.Handler()
+
+	// GET /config returns 200 with enabled:false, mux_mode:""
+	cfgEnv := doJSONRequest(t, dh, http.MethodGet, "/api/v1/bilibili/downloads/config", nil)
+	if cfgEnv.Code != contract.CodeOK {
+		t.Fatalf("disabled GET /config code = %d, want 200", cfgEnv.Code)
+	}
+	var cfgInfo bilibili.DownloadConfigInfo
+	if err := json.Unmarshal(cfgEnv.Data, &cfgInfo); err != nil {
+		t.Fatalf("unmarshal disabled config: %v", err)
+	}
+	if cfgInfo.Enabled || cfgInfo.MuxMode != "" {
+		t.Fatalf("expected enabled=false mux_mode=\"\", got %+v", cfgInfo)
+	}
+
+	// JSON endpoints return HTTP 200 + code:500 + data:[]
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodGet, "/api/v1/bilibili/downloads", nil},
+		{http.MethodPost, "/api/v1/bilibili/downloads", []byte(`{"url":"BV1xx411c7mD"}`)},
+		{http.MethodGet, "/api/v1/bilibili/downloads/bili_dl_1", nil},
+		{http.MethodDelete, "/api/v1/bilibili/downloads/bili_dl_1", nil},
+		{http.MethodPost, "/api/v1/bilibili/downloads/bili_dl_1/pause", nil},
+		{http.MethodPost, "/api/v1/bilibili/downloads/bili_dl_1/resume", nil},
+	} {
+		env := doJSONRequest(t, dh, tc.method, tc.path, tc.body)
+		if env.Code != contract.CodeInternalError || strings.TrimSpace(string(env.Data)) != "[]" {
+			t.Fatalf("disabled %s %s expected code=500 data=[], got code=%d data=%s", tc.method, tc.path, env.Code, string(env.Data))
+		}
+	}
+
+	// Binary /file endpoint returns HTTP 500 + ErrorResponse JSON on GET, and HTTP 500 + 0-byte body on HEAD.
+	fileGetRec := httptest.NewRecorder()
+	dh.ServeHTTP(fileGetRec, httptest.NewRequest(http.MethodGet, "/api/v1/bilibili/downloads/bili_dl_1/file", nil))
+	if fileGetRec.Code != http.StatusInternalServerError || !strings.Contains(fileGetRec.Body.String(), `"code":500`) || !strings.Contains(fileGetRec.Body.String(), `"data":[]`) {
+		t.Fatalf("disabled GET /file expected HTTP 500 + code:500 data:[], got %d %s", fileGetRec.Code, fileGetRec.Body.String())
+	}
+	fileHeadRec := httptest.NewRecorder()
+	dh.ServeHTTP(fileHeadRec, httptest.NewRequest(http.MethodHead, "/api/v1/bilibili/downloads/bili_dl_1/file", nil))
+	if fileHeadRec.Code != http.StatusInternalServerError || fileHeadRec.Body.Len() != 0 {
+		t.Fatalf("disabled HEAD /file expected HTTP 500 & 0-byte body, got %d len=%d", fileHeadRec.Code, fileHeadRec.Body.Len())
+	}
+
+	// 2. Oversized POST /downloads and POST /resume bodies enforced via MaxParseBodyBytes.
+	dlDir := t.TempDir()
+	cappedSrv, err := New(Dependencies{
+		Config: Config{
+			RateLimitRPS:        0,
+			MaxParseBodyBytes:   256,
+			BilibiliDownloadDir: dlDir,
+			FFmpegPath:          filepath.Join(dlDir, "no-ffmpeg"),
+		},
+		Registry: NewDefaultRegistry(nil),
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New cappedSrv failed: %v", err)
+	}
+	defer func() { _ = cappedSrv.Close() }()
+	ch := cappedSrv.Handler()
+
+	bigPayload := []byte(`{"url":"https://www.bilibili.com/video/BV1xx411c7mD","cookie":"` + strings.Repeat("x", 512) + `"}`)
+	for _, ep := range []string{
+		"/api/v1/bilibili/downloads",
+		"/api/v1/bilibili/downloads/bili_dl_oversize/resume",
+	} {
+		env := doJSONRequest(t, ch, http.MethodPost, ep, bigPayload)
+		if env.Code != contract.CodeBadRequest || !strings.Contains(env.Msg, "MAX_PARSE_BODY_BYTES") || strings.TrimSpace(string(env.Data)) != "[]" {
+			t.Fatalf("oversized POST %s expected code=400 MAX_PARSE_BODY_BYTES hint data:[], got %+v", ep, env)
+		}
+	}
+}
+
+func TestUnencodedOuterParamRecoveryPaginationAndBilibiliParams(t *testing.T) {
+	cases := []struct {
+		name       string
+		rawQuery   string
+		wantURL    string
+		wantParams map[string]string
+	}{
+		{
+			name:     "bilibili_favlist_unencoded_with_pn_ps_and_codec_pref",
+			rawQuery: "url=https://space.bilibili.com/9001/favlist?fid=123456&ftype=create&pn=2&ps=20&codec_pref=h265",
+			wantURL:  "https://space.bilibili.com/9001/favlist?fid=123456&ftype=create",
+			wantParams: map[string]string{
+				"pn":         "2",
+				"ps":         "20",
+				"codec_pref": "h265",
+			},
+		},
+		{
+			name:     "douyinhome_unencoded_with_max_cursor_and_cursor",
+			rawQuery: "url=https://www.douyin.com/user/MS4wLjABAAAA123?from_tab_name=main&is_search=0&max_cursor=1735660800000&count=18",
+			wantURL:  "https://www.douyin.com/user/MS4wLjABAAAA123?from_tab_name=main&is_search=0",
+			wantParams: map[string]string{
+				"max_cursor": "1735660800000",
+				"count":      "18",
+			},
+		},
+		{
+			name:     "bilibili_collection_unencoded_with_page_size_and_content_type",
+			rawQuery: "url=https://www.bilibili.com/cheese/play/ss999?query_from=0&search_id=abc&page_size=15&content_type=cheese&ep_id=888",
+			wantURL:  "https://www.bilibili.com/cheese/play/ss999?query_from=0&search_id=abc",
+			wantParams: map[string]string{
+				"page_size":    "15",
+				"content_type": "cheese",
+				"ep_id":        "888",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/parse", nil)
+			req.URL.RawQuery = tc.rawQuery
+			parsed, err := decodeParseRequest(req)
+			if err != nil {
+				t.Fatalf("decodeParseRequest(%q) failed: %v", tc.rawQuery, err)
+			}
+			if parsed.URL != tc.wantURL {
+				t.Fatalf("parsed.URL = %q, want %q", parsed.URL, tc.wantURL)
+			}
+			for k, wantV := range tc.wantParams {
+				if gotV := parsed.Param(k, ""); gotV != wantV {
+					t.Errorf("parsed.Param(%q) = %q, want %q", k, gotV, wantV)
+				}
+			}
+		})
 	}
 }

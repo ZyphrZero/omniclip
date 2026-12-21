@@ -307,23 +307,26 @@ func TestWBISingleFlightThrottleInvalidationAndExportedSignWBI(t *testing.T) {
 		t.Fatalf("SignWBIQuery must encode space as %%20: %q", qStr)
 	}
 
-	// 3. Failure throttle avoids hammering /nav within wbiFetchThrottle, and invalidateWBIMixinKey resets it.
-	p.invalidateWBIMixinKey()
+	// 3. Consecutive-failure backoff: 1st transient failure permits immediate retry; >=2 failures throttle within wbiFetchThrottle.
+	p.invalidateWBIMixinKey("")
 	failMode.Store(true)
 	if _, err := p.SignWBI(ctx, url.Values{"a": {"1"}}, ""); err == nil {
-		t.Fatal("expected SignWBI failure when /nav returns 500")
+		t.Fatal("expected SignWBI failure #1 when /nav returns 500")
 	}
-	hitsAfterFail := navHits.Load()
 	if _, err := p.SignWBI(ctx, url.Values{"a": {"1"}}, ""); err == nil {
-		t.Fatal("expected throttled SignWBI failure")
+		t.Fatal("expected SignWBI failure #2 when /nav returns 500")
 	}
-	if navHits.Load() != hitsAfterFail {
-		t.Fatalf("expected throttled second call to skip /nav, hits went %d -> %d", hitsAfterFail, navHits.Load())
+	hitsAfterTwoFails := navHits.Load()
+	if _, err := p.SignWBI(ctx, url.Values{"a": {"1"}}, ""); err == nil {
+		t.Fatal("expected throttled SignWBI failure after >=2 consecutive failures")
+	}
+	if navHits.Load() != hitsAfterTwoFails {
+		t.Fatalf("expected throttled third call to skip /nav, hits went %d -> %d", hitsAfterTwoFails, navHits.Load())
 	}
 
 	// After invalidating & restoring /nav, recovery succeeds.
 	failMode.Store(false)
-	p.invalidateWBIMixinKey()
+	p.invalidateWBIMixinKey("")
 	if signed, err := p.SignWBI(ctx, url.Values{"a": {"1"}}, ""); err != nil || signed.Get("w_rid") == "" {
 		t.Fatalf("expected recovery after invalidateWBIMixinKey, got signed=%v err=%v", signed, err)
 	}
@@ -667,5 +670,388 @@ func TestQNToLabelAndResolveTargetQNRoundTrip(t *testing.T) {
 	}
 	if qn, exp := resolveTargetQNWithExplicit(&registry.ParseRequest{}, false); qn != 80 || exp {
 		t.Fatalf("default guest QN = (%d, %v), want (80, false)", qn, exp)
+	}
+}
+
+func TestWBISingleFlightCallerCancelAndTransientRetry(t *testing.T) {
+	var (
+		navHits  atomic.Int32
+		failOnce atomic.Bool
+	)
+	gate := make(chan struct{})
+	navEntered := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) != "api.bilibili.com" || r.URL.Path != "/x/web-interface/nav" {
+			http.NotFound(w, r)
+			return
+		}
+		hit := navHits.Add(1)
+		if hit == 1 {
+			select {
+			case navEntered <- struct{}{}:
+			default:
+			}
+			<-gate
+		}
+		if failOnce.Swap(false) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": -101, // Even unauthenticated code=-101 includes wbi_img
+			"data": map[string]any{
+				"isLogin": false,
+				"wbi_img": map[string]any{
+					"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+					"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+
+	// 1. Caller A cancels while /nav is in flight; waiting Caller B must STILL succeed from the single-flight fetch.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB, cancelB := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelB()
+
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+	go func() {
+		_, err := p.SignWBI(ctxA, url.Values{"foo": {"1"}}, "")
+		errA <- err
+	}()
+	<-navEntered
+
+	go func() {
+		signed, err := p.SignWBI(ctxB, url.Values{"foo": {"2"}}, "")
+		if err == nil && signed.Get("w_rid") == "" {
+			err = errors.New("missing w_rid for Caller B")
+		}
+		errB <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Cancel Caller A before /nav responds.
+	cancelA()
+	if eA := <-errA; eA == nil {
+		t.Fatal("expected canceled Caller A to fail immediately")
+	}
+
+	// Unblock /nav -> Caller B must succeed with navHits == 1.
+	close(gate)
+	if eB := <-errB; eB != nil {
+		t.Fatalf("Caller B failed after Caller A canceled: %v", eB)
+	}
+	if navHits.Load() != 1 {
+		t.Fatalf("expected single-flight navHits=1, got %d", navHits.Load())
+	}
+
+	// 2. Single transient failure must NOT trigger a 30s server-wide WBI blackout.
+	p.invalidateWBIMixinKey("")
+	failOnce.Store(true)
+	if _, err := p.SignWBI(context.Background(), url.Values{"x": {"1"}}, ""); err == nil {
+		t.Fatal("expected transient /nav failure to return error")
+	}
+	// Immediate next call succeeds without waiting 30s!
+	signed, err := p.SignWBI(context.Background(), url.Values{"x": {"2"}}, "")
+	if err != nil || signed.Get("w_rid") == "" {
+		t.Fatalf("expected immediate recovery after single transient /nav failure, got signed=%v err=%v", signed, err)
+	}
+}
+
+func TestWBIPlayURL403InvalidationRetryAndStaleKeyGuard(t *testing.T) {
+	const (
+		imgKey1 = "7cd084941338484aae1ad9425b84077c"
+		subKey1 = "4932caff0ff746eab6f01bf08b70ac45"
+		imgKey2 = "653657f524a547ac981ded72ea172057"
+		subKey2 = "6e4909c702f846728e64f6007736a338"
+	)
+	mixin2 := deriveWBIMixinKey(imgKey2, subKey2)
+
+	var (
+		navRound    atomic.Int32
+		wbiAttempts atomic.Int32
+		legacyHits  atomic.Int32
+		playQNs     []string
+		playMu      sync.Mutex
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) != "api.bilibili.com" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Path {
+		case "/x/web-interface/nav":
+			n := navRound.Add(1)
+			img, sub := imgKey1, subKey1
+			if n >= 2 {
+				img, sub = imgKey2, subKey2
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"wbi_img": map[string]any{
+						"img_url": "https://i0.hdslb.com/bfs/wbi/" + img + ".png",
+						"sub_url": "https://i0.hdslb.com/bfs/wbi/" + sub + ".png",
+					},
+				},
+			})
+
+		case "/x/web-interface/view":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"bvid":  "BV17x411w7KC",
+					"aid":   170001,
+					"title": "WBI 403 刷新重试与 Parse 画质补全",
+					"pages": []map[string]any{{"cid": 7701, "page": 1, "part": "P1", "duration": 60}},
+				},
+			})
+
+		case "/x/player/wbi/playurl":
+			att := wbiAttempts.Add(1)
+			qn := r.URL.Query().Get("qn")
+			playMu.Lock()
+			playQNs = append(playQNs, qn)
+			playMu.Unlock()
+
+			if att == 1 {
+				// Simulate expired WBI mixin key (-403).
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": -403, "message": "访问权限不足"})
+				return
+			}
+			// Verify retry uses refreshed key2 by checking w_rid matches mixin2!
+			qCopy := r.URL.Query()
+			gotWRid := qCopy.Get("w_rid")
+			wts, _ := strconv.ParseInt(qCopy.Get("wts"), 10, 64)
+			qCopy.Del("w_rid")
+			qCopy.Del("wts")
+			expectedValues, _ := signWBIValues(qCopy, mixin2, time.Unix(wts, 0))
+			if gotWRid != expectedValues.Get("w_rid") {
+				t.Errorf("retry w_rid=%q did not use refreshed mixin2 (want %q)", gotWRid, expectedValues.Get("w_rid"))
+			}
+
+			if qn == "64" {
+				// Supplement response for qn=64
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"quality": 64,
+						"dash": map[string]any{
+							"duration": 60,
+							"video": []map[string]any{
+								{"id": 64, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/supp_720.m4s", "bandwidth": 900000, "codecid": 7, "width": 1280, "height": 720},
+							},
+						},
+					},
+				})
+				return
+			}
+
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality": 120,
+					"support_formats": []map[string]any{
+						{"quality": 120, "new_description": "4K 超清", "codecs": []string{"avc1"}},
+						{"quality": 80, "new_description": "1080P 高清", "codecs": []string{"avc1"}},
+						{"quality": 64, "new_description": "720P 高清", "codecs": []string{"avc1"}},
+					},
+					"dash": map[string]any{
+						"duration": 60,
+						"video": []map[string]any{
+							{"id": 120, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/4k.m4s", "bandwidth": 5000000, "codecid": 7, "width": 3840, "height": 2160},
+							{"id": 80, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/1080.m4s", "bandwidth": 2000000, "codecid": 7, "width": 1920, "height": 1080},
+						},
+						"audio": []map[string]any{
+							{"id": 30280, "baseUrl": "https://upos-sz-mirrorhw.bilivideo.com/a192.m4s", "bandwidth": 192000, "codecs": "mp4a.40.2"},
+						},
+					},
+				},
+			})
+
+		case "/x/player/playurl":
+			legacyHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality":        64,
+					"format":         "mp4720",
+					"accept_quality": []int{120, 112, 80, 64},
+					"durl":           []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/prog720.mp4", "length": 60000, "size": 4096}},
+				},
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	ctx := context.Background()
+
+	// 1. Parse() with SESSDATA + explicit Quality="720p" (qn=64):
+	//    - Attempt 1 hits -403 with key1 -> invalidates key1 -> refreshes key2 -> retries qn=127
+	//    - Sees 120 unlocked & 64 advertised-but-omitted -> supplements qn=64
+	//    - Selects 720p AND keeps is_vip_required=false!
+	res, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:     "https://www.bilibili.com/video/BV17x411w7KC",
+		Cookie:  "SESSDATA=vip_user",
+		Quality: "720p",
+	})
+	if err != nil {
+		t.Fatalf("Parse with -403 retry + qn=64 supplement failed: %v", err)
+	}
+	if legacyHits.Load() != 0 || navRound.Load() != 2 {
+		t.Fatalf("expected 0 legacy fallback + 2 nav fetches, got legacy=%d nav=%d", legacyHits.Load(), navRound.Load())
+	}
+	playMu.Lock()
+	gotQNs := slices.Clone(playQNs)
+	playMu.Unlock()
+	if !slices.Equal(gotQNs, []string{"127", "127", "64"}) {
+		t.Fatalf("expected wbi/playurl QNs [127 (-403), 127 (retry), 64 (supplement)], got %v", gotQNs)
+	}
+	if res.Media.Quality != "720p" || res.Media.URL != "https://upos-sz-mirrorhw.bilivideo.com/supp_720.m4s" {
+		t.Fatalf("expected supplemented 720p DASH stream, got quality=%q url=%q", res.Media.Quality, res.Media.URL)
+	}
+	if isVIP, _ := res.Media.Extra["is_vip_required"].(bool); isVIP {
+		t.Fatalf("expected is_vip_required=false when VIP user explicitly requests qn=64, got true")
+	}
+
+	// 2. Stale invalidateWBIMixinKey(oldKey) must NOT wipe the already-refreshed mixin2!
+	p.invalidateWBIMixinKey(deriveWBIMixinKey(imgKey1, subKey1))
+	p.wbiMu.Lock()
+	curKey := p.wbiMixinKey
+	p.wbiMu.Unlock()
+	if curKey != mixin2 {
+		t.Fatalf("stale invalidateWBIMixinKey clobbered current key: got %q, want %q", curKey, mixin2)
+	}
+
+	// 3. Authenticated progressive format=mp4 (`pd.Dash == nil`) must NOT falsely report is_vip_required=true.
+	resProg, err := p.Parse(ctx, &registry.ParseRequest{
+		URL:    "https://www.bilibili.com/video/BV17x411w7KC",
+		Cookie: "SESSDATA=vip_user",
+		Params: map[string]string{"stream_mode": "progressive"},
+	})
+	if err != nil {
+		t.Fatalf("Parse progressive with SESSDATA failed: %v", err)
+	}
+	if resProg.Media.Extra["stream_mode"] != "progressive" {
+		t.Fatalf("expected stream_mode=progressive, got %v", resProg.Media.Extra["stream_mode"])
+	}
+	if isVIP, _ := resProg.Media.Extra["is_vip_required"].(bool); isVIP {
+		t.Fatalf("authenticated progressive mp4 must not falsely set is_vip_required=true")
+	}
+}
+
+func TestCredentialGatingAndSPISingleFlightCache(t *testing.T) {
+	var (
+		evilCookieSeen atomic.Bool
+		evilCSRFSeen   atomic.Bool
+		spiHits        atomic.Int32
+		badSPI         atomic.Bool
+	)
+	spiGate := make(chan struct{})
+	spiEntered := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost == "evil.example.com" {
+			if r.Header.Get("Cookie") != "" {
+				evilCookieSeen.Store(true)
+			}
+			if r.URL.Query().Get("csrf") != "" {
+				evilCSRFSeen.Store(true)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"ticket": "eyJ0eXAiOiJKV1QifQ.tok.sig",
+					"wbi_img": map[string]any{
+						"img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+						"sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+					},
+				},
+			})
+			return
+		}
+		if origHost == "api.bilibili.com" && r.URL.Path == "/x/frontend/finger/spi" {
+			n := spiHits.Add(1)
+			if n == 1 && !badSPI.Load() {
+				select {
+				case spiEntered <- struct{}{}:
+				default:
+				}
+				<-spiGate
+			}
+			if badSPI.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{"b_3": "bad;injected=1", "b_4": "bad,comma"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{"b_3": "CACHED-B3-INFOC", "b_4": "bad\"quote"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	// 1. Untrusted APIBaseURL must NEVER receive Cookie header or csrf query param in SignWBI / SignWBIQuery / EnsureBiliTicket.
+	pEvil := NewWithBaseURL(httpxtest.NewHostRewriteClient(srv), "https://evil.example.com")
+	_, _ = pEvil.SignWBI(context.Background(), url.Values{"a": {"1"}}, "SESSDATA=secret; bili_jct=csrf_secret")
+	_, _ = pEvil.SignWBIQuery(context.Background(), url.Values{"a": {"1"}}, "SESSDATA=secret; bili_jct=csrf_secret")
+	_ = pEvil.EnsureBiliTicket(context.Background(), "SESSDATA=secret; bili_jct=csrf_secret")
+	if evilCookieSeen.Load() || evilCSRFSeen.Load() {
+		t.Fatalf("credentials leaked to untrusted APIBaseURL: cookie=%v csrf=%v", evilCookieSeen.Load(), evilCSRFSeen.Load())
+	}
+
+	// 2. Malformed upstream /finger/spi b_3 token must be rejected by isValidBiliCookieToken.
+	pBadSPI := New(httpxtest.NewHostRewriteClient(srv))
+	badSPI.Store(true)
+	if got := pBadSPI.fetchRealBuvidCookie(context.Background(), ""); got != "" {
+		t.Fatalf("expected malformed spi b_3 to be rejected, got %q", got)
+	}
+	badSPI.Store(false)
+	spiHits.Store(0)
+
+	// 3. Concurrent /finger/spi calls coalesce into 1 request, drop invalid b_4 while keeping valid b_3, and cache for TTL.
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	const callers = 6
+	var wg sync.WaitGroup
+	results := make([]string, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = p.fetchRealBuvidCookie(context.Background(), "buvid3=OLD")
+		}(i)
+	}
+	<-spiEntered
+	time.Sleep(15 * time.Millisecond)
+	close(spiGate)
+	wg.Wait()
+
+	for i, got := range results {
+		if got != "buvid3=CACHED-B3-INFOC" {
+			t.Fatalf("caller %d fetchRealBuvidCookie = %q, want buvid3=CACHED-B3-INFOC (invalid b_4 dropped)", i, got)
+		}
+	}
+	// Subsequent call hits TTL cache with 0 extra network hits.
+	if got := p.fetchRealBuvidCookie(context.Background(), ""); got != "buvid3=CACHED-B3-INFOC" {
+		t.Fatalf("cached fetchRealBuvidCookie = %q", got)
+	}
+	if spiHits.Load() != 1 {
+		t.Fatalf("expected 1 coalesced + cached /finger/spi call, got %d", spiHits.Load())
 	}
 }

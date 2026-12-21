@@ -7,13 +7,103 @@ import {
   downloadBlobFile,
   formatCount,
   getPlatformLabel,
+  loadBiliDownloadPrefs,
   showToast,
 } from "./platforms.js";
-import { renderMediaResultCard, triggerStaggeredDownloads } from "./media-renderer.js";
+import { disposeMediaWithin, renderMediaResultCard, triggerStaggeredDownloads } from "./media-renderer.js";
+import { isBilibiliDownloadEnabled, submitDownloadTask } from "./bilibili-downloads.js";
 
 const BATCH_CHUNK_SIZE = 10;
 const DOWNLOAD_STAGGER_MS = 280;
 const DOWNLOAD_CONFIRM_THRESHOLD = 40;
+const TRANSPARENT_PIXEL = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+const BILI_DISABLED_TITLE = "服务端已禁用本地高速下载（BILIBILI_DOWNLOAD_DIR 未开启），请使用「直接下载」流式代理";
+const BILI_ENABLED_TITLE = "按当前高速下载偏好加入服务端多线程队列";
+
+function attachImageFallback(imgEl, containerEl = null) {
+  if (!imgEl) return;
+  imgEl.addEventListener(
+    "error",
+    () => {
+      if (imgEl.dataset.fallbackApplied === "1") return;
+      imgEl.dataset.fallbackApplied = "1";
+      imgEl.removeAttribute("srcset");
+      imgEl.alt = "";
+      imgEl.src = TRANSPARENT_PIXEL;
+      imgEl.classList.add("img-fallback-placeholder");
+      if (containerEl) {
+        containerEl.classList.add("has-img-fallback");
+      }
+    },
+    { once: true }
+  );
+}
+
+function isSuccessfulBilibiliBatchItem(item) {
+  if (!item || item.code !== 200 || !item.data || Array.isArray(item.data)) {
+    return false;
+  }
+  const extra = item.data.extra && typeof item.data.extra === "object" ? item.data.extra : {};
+  return item.platform === "bilibili" || Boolean(extra.bvid || Array.isArray(extra.dash_audio));
+}
+
+function resolveBilibiliBatchTargetUrl(item) {
+  if (!item) return "";
+  const inputUrl = String(item.input_url || "").trim();
+  if (inputUrl) return inputUrl;
+  const media = item.data && typeof item.data === "object" ? item.data : {};
+  const extra = media.extra && typeof media.extra === "object" ? media.extra : {};
+  if (typeof extra.webpage_url === "string" && extra.webpage_url.trim()) return extra.webpage_url.trim();
+  if (typeof extra.bvid === "string" && extra.bvid.trim()) return extra.bvid.trim();
+  if (extra.ep_id) return `ep${extra.ep_id}`;
+  return "";
+}
+
+function buildBilibiliQueuePayloadFromPrefs(urlsOrSingleUrl) {
+  const prefs = (typeof loadBiliDownloadPrefs === "function" && loadBiliDownloadPrefs()) || {};
+  const extras = prefs.extras && typeof prefs.extras === "object" ? prefs.extras : {};
+  const payload = {
+    mode: prefs.mode || "video_audio",
+    container: prefs.container || "mp4",
+    audio_format: prefs.audio_format || "original",
+    cdn_mirror_fallback: prefs.cdn_mirror_fallback !== false,
+    extras: {
+      cover: Boolean(extras.cover),
+      embed_cover: Boolean(extras.embed_cover),
+      subtitles: Boolean(extras.subtitles),
+      subtitle_format: extras.subtitle_format || "srt",
+      danmaku: Boolean(extras.danmaku),
+      danmaku_format: extras.danmaku_format || "xml",
+      chapters: Boolean(extras.chapters),
+      metadata: Boolean(extras.metadata),
+      metadata_format: extras.metadata_format || "nfo",
+    },
+  };
+
+  const threads = Number(prefs.threads);
+  if (Number.isFinite(threads) && threads >= 1) {
+    payload.threads = Math.floor(threads);
+  }
+  const speedLimit = Number(prefs.speed_limit_kb);
+  if (Number.isFinite(speedLimit) && speedLimit > 0) {
+    payload.speed_limit_kb = Math.floor(speedLimit);
+  }
+  const tmpl = typeof prefs.filename_template === "string" ? prefs.filename_template.trim() : "";
+  if (tmpl) {
+    payload.filename_template = tmpl;
+  }
+
+  if (Array.isArray(urlsOrSingleUrl)) {
+    if (urlsOrSingleUrl.length === 1) {
+      payload.url = urlsOrSingleUrl[0];
+    } else {
+      payload.urls = urlsOrSingleUrl;
+    }
+  } else {
+    payload.url = String(urlsOrSingleUrl || "").trim();
+  }
+  return payload;
+}
 
 function collectDirectUrlsFromMedia(media) {
   if (!media || typeof media !== "object") return [];
@@ -53,6 +143,102 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
   let latestBatchResults = [];
   let extractedSelectionUrls = null; // null = not pre-extracted; array = selected URLs from extract preview
 
+  // Ensure #detailModal always disposes active <video>/<audio> streams whenever closed
+  const detailModal = document.getElementById("detailModal");
+  const detailModalBody = document.getElementById("detailModalBody");
+  if (detailModal && detailModalBody) {
+    const modalObserver = new MutationObserver(() => {
+      if (detailModal.hidden) {
+        disposeMediaWithin(detailModalBody);
+      }
+    });
+    modalObserver.observe(detailModal, { attributes: true, attributeFilter: ["hidden"] });
+  }
+
+  // Dynamic bulk Bilibili high-speed download button in Batch Results toolbar
+  const resultsToolbarRight =
+    btnCopyBatchLinks?.parentElement ||
+    btnExportBatchJSON?.parentElement ||
+    batchHeaderSummary?.closest(".results-toolbar")?.querySelector(".results-toolbar-right") ||
+    null;
+  const btnEnqueueBatchBili = document.createElement("button");
+  btnEnqueueBatchBili.type = "button";
+  btnEnqueueBatchBili.id = "btnEnqueueBatchBili";
+  btnEnqueueBatchBili.className = "btn btn-sm batch-bili-queue-btn";
+  btnEnqueueBatchBili.hidden = true;
+  if (resultsToolbarRight) {
+    resultsToolbarRight.insertBefore(btnEnqueueBatchBili, resultsToolbarRight.firstChild);
+  }
+
+  function applyBiliQueueButtonState(btn, enabledTooltip = BILI_ENABLED_TITLE) {
+    if (!btn) return;
+    const enabled = typeof isBilibiliDownloadEnabled === "function" ? isBilibiliDownloadEnabled() : true;
+    const busy = btn.dataset.submitting === "1";
+    btn.disabled = !enabled || busy;
+    btn.title = enabled ? enabledTooltip : BILI_DISABLED_TITLE;
+  }
+
+  function collectSuccessfulBilibiliBatchUrls() {
+    const seen = new Set();
+    const urls = [];
+    for (const item of latestBatchResults) {
+      if (!isSuccessfulBilibiliBatchItem(item)) continue;
+      const targetUrl = resolveBilibiliBatchTargetUrl(item);
+      if (targetUrl && !seen.has(targetUrl)) {
+        seen.add(targetUrl);
+        urls.push(targetUrl);
+      }
+    }
+    return urls;
+  }
+
+  function syncBatchBiliToolbarButton() {
+    const biliUrls = collectSuccessfulBilibiliBatchUrls();
+    if (biliUrls.length === 0) {
+      btnEnqueueBatchBili.hidden = true;
+      return;
+    }
+    btnEnqueueBatchBili.hidden = false;
+    if (btnEnqueueBatchBili.dataset.submitting !== "1") {
+      btnEnqueueBatchBili.textContent = `⚡ 批量转入 B 站高速下载 (${biliUrls.length})`;
+    }
+    applyBiliQueueButtonState(
+      btnEnqueueBatchBili,
+      `一键将当前 ${biliUrls.length} 条解析成功的 B 站作品加入高速下载队列`
+    );
+  }
+
+  function syncAllBiliQueueButtons() {
+    batchResultArea?.querySelectorAll(".batch-bili-queue-btn").forEach((btn) => {
+      applyBiliQueueButtonState(btn);
+    });
+    syncBatchBiliToolbarButton();
+  }
+
+  window.addEventListener("bili:dl-config", syncAllBiliQueueButtons);
+
+  btnEnqueueBatchBili.addEventListener("click", async () => {
+    if (typeof isBilibiliDownloadEnabled === "function" && !isBilibiliDownloadEnabled()) {
+      showToast(BILI_DISABLED_TITLE, "error");
+      return;
+    }
+    const biliUrls = collectSuccessfulBilibiliBatchUrls();
+    if (!biliUrls.length) {
+      showToast("当前没有可入队的成功 B 站解析结果", "info");
+      return;
+    }
+    btnEnqueueBatchBili.dataset.submitting = "1";
+    btnEnqueueBatchBili.disabled = true;
+    btnEnqueueBatchBili.textContent = `⚡ 正在入队 (${biliUrls.length})...`;
+    try {
+      const payload = buildBilibiliQueuePayloadFromPrefs(biliUrls);
+      await submitDownloadTask(payload, { navigateToTab: false });
+    } finally {
+      delete btnEnqueueBatchBili.dataset.submitting;
+      syncBatchBiliToolbarButton();
+    }
+  });
+
   btnPasteBatch?.addEventListener("click", async () => {
     try {
       const clip = await navigator.clipboard.readText();
@@ -77,11 +263,21 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
     if (batchHeaderSummary) batchHeaderSummary.hidden = true;
     if (btnExportBatchJSON) btnExportBatchJSON.hidden = true;
     if (btnCopyBatchLinks) btnCopyBatchLinks.hidden = true;
+    btnEnqueueBatchBili.hidden = true;
     if (batchProgressWrap) batchProgressWrap.hidden = true;
   });
 
   batchInput?.addEventListener("input", () => {
     extractedSelectionUrls = null;
+  });
+
+  batchInput?.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (!btnSubmitBatch?.disabled) {
+        executeBatchParse();
+      }
+    }
   });
 
   btnExtractOnly?.addEventListener("click", async () => {
@@ -181,16 +377,17 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
     batchExtractArea.appendChild(card);
   }
 
-  btnSubmitBatch?.addEventListener("click", async () => {
+  async function executeBatchParse() {
     const rawText = (batchInput?.value || "").trim();
     if (!rawText && (!extractedSelectionUrls || extractedSelectionUrls.length === 0)) {
       showToast("请先输入或粘贴需要批量解析的分享链接文本", "error");
       return;
     }
 
-    btnSubmitBatch.disabled = true;
+    if (btnSubmitBatch) btnSubmitBatch.disabled = true;
     batchResultArea.replaceChildren();
     latestBatchResults = [];
+    btnEnqueueBatchBili.hidden = true;
 
     try {
       let targetUrls = extractedSelectionUrls;
@@ -242,6 +439,7 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
           latestBatchResults.push(item);
           batchResultArea.appendChild(renderBatchResultRow(item));
         }
+        syncBatchBiliToolbarButton();
         completed += chunk.length;
         updateProgress(completed);
       }
@@ -260,12 +458,15 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
         btnExportBatchJSON.hidden = false;
         btnCopyBatchLinks.hidden = okCount === 0;
       }
+      syncBatchBiliToolbarButton();
     } catch (err) {
       showToast(err.message || "批量解析异常", "error");
     } finally {
-      btnSubmitBatch.disabled = false;
+      if (btnSubmitBatch) btnSubmitBatch.disabled = false;
     }
-  });
+  }
+
+  btnSubmitBatch?.addEventListener("click", executeBatchParse);
 
   function renderBatchResultRow(item) {
     const row = document.createElement("div");
@@ -283,6 +484,7 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
       thumb.className = "batch-thumb";
       thumb.loading = "lazy";
       thumb.alt = "";
+      attachImageFallback(thumb);
       thumb.src = buildProxyUrl(media.cover || media.images[0], {
         platform: item.platform,
         mediaType: "image",
@@ -315,11 +517,39 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
     right.appendChild(statusBadge);
 
     if (isOk) {
+      const extra = media.extra && typeof media.extra === "object" ? media.extra : {};
+      const isBili = isSuccessfulBilibiliBatchItem(item);
+      const biliTargetUrl = isBili ? resolveBilibiliBatchTargetUrl(item) : "";
+
+      if (isBili && biliTargetUrl) {
+        const biliQueueBtn = document.createElement("button");
+        biliQueueBtn.type = "button";
+        biliQueueBtn.className = "btn btn-xs batch-bili-queue-btn";
+        biliQueueBtn.textContent = "⚡ 高速下载";
+        applyBiliQueueButtonState(biliQueueBtn);
+        biliQueueBtn.addEventListener("click", async () => {
+          if (typeof isBilibiliDownloadEnabled === "function" && !isBilibiliDownloadEnabled()) {
+            showToast(BILI_DISABLED_TITLE, "error");
+            return;
+          }
+          biliQueueBtn.dataset.submitting = "1";
+          biliQueueBtn.disabled = true;
+          biliQueueBtn.textContent = "⚡ 入队中...";
+          try {
+            const payload = buildBilibiliQueuePayloadFromPrefs(biliTargetUrl);
+            await submitDownloadTask(payload, { navigateToTab: false });
+          } finally {
+            delete biliQueueBtn.dataset.submitting;
+            biliQueueBtn.textContent = "⚡ 高速下载";
+            applyBiliQueueButtonState(biliQueueBtn);
+          }
+        });
+        right.appendChild(biliQueueBtn);
+      }
+
       if (isSafeHttpUrl(media.url)) {
         const dlBtn = document.createElement("a");
         dlBtn.className = "btn btn-subtle btn-xs";
-        const extra = media.extra && typeof media.extra === "object" ? media.extra : {};
-        const isBili = item.platform === "bilibili" || Boolean(extra.bvid || Array.isArray(extra.dash_audio));
         const dashAudioUrl =
           extra.stream_mode === "dash" || (isBili && Array.isArray(extra.dash_audio) && extra.dash_audio.length > 0)
             ? Array.isArray(extra.dash_audio) && isSafeHttpUrl(extra.dash_audio[0]?.url)
@@ -614,8 +844,11 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
       const img = document.createElement("img");
       img.loading = "lazy";
       img.alt = work.title || "";
+      attachImageFallback(img, coverWrap);
       img.src = buildProxyUrl(coverSrc, { platform: "douyin", mediaType: "image" });
       coverWrap.appendChild(img);
+    } else {
+      coverWrap.classList.add("img-fallback-placeholder");
     }
 
     const typeTag = document.createElement("span");
@@ -831,6 +1064,7 @@ export function openDetailModalWithMedia(media, options = {}) {
   const titleEl = document.getElementById("detailModalTitle");
   if (!modal || !body) return;
 
+  disposeMediaWithin(body);
   if (titleEl) {
     titleEl.textContent = media?.title ? media.title.slice(0, 48) : "作品详情与无水印下载";
   }

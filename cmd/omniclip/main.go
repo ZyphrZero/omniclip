@@ -19,12 +19,21 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(ctx context.Context) error {
+	return runServer(ctx, nil)
+}
+
+func runServer(ctx context.Context, onListen func(addr string)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	logger := buildLogger()
 	slog.SetDefault(logger)
 
@@ -59,48 +68,59 @@ func run() error {
 		}
 	}()
 
+	listenAddr := strings.TrimSpace(cfg.Addr)
+	if listenAddr == "" {
+		listenAddr = ":8080"
+	}
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		logger.Error("failed to bind listen address", slog.String("addr", listenAddr), slog.Any("error", err))
+		return err
+	}
+	actualAddr := ln.Addr().String()
+
 	reqCtx, cancelReqs := context.WithCancel(context.Background())
 	defer cancelReqs()
 
 	httpServer := &http.Server{
-		Addr:              cfg.Addr,
+		Addr:              actualAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return reqCtx },
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	var biliMuxMode string
+	if dm := srv.BilibiliDownloadManager(); dm != nil {
+		biliMuxMode = dm.ConfigInfo().MuxMode
+	}
+	logger.Info("OmniClip server listening",
+		slog.String("addr", actualAddr),
+		slog.Int("platforms", len(reg.List())),
+		slog.Bool("api_key_enabled", cfg.APIKey != ""),
+		slog.Float64("rate_limit_rps", cfg.RateLimitRPS),
+		slog.String("bilibili_download_dir", cfg.BilibiliDownloadDir),
+		slog.String("bilibili_mux_mode", biliMuxMode),
+	)
+	if onListen != nil {
+		onListen(actualAddr)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		var biliMuxMode string
-		if dm := srv.BilibiliDownloadManager(); dm != nil {
-			biliMuxMode = dm.ConfigInfo().MuxMode
-		}
-		logger.Info("OmniClip server listening",
-			slog.String("addr", cfg.Addr),
-			slog.Int("platforms", len(reg.List())),
-			slog.Bool("api_key_enabled", cfg.APIKey != ""),
-			slog.Float64("rate_limit_rps", cfg.RateLimitRPS),
-			slog.String("bilibili_download_dir", cfg.BilibiliDownloadDir),
-			slog.String("bilibili_mux_mode", biliMuxMode),
-		)
-		if listenErr := httpServer.ListenAndServe(); listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
-			errCh <- listenErr
+		if serveErr := httpServer.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
 		close(errCh)
 	}()
 
 	select {
-	case listenErr := <-errCh:
-		if listenErr != nil {
-			logger.Error("http server terminated with error", slog.Any("error", listenErr))
-			return listenErr
+	case serveErr := <-errCh:
+		if serveErr != nil {
+			logger.Error("http server terminated with error", slog.Any("error", serveErr))
+			return serveErr
 		}
 	case <-ctx.Done():
-		stop()
 		logger.Info("shutdown signal received, cancelling in-flight requests and draining...")
 		cancelReqs()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

@@ -72,8 +72,8 @@ type Config struct {
 	Transport http.RoundTripper
 	// MaxRedirects sets the maximum 3xx redirect hops followed manually (default 10).
 	MaxRedirects int
-	// StreamTimeout sets the fallback transfer timeout budget (default 5m). When set to a duration
-	// shorter than IdleTimeout without an explicit IdleTimeout, IdleTimeout clamps to StreamTimeout.
+	// StreamTimeout sets the overall transfer deadline per proxy request (default 5m, matching PROXY_TIMEOUT_SEC).
+	// When set to a duration shorter than IdleTimeout without an explicit IdleTimeout, IdleTimeout clamps to StreamTimeout.
 	StreamTimeout time.Duration
 	// IdleTimeout bounds maximum inactivity between upstream data reads (default 30s).
 	// Each received header or body chunk resets the idle timer so multi-GB streams are never
@@ -172,13 +172,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
-		writeProxyError(w, http.StatusMethodNotAllowed, contract.CodeBadRequest, "仅支持 GET、HEAD 或 POST 请求")
+		w.Header().Set("Allow", "GET, HEAD, POST, OPTIONS")
+		writeProxyError(w, r, http.StatusMethodNotAllowed, contract.CodeBadRequest, "仅支持 GET、HEAD 或 POST 请求")
 		return
 	}
 
 	params, err := extractProxyParams(r)
 	if err != nil {
-		writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "请求参数解析失败")
+		writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, "请求参数解析失败")
 		return
 	}
 
@@ -189,13 +190,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		isBase64Param = true
 	}
 	if rawInput == "" {
-		writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "参数 url 或 proxyurl 不能为空")
+		writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, "参数 url 或 proxyurl 不能为空")
 		return
 	}
 
 	targetURL, ok := DecodeTargetURL(rawInput, isBase64Param)
 	if !ok {
-		writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "URL 解码失败或格式无效")
+		writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, "URL 解码失败或格式无效")
 		return
 	}
 
@@ -207,7 +208,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ssrf.ErrDisallowedHost) {
 			msg = "目标域名不在允许代理的白名单内"
 		}
-		writeProxyError(w, status, code, msg)
+		writeProxyError(w, r, status, code, msg)
 		return
 	}
 
@@ -226,7 +227,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if rawAudioInput != "" {
 		audioTargetURL, ok := DecodeTargetURL(rawAudioInput, audioIsBase64)
 		if !ok {
-			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "音频 URL 解码失败或格式无效")
+			writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, "音频 URL 解码失败或格式无效")
 			return
 		}
 		parsedAudio, err := h.guard.ValidateURL(audioTargetURL)
@@ -237,7 +238,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, ssrf.ErrDisallowedHost) {
 				msg = "音频目标域名不在允许代理的白名单内"
 			}
-			writeProxyError(w, status, code, msg)
+			writeProxyError(w, r, status, code, msg)
 			return
 		}
 		audioPreset := ResolvePreset(params["type"], parsedAudio.Hostname())
@@ -245,7 +246,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, wd := startIdleWatchdog(r.Context(), h.idleTimeout)
+	baseCtx := r.Context()
+	if h.streamTimeout > 0 {
+		var cancelStream context.CancelFunc
+		baseCtx, cancelStream = context.WithTimeout(baseCtx, h.streamTimeout)
+		defer cancelStream()
+	}
+	ctx, wd := startIdleWatchdog(baseCtx, h.idleTimeout)
 	defer wd.Stop()
 
 	upstreamMethod := http.MethodGet
@@ -256,18 +263,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, finalURL, err := h.fetchWithManualRedirects(ctx, wd, upstreamMethod, parsedTarget.String(), preset, mediaHint, r.Header)
 	if err != nil {
 		if errors.Is(err, ssrf.ErrBlockedIP) || errors.Is(err, ssrf.ErrDisallowedPort) || errors.Is(err, ssrf.ErrDisallowedScheme) || errors.Is(err, ssrf.ErrInvalidURL) {
-			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "重定向目标不允许代理：仅支持公网 80/443 http/https 地址")
+			writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, "重定向目标不允许代理：仅支持公网 80/443 http/https 地址")
 			return
 		}
 		if errors.Is(err, ssrf.ErrDisallowedHost) {
-			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, "重定向目标域名不在白名单内")
+			writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, "重定向目标域名不在白名单内")
 			return
 		}
 		if isUpstreamTimeout(ctx, r.Context(), err) {
-			writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
+			writeProxyError(w, r, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
 			return
 		}
-		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游媒体请求失败")
+		writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "上游媒体请求失败")
 		return
 	}
 	defer resp.Body.Close()
@@ -282,10 +289,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		resp, finalURL, err = h.fetchWithManualRedirects(ctx, wd, http.MethodGet, parsedTarget.String(), preset, mediaHint, probeHdr)
 		if err != nil {
 			if isUpstreamTimeout(ctx, r.Context(), err) {
-				writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
+				writeProxyError(w, r, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
 				return
 			}
-			writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游媒体探测失败")
+			writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "上游媒体探测失败")
 			return
 		}
 		defer resp.Body.Close()
@@ -313,7 +320,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.StatusTooManyRequests:
 			errCode = contract.CodeTooManyRequests
 		}
-		writeProxyError(w, resp.StatusCode, errCode, msg)
+		writeProxyError(w, r, resp.StatusCode, errCode, msg)
 		return
 	}
 
@@ -331,7 +338,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	baseCT := baseMediaType(contentType)
 	if isNonMediaContentType(baseCT) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游返回非媒体内容（可能触发防盗链或风控拦截）")
+		writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "上游返回非媒体内容（可能触发防盗链或风控拦截）")
 		return
 	}
 
@@ -343,16 +350,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n, peekErr := readLeadingBytes(streamReader, peekBuf[:])
 		if peekErr != nil {
 			if isUpstreamTimeout(ctx, r.Context(), peekErr) {
-				writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
+				writeProxyError(w, r, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游媒体响应超时")
 				return
 			}
-			writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游媒体读取失败")
+			writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "上游媒体读取失败")
 			return
 		}
 		peeked := peekBuf[:n]
 		if looksLikeNonMediaPayload(peeked, baseCT) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游返回伪媒体错误页（可能触发防盗链或风控拦截）")
+			writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "上游返回伪媒体错误页（可能触发防盗链或风控拦截）")
 			return
 		}
 		if len(peeked) >= magicSniffMinBytes && isGenericBinaryContentType(baseCT) {
@@ -428,6 +435,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.CopyBuffer(w, streamReader, *bufPtr)
 }
 
+func isUnsupportedMuxRange(rangeHdr, ifRangeHdr string) bool {
+	rangeHdr = strings.TrimSpace(rangeHdr)
+	if rangeHdr == "" || strings.TrimSpace(ifRangeHdr) != "" {
+		return false
+	}
+	if len(rangeHdr) < len("bytes=") || !strings.EqualFold(rangeHdr[:len("bytes=")], "bytes=") {
+		return true
+	}
+	spec := strings.TrimSpace(rangeHdr[len("bytes="):])
+	if spec == "" || strings.ContainsRune(spec, ',') {
+		return true
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash <= 0 {
+		return true
+	}
+	startStr := strings.TrimSpace(spec[:dash])
+	endStr := strings.TrimSpace(spec[dash+1:])
+	if startStr != "0" {
+		return true
+	}
+	for i := 0; i < len(endStr); i++ {
+		if endStr[i] < '0' || endStr[i] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) serveFMP4Mux(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -438,8 +474,26 @@ func (h *Handler) serveFMP4Mux(
 	wantDownload bool,
 	customFilename string,
 ) {
-	ctx, wd := startIdleWatchdog(r.Context(), h.idleTimeout)
+	if isUnsupportedMuxRange(r.Header.Get("Range"), r.Header.Get("If-Range")) {
+		w.Header().Set("Accept-Ranges", "none")
+		w.Header().Set("Content-Range", "bytes */*")
+		writeProxyError(w, r, http.StatusRequestedRangeNotSatisfiable, contract.CodeBadRequest, "音视频实时混流不支持非零字节分段请求（Range）")
+		return
+	}
+
+	baseCtx := r.Context()
+	if h.streamTimeout > 0 {
+		var cancelStream context.CancelFunc
+		baseCtx, cancelStream = context.WithTimeout(baseCtx, h.streamTimeout)
+		defer cancelStream()
+	}
+	ctx, wd := startIdleWatchdog(baseCtx, h.idleTimeout)
 	defer wd.Stop()
+
+	// streamCtx allows fast-fail cancellation of the sibling upstream request if the first track fails,
+	// while staying alive through prepareFMP4Mux and streamTo when both upstream tracks succeed.
+	streamCtx, cancelStreams := context.WithCancel(ctx)
+	defer cancelStreams()
 
 	upstreamMethod := http.MethodGet
 	if r.Method == http.MethodHead {
@@ -450,22 +504,130 @@ func (h *Handler) serveFMP4Mux(
 	emptyHdr := make(http.Header)
 
 	type fetchResult struct {
-		resp *http.Response
-		err  error
+		label string
+		resp  *http.Response
+		err   error
 	}
+
+	fetchTrack := func(label, targetURL string, preset platformPreset, mediaHint string) fetchResult {
+		resp, _, err := h.fetchWithManualRedirects(streamCtx, wd, upstreamMethod, targetURL, preset, mediaHint, emptyHdr)
+		if err != nil {
+			return fetchResult{label: label, err: err}
+		}
+		if r.Method == http.MethodHead && resp.StatusCode == http.StatusMethodNotAllowed {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			probeHdr := make(http.Header)
+			probeHdr.Set("Range", "bytes=0-0")
+			resp, _, err = h.fetchWithManualRedirects(streamCtx, wd, http.MethodGet, targetURL, preset, mediaHint, probeHdr)
+			if err != nil {
+				return fetchResult{label: label, err: err}
+			}
+		}
+		return fetchResult{label: label, resp: resp}
+	}
+
+	isValidUpstreamStatus := func(code int) bool {
+		if code == http.StatusOK {
+			return true
+		}
+		return r.Method == http.MethodHead && code == http.StatusPartialContent
+	}
+
+	isFailedTrack := func(res fetchResult) bool {
+		if res.err != nil || res.resp == nil {
+			return true
+		}
+		if !isValidUpstreamStatus(res.resp.StatusCode) {
+			return true
+		}
+		return isNonMediaContentType(baseMediaType(res.resp.Header.Get("Content-Type")))
+	}
+
+	writeTrackFailure := func(res fetchResult) {
+		if res.err != nil {
+			if errors.Is(res.err, ssrf.ErrBlockedIP) || errors.Is(res.err, ssrf.ErrDisallowedPort) || errors.Is(res.err, ssrf.ErrDisallowedScheme) || errors.Is(res.err, ssrf.ErrInvalidURL) {
+				writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, res.label+"重定向目标不允许代理：仅支持公网 80/443 http/https 地址")
+				return
+			}
+			if errors.Is(res.err, ssrf.ErrDisallowedHost) {
+				writeProxyError(w, r, http.StatusBadRequest, contract.CodeBadRequest, res.label+"重定向目标域名不在白名单内")
+				return
+			}
+			if isUpstreamTimeout(ctx, r.Context(), res.err) {
+				writeProxyError(w, r, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游"+res.label+"响应超时")
+				return
+			}
+			msg := "上游" + res.label + "请求失败"
+			if r.Method == http.MethodHead {
+				msg = "上游" + res.label + "探测失败"
+			}
+			writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, msg)
+			return
+		}
+		if !isValidUpstreamStatus(res.resp.StatusCode) {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.resp.Body, 4096))
+			msg := fmt.Sprintf("上游%s请求失败，HTTP状态码: %d", res.label, res.resp.StatusCode)
+			if res.resp.StatusCode == http.StatusForbidden {
+				msg += "（上游防盗链拒绝或直链签名已过期）"
+			}
+			errCode := contract.CodeInternalError
+			switch res.resp.StatusCode {
+			case http.StatusBadRequest:
+				errCode = contract.CodeBadRequest
+			case http.StatusNotFound, http.StatusGone:
+				errCode = contract.CodeNotFound
+			case http.StatusTooManyRequests:
+				errCode = contract.CodeTooManyRequests
+			}
+			writeProxyError(w, r, res.resp.StatusCode, errCode, msg)
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.resp.Body, 4096))
+		writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "上游返回非媒体内容（可能触发防盗链或风控拦截）")
+	}
+
 	vCh := make(chan fetchResult, 1)
 	aCh := make(chan fetchResult, 1)
 	go func() {
-		resp, _, err := h.fetchWithManualRedirects(ctx, wd, upstreamMethod, videoURL, videoPreset, "video", emptyHdr)
-		vCh <- fetchResult{resp: resp, err: err}
+		vCh <- fetchTrack("视频流", videoURL, videoPreset, "video")
 	}()
 	go func() {
-		resp, _, err := h.fetchWithManualRedirects(ctx, wd, upstreamMethod, audioURL, audioPreset, "audio", emptyHdr)
-		aCh <- fetchResult{resp: resp, err: err}
+		aCh <- fetchTrack("音频流", audioURL, audioPreset, "audio")
 	}()
 
-	vRes := <-vCh
-	aRes := <-aCh
+	var vRes, aRes fetchResult
+	select {
+	case vRes = <-vCh:
+		if isFailedTrack(vRes) {
+			cancelStreams()
+			aRes = <-aCh
+			if vRes.resp != nil {
+				_ = vRes.resp.Body.Close()
+			}
+			if aRes.resp != nil {
+				_ = aRes.resp.Body.Close()
+			}
+			writeTrackFailure(vRes)
+			return
+		}
+		aRes = <-aCh
+	case aRes = <-aCh:
+		if isFailedTrack(aRes) {
+			cancelStreams()
+			vRes = <-vCh
+			if aRes.resp != nil {
+				_ = aRes.resp.Body.Close()
+			}
+			if vRes.resp != nil {
+				_ = vRes.resp.Body.Close()
+			}
+			writeTrackFailure(aRes)
+			return
+		}
+		vRes = <-vCh
+	}
+
 	if vRes.resp != nil {
 		defer vRes.resp.Body.Close()
 	}
@@ -473,64 +635,22 @@ func (h *Handler) serveFMP4Mux(
 		defer aRes.resp.Body.Close()
 	}
 
-	handleFetchErr := func(label string, err error) bool {
-		if err == nil {
-			return false
-		}
-		if errors.Is(err, ssrf.ErrBlockedIP) || errors.Is(err, ssrf.ErrDisallowedPort) || errors.Is(err, ssrf.ErrDisallowedScheme) || errors.Is(err, ssrf.ErrInvalidURL) {
-			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, label+"重定向目标不允许代理：仅支持公网 80/443 http/https 地址")
-			return true
-		}
-		if errors.Is(err, ssrf.ErrDisallowedHost) {
-			writeProxyError(w, http.StatusBadRequest, contract.CodeBadRequest, label+"重定向目标域名不在白名单内")
-			return true
-		}
-		if isUpstreamTimeout(ctx, r.Context(), err) {
-			writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "上游"+label+"响应超时")
-			return true
-		}
-		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游"+label+"请求失败")
-		return true
-	}
-	if handleFetchErr("视频流", vRes.err) || handleFetchErr("音频流", aRes.err) {
+	if isFailedTrack(vRes) {
+		writeTrackFailure(vRes)
 		return
 	}
-
-	checkUpstreamStatus := func(label string, resp *http.Response) bool {
-		if resp.StatusCode == http.StatusOK {
-			return true
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		msg := fmt.Sprintf("上游%s请求失败，HTTP状态码: %d", label, resp.StatusCode)
-		if resp.StatusCode == http.StatusForbidden {
-			msg += "（上游防盗链拒绝或直链签名已过期）"
-		}
-		errCode := contract.CodeInternalError
-		switch resp.StatusCode {
-		case http.StatusBadRequest:
-			errCode = contract.CodeBadRequest
-		case http.StatusNotFound, http.StatusGone:
-			errCode = contract.CodeNotFound
-		case http.StatusTooManyRequests:
-			errCode = contract.CodeTooManyRequests
-		}
-		writeProxyError(w, resp.StatusCode, errCode, msg)
-		return false
-	}
-	if !checkUpstreamStatus("视频流", vRes.resp) || !checkUpstreamStatus("音频流", aRes.resp) {
-		return
-	}
-
-	if isNonMediaContentType(baseMediaType(vRes.resp.Header.Get("Content-Type"))) ||
-		isNonMediaContentType(baseMediaType(aRes.resp.Header.Get("Content-Type"))) {
-		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "上游返回非媒体内容（可能触发防盗链或风控拦截）")
+	if isFailedTrack(aRes) {
+		writeTrackFailure(aRes)
 		return
 	}
 
 	fallbackName := fmt.Sprintf("%s_video_%s.mp4", videoPreset.Label, shortSHA256(videoURL+"|"+audioURL))
 
 	if r.Method == http.MethodHead {
+		_, _ = io.Copy(io.Discard, io.LimitReader(vRes.resp.Body, 64))
+		_, _ = io.Copy(io.Discard, io.LimitReader(aRes.resp.Body, 64))
 		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Accept-Ranges", "none")
 		w.Header().Set("X-Proxy", fmt.Sprintf("%s-video-mux-proxy", videoPreset.Label))
 		if wantDownload {
 			w.Header().Set("Content-Disposition", buildAttachmentDisposition(customFilename, fallbackName, "mp4"))
@@ -540,26 +660,27 @@ func (h *Handler) serveFMP4Mux(
 	}
 
 	muxSession, err := prepareFMP4Mux(
-		ctx,
+		streamCtx,
 		&activityReader{r: vRes.resp.Body, wd: wd},
 		&activityReader{r: aRes.resp.Body, wd: wd},
 	)
 	if err != nil {
 		if isUpstreamTimeout(ctx, r.Context(), err) {
-			writeProxyError(w, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "音视频混流读取上游超时")
+			writeProxyError(w, r, http.StatusGatewayTimeout, contract.CodeGatewayTimeout, "音视频混流读取上游超时")
 			return
 		}
-		writeProxyError(w, http.StatusBadGateway, contract.CodeInternalError, "DASH 音视频混流初始化失败（上游流格式不受支持）")
+		writeProxyError(w, r, http.StatusBadGateway, contract.CodeInternalError, "DASH 音视频混流初始化失败（上游流格式不受支持）")
 		return
 	}
 
 	w.Header().Set("Content-Type", "video/mp4")
+	w.Header().Set("Accept-Ranges", "none")
 	w.Header().Set("X-Proxy", fmt.Sprintf("%s-video-mux-proxy", videoPreset.Label))
 	if wantDownload {
 		w.Header().Set("Content-Disposition", buildAttachmentDisposition(customFilename, fallbackName, "mp4"))
 	}
 	w.WriteHeader(http.StatusOK)
-	if streamErr := muxSession.streamTo(ctx, w); streamErr != nil && !errors.Is(r.Context().Err(), context.Canceled) {
+	if streamErr := muxSession.streamTo(streamCtx, w); streamErr != nil && !errors.Is(r.Context().Err(), context.Canceled) {
 		h.logger.Warn("proxy fmp4 mux stream terminated with error",
 			slog.String("preset", videoPreset.Label),
 			slog.String("error", sanitizeErrorForLog(streamErr)),
@@ -1082,7 +1203,7 @@ func sniffMediaMagic(peeked []byte) (string, bool) {
 	case bytes.Equal(peeked[4:8], []byte("ftyp")):
 		major := string(peeked[8:12])
 		ftypEnd := len(peeked)
-		if boxSize := binary.BigEndian.Uint32(peeked[0:4]); boxSize >= 12 && int(boxSize) < ftypEnd {
+		if boxSize := binary.BigEndian.Uint32(peeked[0:4]); boxSize >= 12 && uint64(boxSize) < uint64(ftypEnd) {
 			ftypEnd = int(boxSize)
 		}
 		if major == "avif" || major == "avis" || bytes.Contains(peeked[8:ftypEnd], []byte("avif")) {
@@ -1190,35 +1311,76 @@ func parseDownloadFlag(dlParam, downloadParam string) bool {
 
 func extractProxyParams(r *http.Request) (map[string]string, error) {
 	out := make(map[string]string)
-	for k, vals := range r.URL.Query() {
-		if len(vals) > 0 {
-			out[strings.ToLower(k)] = vals[0]
-		}
-	}
-	// Preserve raw unencoded query tail if caller passed `?url=https://example.com/a.mp4?x=1&y=2`
-	// or `?audio_url=...` without percent-encoding `&`, and preserve literal `+` in signed CDN URLs
-	// so guard.ValidateURL never rejects `+` decoded as space (0x20).
 	if rawQ := r.URL.RawQuery; rawQ != "" {
-		hasForeignKey := false
-		if strings.Contains(rawQ, "&") {
-			for k := range out {
-				if !knownProxyKeys[k] {
-					hasForeignKey = true
-					break
-				}
-			}
+		// Locate any unencoded http(s):// spans for `url=` and `audio_url=` individually so:
+		// 1) per-parameter unencoded `&` and literal `+` are preserved intact,
+		// 2) query-less URL paths (e.g. `/v.mp4&_t=123`) are never corrupted,
+		// 3) properly percent-encoded URLs / Base64 proxyurl params are untouched, and
+		// 4) colliding inner CDN query keys (`&type=1`, `&key=...`, `&filename=...`) inside an
+		//    unencoded URL span never pollute outer proxy params.
+		type urlSpan struct {
+			key        string
+			paramStart int
+			valEnd     int
+			value      string
 		}
+		var spans []urlSpan
 		for _, urlKey := range []string{"url", "audio_url"} {
-			if out[urlKey] == "" {
+			paramStart, valStart, valEnd, extracted := extractUnencodedURLSpan(rawQ, urlKey+"=")
+			if paramStart < 0 || extracted == "" {
 				continue
 			}
-			if u := extractUnencodedURLQuery(rawQ, urlKey+"="); u != "" {
-				if parsedInner, err := url.Parse(out[urlKey]); err == nil && parsedInner.Scheme != "" {
-					plusDecodedToSpace := strings.Contains(out[urlKey], " ") && !strings.Contains(u, " ") && strings.Contains(u, "+")
-					if hasForeignKey || plusDecodedToSpace {
-						out[urlKey] = u
+			rawVal := rawQ[valStart:valEnd]
+			lowerRaw := strings.ToLower(rawVal)
+			isLiteralHTTP := strings.HasPrefix(lowerRaw, "http://") || strings.HasPrefix(lowerRaw, "https://")
+			if isLiteralHTTP && (strings.ContainsRune(rawVal, '&') || strings.ContainsRune(rawVal, '+')) {
+				spans = append(spans, urlSpan{
+					key:        urlKey,
+					paramStart: paramStart,
+					valEnd:     valEnd,
+					value:      extracted,
+				})
+			}
+		}
+
+		if len(spans) == 0 {
+			for k, vals := range r.URL.Query() {
+				if len(vals) > 0 {
+					out[strings.ToLower(k)] = vals[0]
+				}
+			}
+		} else {
+			// Sort spans (at most 2: "url" and "audio_url") by paramStart and parse only outer segments.
+			if len(spans) == 2 && spans[1].paramStart < spans[0].paramStart {
+				spans[0], spans[1] = spans[1], spans[0]
+			}
+			var outerParts []string
+			cursor := 0
+			for _, sp := range spans {
+				if sp.paramStart > cursor {
+					if part := strings.Trim(rawQ[cursor:sp.paramStart], "&"); part != "" {
+						outerParts = append(outerParts, part)
 					}
 				}
+				if sp.valEnd > cursor {
+					cursor = sp.valEnd
+				}
+			}
+			if cursor < len(rawQ) {
+				if part := strings.Trim(rawQ[cursor:], "&"); part != "" {
+					outerParts = append(outerParts, part)
+				}
+			}
+			if len(outerParts) > 0 {
+				outerVals, _ := url.ParseQuery(strings.Join(outerParts, "&"))
+				for k, vals := range outerVals {
+					if len(vals) > 0 {
+						out[strings.ToLower(k)] = vals[0]
+					}
+				}
+			}
+			for _, sp := range spans {
+				out[sp.key] = sp.value
 			}
 		}
 	}
@@ -1236,8 +1398,19 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 					return nil, err
 				}
 				for k, v := range m {
-					if s, ok := v.(string); ok && out[strings.ToLower(k)] == "" {
-						out[strings.ToLower(k)] = s
+					lk := strings.ToLower(k)
+					if out[lk] != "" {
+						continue
+					}
+					switch tv := v.(type) {
+					case string:
+						out[lk] = tv
+					case bool:
+						if tv {
+							out[lk] = "true"
+						} else {
+							out[lk] = "false"
+						}
 					}
 				}
 			} else {
@@ -1255,45 +1428,137 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 	return out, nil
 }
 
-var knownProxyKeys = map[string]bool{
-	"url": true, "proxyurl": true, "audio_url": true, "audioproxyurl": true,
-	"type": true, "mediatype": true, "dl": true, "download": true, "key": true, "filename": true,
-}
-
-var knownTrailingProxyKeys = map[string]bool{
-	"url": true, "proxyurl": true, "audio_url": true, "audioproxyurl": true,
-	"type": true, "mediatype": true, "dl": true, "download": true, "key": true, "filename": true,
-}
-
-func findProxyQueryParamValueStart(rawQuery, keyPrefix string) int {
+func findProxyQueryParamBounds(rawQuery, keyPrefix string) (paramStart, valStart int) {
 	lower := strings.ToLower(rawQuery)
 	needle := strings.ToLower(strings.TrimSuffix(keyPrefix, "=")) + "="
 	if needle == "=" {
-		return -1
+		return -1, -1
 	}
 	offset := 0
 	for offset <= len(lower) {
 		idx := strings.Index(lower[offset:], needle)
 		if idx < 0 {
-			return -1
+			return -1, -1
 		}
 		abs := offset + idx
 		if abs == 0 || lower[abs-1] == '&' {
-			return abs + len(needle)
+			return abs, abs + len(needle)
 		}
 		offset = abs + 1
 	}
-	return -1
+	return -1, -1
 }
 
-func extractUnencodedURLQuery(rawQuery, keyPrefix string) string {
-	valStart := findProxyQueryParamValueStart(rawQuery, keyPrefix)
-	if valStart < 0 {
-		return ""
+func isValidPresetTypeParam(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "auto", "xhs", "rednote", "bili", "ks", "wyy":
+		return true
+	default:
+		_, ok := presets[strings.ToLower(strings.TrimSpace(val))]
+		return ok
 	}
+}
+
+func looksLikeHTTPURLParam(rawVal string) bool {
+	s := strings.ToLower(strings.TrimSpace(unescapePercentOnly(rawVal)))
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+func isURLProxyBoundary(currentKey, key, rawVal string) bool {
+	switch key {
+	case "proxyurl", "audioproxyurl":
+		return strings.TrimSpace(rawVal) != ""
+	case "audio_url", "url":
+		return key != currentKey && looksLikeHTTPURLParam(rawVal)
+	default:
+		return false
+	}
+}
+
+func isValidScalarProxyParam(key, rawVal string) bool {
+	val := strings.TrimSpace(unescapePercentOnly(rawVal))
+	lowerVal := strings.ToLower(val)
+	switch key {
+	case "type":
+		return isValidPresetTypeParam(lowerVal)
+	case "mediatype":
+		switch lowerVal {
+		case "video", "audio", "image", "auto":
+			return true
+		default:
+			return false
+		}
+	case "dl", "download":
+		switch lowerVal {
+		case "1", "0", "true", "false", "yes", "no", "attachment", "inline":
+			return true
+		default:
+			return false
+		}
+	case "filename", "key":
+		return val != ""
+	default:
+		return false
+	}
+}
+
+func allRemainingAreOuterProxyParams(currentKey, rest string) bool {
+	for rest != "" {
+		var seg string
+		if amp := strings.IndexByte(rest, '&'); amp >= 0 {
+			seg = rest[:amp]
+			rest = rest[amp+1:]
+		} else {
+			seg = rest
+			rest = ""
+		}
+		if seg == "" {
+			continue
+		}
+		eq := strings.IndexByte(seg, '=')
+		if eq <= 0 {
+			return false
+		}
+		k := strings.ToLower(strings.TrimSpace(seg[:eq]))
+		v := seg[eq+1:]
+		if isURLProxyBoundary(currentKey, k, v) {
+			// A subsequent sibling URL parameter owns its own query tail.
+			return true
+		}
+		if (k == "audio_url" || k == "url") && k != currentKey && strings.TrimSpace(v) != "" {
+			// Base64-encoded url/audio_url without unencoded inner '&'.
+			continue
+		}
+		if k == "_" || k == "_t" {
+			continue
+		}
+		if !isValidScalarProxyParam(k, v) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractUnencodedURLSpan(rawQuery, keyPrefix string) (paramStart, valStart, valEnd int, extracted string) {
+	paramStart, valStart = findProxyQueryParamBounds(rawQuery, keyPrefix)
+	if valStart < 0 {
+		return -1, -1, -1, ""
+	}
+	currentKey := strings.ToLower(strings.TrimSuffix(keyPrefix, "="))
 	tail := rawQuery[valStart:]
 
-	// Stop case-insensitively before trailing explicit proxy parameters (`&<key>=`).
+	// If the URL value itself is percent-encoded (e.g. `https%3A%2F%2F`), or has no literal `?`
+	// before the first `&` (e.g. query-less `/v.mp4&_t=123`), stop immediately at the first `&`.
+	if amp := strings.IndexByte(tail, '&'); amp >= 0 {
+		lowerFirst := strings.ToLower(tail[:amp])
+		if (!strings.HasPrefix(lowerFirst, "http://") && !strings.HasPrefix(lowerFirst, "https://")) ||
+			!strings.ContainsRune(lowerFirst, '?') {
+			tail = tail[:amp]
+			return paramStart, valStart, valStart + len(tail), strings.TrimSpace(unescapePercentOnly(tail))
+		}
+	}
+
+	// Stop case-insensitively before trailing explicit outer proxy parameters (`&<key>=<val>`).
 	search := 0
 	for search < len(tail) {
 		amp := strings.IndexByte(tail[search:], '&')
@@ -1303,15 +1568,19 @@ func extractUnencodedURLQuery(rawQuery, keyPrefix string) string {
 		ampIdx := search + amp
 		segStart := ampIdx + 1
 		nextAmp := strings.IndexByte(tail[segStart:], '&')
-		var seg string
+		var seg, afterSeg string
 		if nextAmp < 0 {
 			seg = tail[segStart:]
 		} else {
 			seg = tail[segStart : segStart+nextAmp]
+			afterSeg = tail[segStart+nextAmp+1:]
 		}
 		if eq := strings.IndexByte(seg, '='); eq > 0 {
 			key := strings.ToLower(strings.TrimSpace(seg[:eq]))
-			if knownTrailingProxyKeys[key] {
+			val := seg[eq+1:]
+			if isURLProxyBoundary(currentKey, key, val) ||
+				(isValidScalarProxyParam(key, val) && allRemainingAreOuterProxyParams(currentKey, afterSeg)) ||
+				((key == "audio_url" || key == "url") && key != currentKey && strings.TrimSpace(val) != "" && allRemainingAreOuterProxyParams(currentKey, afterSeg)) {
 				tail = tail[:ampIdx]
 				break
 			}
@@ -1319,15 +1588,12 @@ func extractUnencodedURLQuery(rawQuery, keyPrefix string) string {
 		search = segStart
 	}
 
-	// If the URL value itself is percent-encoded (`https%3A%2F%2F`), do not swallow unrelated `&foo=bar` params.
-	if amp := strings.IndexByte(tail, '&'); amp >= 0 {
-		lowerTail := strings.ToLower(tail)
-		if !strings.HasPrefix(lowerTail, "http://") && !strings.HasPrefix(lowerTail, "https://") {
-			tail = tail[:amp]
-		}
-	}
+	return paramStart, valStart, valStart + len(tail), strings.TrimSpace(unescapePercentOnly(tail))
+}
 
-	return strings.TrimSpace(unescapePercentOnly(tail))
+func extractUnencodedURLQuery(rawQuery, keyPrefix string) string {
+	_, _, _, extracted := extractUnencodedURLSpan(rawQuery, keyPrefix)
+	return extracted
 }
 
 func unescapePercentOnly(s string) string {
@@ -1395,6 +1661,12 @@ func buildAttachmentDisposition(rawFilename, fallbackASCII, ext string) string {
 	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, encodeRFC5987(sanitized))
 }
 
+var knownMediaDownloadExtensions = []string{
+	".jpeg", ".webp", ".avif", ".heic", ".heif", ".flac", ".webm",
+	".mp4", ".mkv", ".m4a", ".m4s", ".m4v", ".mov", ".flv",
+	".mp3", ".wav", ".ogg", ".aac", ".jpg", ".png", ".gif",
+}
+
 // sanitizeDownloadFilename strictly neutralizes header injection, path traversal, Windows-illegal
 // characters, and excessive lengths, returning "" when no safe filename stem remains.
 func sanitizeDownloadFilename(raw, ext string) string {
@@ -1441,20 +1713,21 @@ func sanitizeDownloadFilename(raw, ext string) string {
 		return ""
 	}
 
-	// Detect whether the sanitized name already carries a matching safe extension.
+	// Strip trailing matching or known media extension before appending "."+ext to prevent double extensions.
 	stem := s
 	suffix := ""
 	if ext != "" {
+		suffix = "." + ext
 		lower := strings.ToLower(s)
-		switch {
-		case strings.HasSuffix(lower, "."+ext):
+		if strings.HasSuffix(lower, "."+ext) {
 			stem = s[:len(s)-len(ext)-1]
-			suffix = "." + ext
-		case ext == "jpg" && strings.HasSuffix(lower, ".jpeg"):
-			stem = s[:len(s)-len(".jpeg")]
-			suffix = ".jpg"
-		default:
-			suffix = "." + ext
+		} else {
+			for _, knownExt := range knownMediaDownloadExtensions {
+				if strings.HasSuffix(lower, knownExt) {
+					stem = s[:len(s)-len(knownExt)]
+					break
+				}
+			}
 		}
 	}
 
@@ -1503,7 +1776,10 @@ func collapseSpaces(s string) string {
 }
 
 func truncateUTF8Safe(s string, maxBytes, maxRunes int) string {
-	if len(s) <= maxBytes && utf8.RuneCountInString(s) <= maxRunes {
+	if maxBytes <= 0 || maxRunes <= 0 || s == "" {
+		return ""
+	}
+	if utf8.ValidString(s) && len(s) <= maxBytes && utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
 	var (
@@ -1511,17 +1787,15 @@ func truncateUTF8Safe(s string, maxBytes, maxRunes int) string {
 		runesUsed int
 		cut       int
 	)
-	for i, r := range s {
-		rl := utf8.RuneLen(r)
-		if rl < 0 {
-			rl = 1
-		}
+	for i := 0; i < len(s); {
+		_, rl := utf8.DecodeRuneInString(s[i:])
 		if bytesUsed+rl > maxBytes || runesUsed+1 > maxRunes {
 			break
 		}
 		bytesUsed += rl
 		runesUsed++
-		cut = i + rl
+		i += rl
+		cut = i
 	}
 	return s[:cut]
 }
@@ -1576,7 +1850,7 @@ func sanitizeErrorForLog(err error) string {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr != nil {
 		if urlErr.Err != nil {
-			return urlErr.Op + ": " + urlErr.Err.Error()
+			return urlErr.Op + ": " + sanitizeErrorForLog(urlErr.Err)
 		}
 		return urlErr.Op + ": upstream error"
 	}
@@ -1595,13 +1869,16 @@ func stripControlChars(s string) string {
 func setCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key, Range, If-Range")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, Range, If-Range")
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified, Content-Disposition, X-Proxy")
 }
 
-func writeProxyError(w http.ResponseWriter, httpStatus int, code int, msg string) {
+func writeProxyError(w http.ResponseWriter, r *http.Request, httpStatus int, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(httpStatus)
+	if r != nil && r.Method == http.MethodHead {
+		return
+	}
 	raw, _ := contract.Marshal(contract.Fail(code, msg))
 	_, _ = w.Write(raw)
 }

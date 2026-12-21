@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -24,6 +25,7 @@ const (
 	qrPendingTTL           = 180 * time.Second
 	qrScannedMinRemaining  = 60 * time.Second
 	maxActiveQRSessions    = 4
+	maxRetainedQRFlows     = 32
 	maxConcurrentQRCreates = 2
 
 	biliQRCodeSuccess    = 0
@@ -76,6 +78,7 @@ type activeBiliQRFlow struct {
 	expiresAt       time.Time
 	scannedExtended bool
 	timer           *time.Timer
+	pollInFlight    chan struct{}
 	finalStatus     string // non-empty once terminal ("confirmed" | "expired")
 	finalMsg        string
 }
@@ -87,6 +90,34 @@ func (f *activeBiliQRFlow) stopTimerLocked() {
 	}
 }
 
+func (f *activeBiliQRFlow) markTerminalLocked(status, msg string) {
+	if f.finalStatus == "" {
+		f.finalStatus = status
+		f.finalMsg = msg
+	}
+	f.qrcodeKey = ""
+	f.qrDataURI = ""
+	f.qrPNGBytes = nil
+	f.stopTimerLocked()
+}
+
+func (f *activeBiliQRFlow) buildTerminalStatusResultLocked(store *SessionStore) *QRCodeStatusResult {
+	res := &QRCodeStatusResult{
+		SessionID: f.sessionID,
+		QRID:      f.qrID,
+		Site:      f.site,
+		Status:    f.finalStatus,
+		Message:   f.finalMsg,
+		LoggedIn:  f.finalStatus == "confirmed",
+		ExpiresIn: 0,
+	}
+	if f.finalStatus == "confirmed" && store != nil {
+		info := store.Info()
+		res.Session = &info
+	}
+	return res
+}
+
 func (f *activeBiliQRFlow) armTimerLocked(d time.Duration) {
 	f.stopTimerLocked()
 	if d < 0 {
@@ -95,10 +126,7 @@ func (f *activeBiliQRFlow) armTimerLocked(d time.Duration) {
 	f.timer = time.AfterFunc(d, func() {
 		f.mu.Lock()
 		if f.finalStatus == "" && !time.Now().Before(f.expiresAt) {
-			f.finalStatus = "expired"
-			f.finalMsg = "二维码已过期，请重新获取"
-			f.qrcodeKey = ""
-			f.stopTimerLocked()
+			f.markTerminalLocked("expired", "二维码已过期，请重新获取")
 		}
 		f.mu.Unlock()
 	})
@@ -156,12 +184,7 @@ func (m *qrAuthCoordinator) closeActiveFlows(markClosed bool) {
 
 	for _, f := range flows {
 		f.mu.Lock()
-		if f.finalStatus == "" {
-			f.finalStatus = "expired"
-			f.finalMsg = "扫码会话已关闭"
-		}
-		f.qrcodeKey = ""
-		f.stopTimerLocked()
+		f.markTerminalLocked("expired", "扫码会话已关闭")
 		f.mu.Unlock()
 	}
 }
@@ -172,42 +195,57 @@ func (m *qrAuthCoordinator) Close() error {
 	return nil
 }
 
-// Logout terminates any active QR sessions, best-effort notifies Bilibili Passport `/login/exit/v2`
-// to revoke the server-side cookie, and always wipes both in-memory and disk persisted sessions.
+// Logout immediately terminates active QR sessions and wipes both in-memory and disk persisted sessions,
+// then best-effort notifies Bilibili Passport `/login/exit/v2` (without following redirects) to revoke the cookie.
 func (m *qrAuthCoordinator) Logout() error {
 	if m == nil {
 		return nil
 	}
+	endpoint := m.passportBaseURL + "/login/exit/v2"
+	var cookieHdr, csrf string
 	if m.store != nil && m.client != nil {
-		if cookieHdr, csrf := m.store.passportExitCredentials(); cookieHdr != "" && csrf != "" {
-			m.bestEffortPassportExit(cookieHdr, csrf)
-		}
+		cookieHdr, csrf = m.store.passportExitCredentials(endpoint)
 	}
 	m.closeActiveFlows(false)
+	var clearErr error
 	if m.store != nil {
-		return m.store.Clear()
+		clearErr = m.store.Clear()
 	}
-	return nil
+	if cookieHdr != "" && csrf != "" {
+		m.bestEffortPassportExit(endpoint, cookieHdr, csrf)
+	}
+	return clearErr
 }
 
-func (m *qrAuthCoordinator) bestEffortPassportExit(cookieHdr, csrf string) {
+func (m *qrAuthCoordinator) bestEffortPassportExit(endpoint, cookieHdr, csrf string) {
 	if m == nil || m.client == nil || cookieHdr == "" || csrf == "" {
+		return
+	}
+	if shareurl.CredentialScope("bilibili", endpoint) != "passport.bilibili.com" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
-	endpoint := m.passportBaseURL + "/login/exit/v2"
 	form := url.Values{}
 	form.Set("biliCSRF", csrf)
-	headers := map[string]string{
-		"User-Agent": httpx.DesktopUA,
-		"Accept":     "application/json, text/plain, */*",
-		"Referer":    "https://www.bilibili.com/",
-		"Origin":     "https://www.bilibili.com",
-		"Cookie":     cookieHdr,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return
 	}
-	_, _, _, _ = m.client.PostForm(ctx, endpoint, form, headers, 64<<10)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", httpx.DesktopUA)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Referer", "https://www.bilibili.com/")
+	req.Header.Set("Origin", "https://www.bilibili.com")
+	req.Header.Set("Cookie", cookieHdr)
+
+	resp, err := m.client.DoNoRedirect(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 }
 
 type biliQRGenerateResponse struct {
@@ -360,10 +398,7 @@ func (m *qrAuthCoordinator) registerFlow(flow *activeBiliQRFlow) bool {
 		existing.mu.Lock()
 		isExpiredTime := now.After(existing.expiresAt)
 		if isExpiredTime && existing.finalStatus == "" {
-			existing.finalStatus = "expired"
-			existing.finalMsg = "二维码已过期，请重新获取"
-			existing.qrcodeKey = ""
-			existing.stopTimerLocked()
+			existing.markTerminalLocked("expired", "二维码已过期，请重新获取")
 		}
 		inactive := isExpiredTime || existing.finalStatus != ""
 		existing.mu.Unlock()
@@ -387,6 +422,32 @@ func (m *qrAuthCoordinator) registerFlow(flow *activeBiliQRFlow) bool {
 		}
 	}
 
+	// Hard-cap total retained flows in m.flows, evicting oldest terminal (non-live) flows first.
+	if len(aliveOrder) >= maxRetainedQRFlows {
+		liveSet := make(map[string]struct{}, len(liveIDs))
+		for _, id := range liveIDs {
+			liveSet[id] = struct{}{}
+		}
+		for len(aliveOrder) >= maxRetainedQRFlows {
+			dropIdx := -1
+			for idx, id := range aliveOrder {
+				if _, isLive := liveSet[id]; !isLive {
+					dropIdx = idx
+					break
+				}
+			}
+			if dropIdx < 0 {
+				dropIdx = 0
+			}
+			dropID := aliveOrder[dropIdx]
+			if dropFlow := m.flows[dropID]; dropFlow != nil {
+				victims = append(victims, dropFlow)
+			}
+			delete(m.flows, dropID)
+			aliveOrder = append(aliveOrder[:dropIdx], aliveOrder[dropIdx+1:]...)
+		}
+	}
+
 	flow.mu.Lock()
 	flow.armTimerLocked(time.Until(flow.expiresAt))
 	flow.mu.Unlock()
@@ -397,12 +458,7 @@ func (m *qrAuthCoordinator) registerFlow(flow *activeBiliQRFlow) bool {
 
 	for _, v := range victims {
 		v.mu.Lock()
-		if v.finalStatus == "" {
-			v.finalStatus = "expired"
-			v.finalMsg = "二维码已被新会话替换或已过期"
-		}
-		v.qrcodeKey = ""
-		v.stopTimerLocked()
+		v.markTerminalLocked("expired", "二维码已被新会话替换或已过期")
 		v.mu.Unlock()
 	}
 	return true
@@ -445,8 +501,8 @@ func (m *qrAuthCoordinator) GetQRCodeImage(sessionID string) ([]byte, error) {
 	return cp, nil
 }
 
-// GetQRCodeStatus polls Bilibili's native Passport poll API, extracts and persists `.bilibili.com`
-// cookies (plus optional buvid3/buvid4 fingerprint & `/x/web-interface/nav` user profile) on confirmation.
+// GetQRCodeStatus polls Bilibili's native Passport poll API without holding flow or coordinator mutexes
+// across network I/O, and extracts/persists `.bilibili.com` cookies on confirmation.
 func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID string) (*QRCodeStatusResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -456,47 +512,54 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		return nil, err
 	}
 
+	var (
+		qrcodeKey string
+		pollCh    chan struct{}
+	)
+
 	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	now := time.Now()
-	remSec := max(0, int(f.expiresAt.Sub(now).Seconds()))
-
-	if f.finalStatus != "" {
-		res := &QRCodeStatusResult{
-			SessionID: f.sessionID,
-			QRID:      f.qrID,
-			Site:      f.site,
-			Status:    f.finalStatus,
-			Message:   f.finalMsg,
-			LoggedIn:  f.finalStatus == "confirmed",
-			ExpiresIn: 0,
+	for {
+		now := time.Now()
+		if f.finalStatus != "" {
+			res := f.buildTerminalStatusResultLocked(m.store)
+			f.mu.Unlock()
+			return res, nil
 		}
-		if f.finalStatus == "confirmed" && m.store != nil {
-			info := m.store.Info()
-			res.Session = &info
+		if now.After(f.expiresAt) || f.qrcodeKey == "" {
+			f.markTerminalLocked("expired", "二维码已过期，请重新生成")
+			res := f.buildTerminalStatusResultLocked(m.store)
+			f.mu.Unlock()
+			return res, nil
 		}
-		return res, nil
+		if f.pollInFlight != nil {
+			waitCh := f.pollInFlight
+			f.mu.Unlock()
+			select {
+			case <-waitCh:
+				f.mu.Lock()
+				continue
+			case <-ctx.Done():
+				return nil, contract.WrapError(contract.CodeGatewayTimeout, "查询哔哩哔哩扫码状态超时", ctx.Err())
+			}
+		}
+		qrcodeKey = f.qrcodeKey
+		pollCh = make(chan struct{})
+		f.pollInFlight = pollCh
+		f.mu.Unlock()
+		break
 	}
 
-	if now.After(f.expiresAt) || f.qrcodeKey == "" {
-		f.finalStatus = "expired"
-		f.finalMsg = "二维码已过期，请重新生成"
-		f.qrcodeKey = ""
-		f.stopTimerLocked()
-		return &QRCodeStatusResult{
-			SessionID: f.sessionID,
-			QRID:      f.qrID,
-			Site:      f.site,
-			Status:    "expired",
-			Message:   f.finalMsg,
-			LoggedIn:  false,
-			ExpiresIn: 0,
-		}, nil
-	}
+	defer func() {
+		f.mu.Lock()
+		if f.pollInFlight == pollCh {
+			f.pollInFlight = nil
+		}
+		close(pollCh)
+		f.mu.Unlock()
+	}()
 
 	q := url.Values{}
-	q.Set("qrcode_key", f.qrcodeKey)
+	q.Set("qrcode_key", qrcodeKey)
 	pollEndpoint := m.passportBaseURL + "/x/passport-login/web/qrcode/poll?" + q.Encode()
 
 	body, status, respHeader, err := m.doPassportGet(ctx, pollEndpoint)
@@ -527,6 +590,12 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 
 	switch pollResp.Data.Code {
 	case biliQRCodeNotScanned:
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.finalStatus != "" {
+			return f.buildTerminalStatusResultLocked(m.store), nil
+		}
+		remSec := max(0, int(time.Until(f.expiresAt).Seconds()))
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,
@@ -538,14 +607,20 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		}, nil
 
 	case biliQRCodeScanned:
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.finalStatus != "" {
+			return f.buildTerminalStatusResultLocked(m.store), nil
+		}
+		now := time.Now()
 		if !f.scannedExtended {
 			f.scannedExtended = true
 			if minExp := now.Add(qrScannedMinRemaining); f.expiresAt.Before(minExp) {
 				f.expiresAt = minExp
 				f.armTimerLocked(time.Until(f.expiresAt))
 			}
-			remSec = max(0, int(f.expiresAt.Sub(now).Seconds()))
 		}
+		remSec := max(0, int(f.expiresAt.Sub(now).Seconds()))
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,
@@ -557,65 +632,55 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		}, nil
 
 	case biliQRCodeExpired:
-		f.finalStatus = "expired"
-		f.finalMsg = "二维码已过期，请重新生成"
-		f.qrcodeKey = ""
-		f.stopTimerLocked()
-		return &QRCodeStatusResult{
-			SessionID: f.sessionID,
-			QRID:      f.qrID,
-			Site:      f.site,
-			Status:    "expired",
-			Message:   f.finalMsg,
-			LoggedIn:  false,
-			ExpiresIn: 0,
-		}, nil
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.finalStatus == "" {
+			f.markTerminalLocked("expired", "二维码已过期，请重新生成")
+		}
+		return f.buildTerminalStatusResultLocked(m.store), nil
 
 	case biliQRCodeSuccess:
+		now := time.Now()
 		cookies := extractBiliPollCookies(respHeader, pollResp.Data.URL, now)
 		if !IsAuthenticatedBilibiliCookies(cookies) {
 			return nil, contract.ErrInternal("哔哩哔哩扫码确认成功，但未收到有效 SESSDATA 凭证")
 		}
 
-		// Best-effort: enrich session with real buvid3/buvid4 fingerprint and account profile summary.
+		// Best-effort: enrich session with real buvid3/buvid4 fingerprint and account profile summary (unlocked!).
 		cookies = m.enrichBuvidCookies(ctx, cookies)
 		userSummary := m.fetchAuthenticatedUserSummary(ctx, cookies)
+
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		// If Logout(), Close(), or eviction terminated this flow while HTTP enrichment was in flight,
+		// do NOT persist credentials or resurrect a logged-out session.
+		if f.finalStatus != "" {
+			return f.buildTerminalStatusResultLocked(m.store), nil
+		}
 
 		var saveErr error
 		if m.store != nil {
 			saveErr = m.store.Save(cookies, pollResp.Data.RefreshToken, userSummary)
 		}
 
-		f.finalStatus = "confirmed"
+		confirmMsg := "扫码登录成功，会话已在内存生效并完成受限持久化"
 		if saveErr != nil {
-			f.finalMsg = "扫码登录成功，会话已在内存生效，但磁盘持久化失败（重启后需重新扫码）"
-		} else {
-			f.finalMsg = "扫码登录成功，会话已在内存生效并完成受限持久化"
+			confirmMsg = "扫码登录成功，会话已在内存生效，但磁盘持久化失败（重启后需重新扫码）"
 		}
-		f.qrcodeKey = ""
-		f.stopTimerLocked()
-
-		var infoPtr *AuthSessionInfo
-		if m.store != nil {
-			info := m.store.Info()
-			infoPtr = &info
-		}
-		return &QRCodeStatusResult{
-			SessionID: f.sessionID,
-			QRID:      f.qrID,
-			Site:      f.site,
-			Status:    "confirmed",
-			Message:   f.finalMsg,
-			LoggedIn:  true,
-			ExpiresIn: 0,
-			Session:   infoPtr,
-		}, nil
+		f.markTerminalLocked("confirmed", confirmMsg)
+		return f.buildTerminalStatusResultLocked(m.store), nil
 
 	default:
 		msg := strings.TrimSpace(pollResp.Data.Message)
 		if msg == "" {
 			msg = "等待使用哔哩哔哩 App 扫码"
 		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.finalStatus != "" {
+			return f.buildTerminalStatusResultLocked(m.store), nil
+		}
+		remSec := max(0, int(time.Until(f.expiresAt).Seconds()))
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,
@@ -752,8 +817,8 @@ func extractBiliPollCookies(respHeader http.Header, crossDomainURL string, now t
 				continue
 			}
 			name := strings.TrimSpace(hc.Name)
-			val := strings.TrimSpace(hc.Value)
-			if !isValidBiliCookieToken(name, val) {
+			val := unquoteCookieValue(hc.Value)
+			if isBiliCookieTombstone(val) || !isValidBiliCookieToken(name, val) {
 				continue
 			}
 			dom := strings.TrimSpace(hc.Domain)
@@ -798,11 +863,11 @@ func extractBiliPollCookies(respHeader http.Header, crossDomainURL string, now t
 		}
 	}
 
-	// 2. Fallback source: crossDomain URL query parameters for any missing core auth cookies.
+	// 2. Fallback source: crossDomain URL raw query parameters (preserving percent-encoded `%2C`/`%2A` in SESSDATA).
 	if u, err := url.Parse(strings.TrimSpace(crossDomainURL)); err == nil && u != nil && u.RawQuery != "" {
-		q := u.Query()
+		rawParams := parseRawCrossDomainQuery(u.RawQuery)
 		var fallbackExp float64
-		if rawExp := strings.TrimSpace(q.Get("Expires")); rawExp != "" {
+		if rawExp := strings.TrimSpace(rawParams["Expires"]); rawExp != "" {
 			if n, convErr := strconv.ParseInt(rawExp, 10, 64); convErr == nil && n > 0 {
 				if n > 1_000_000_000 {
 					fallbackExp = float64(n)
@@ -816,8 +881,8 @@ func extractBiliPollCookies(respHeader http.Header, crossDomainURL string, now t
 			if _, exists := seen[strings.ToLower(name)]; exists {
 				continue
 			}
-			val := strings.TrimSpace(q.Get(name))
-			if !isValidBiliCookieToken(name, val) {
+			val := unquoteCookieValue(rawParams[name])
+			if isBiliCookieTombstone(val) || hasEncodedForbiddenCookieByte(val) || !isValidBiliCookieToken(name, val) {
 				continue
 			}
 			out = append(out, StoredCookie{
@@ -834,6 +899,71 @@ func extractBiliPollCookies(respHeader http.Header, crossDomainURL string, now t
 	}
 
 	return sanitizeBiliStoredCookies(out)
+}
+
+func parseRawCrossDomainQuery(rawQuery string) map[string]string {
+	out := make(map[string]string)
+	for rawQuery != "" {
+		var pair string
+		pair, rawQuery, _ = strings.Cut(rawQuery, "&")
+		if pair == "" {
+			continue
+		}
+		rawKey, rawVal, hasEq := strings.Cut(pair, "=")
+		if !hasEq {
+			continue
+		}
+		key := strings.TrimSpace(rawKey)
+		if unescapedKey, err := url.QueryUnescape(key); err == nil && unescapedKey != "" {
+			key = strings.TrimSpace(unescapedKey)
+		}
+		if key == "" {
+			continue
+		}
+		if _, exists := out[key]; !exists {
+			out[key] = strings.TrimSpace(rawVal)
+		}
+	}
+	return out
+}
+
+func hasEncodedForbiddenCookieByte(v string) bool {
+	for i := 0; i+2 < len(v); i++ {
+		if v[i] != '%' {
+			continue
+		}
+		b, ok := parseHexByte(v[i+1], v[i+2])
+		if !ok {
+			return true
+		}
+		if b <= 0x20 || b >= 0x7f || b == ';' || b == '"' || b == '\\' {
+			return true
+		}
+		i += 2
+	}
+	return false
+}
+
+func parseHexByte(hi, lo byte) (byte, bool) {
+	h, ok1 := fromHexNibble(hi)
+	l, ok2 := fromHexNibble(lo)
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return (h << 4) | l, true
+}
+
+func fromHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func formatSameSite(ss http.SameSite) string {

@@ -52,6 +52,28 @@ func isBilibiliDownloadPath(p string) bool {
 	return cleaned == "/api/v1/bilibili/downloads" || strings.HasPrefix(cleaned, "/api/v1/bilibili/downloads/")
 }
 
+// isDisallowedCrossOrigin reports whether r carries a cross-site Fetch Metadata header or a
+// cross-origin / opaque-origin ("null") Origin header (including cross-port local origins such as
+// http://127.0.0.1:3000 -> 127.0.0.1:8080 where browsers send Sec-Fetch-Site: same-site).
+func isDisallowedCrossOrigin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return true
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return true
+		}
+		originURL, err := url.Parse(origin)
+		if err != nil || (originURL.Scheme != "http" && originURL.Scheme != "https") || !sameOriginHostMatch(originURL, r.Host) {
+			return true
+		}
+	}
+	return false
+}
+
 // assertSafeBrowserMutation blocks cross-site browser mutations (CSRF / DNS-rebinding / opaque-origin requests)
 // when API_KEY is not configured. Non-browser clients (no Origin/Sec-Fetch-Site), same-origin browser requests,
 // and requests already authenticated via API_KEY are allowed.
@@ -59,27 +81,11 @@ func (s *Server) assertSafeBrowserMutation(w http.ResponseWriter, r *http.Reques
 	if s != nil && s.cfg.APIKey != "" {
 		return true
 	}
-
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+	if isDisallowedCrossOrigin(r) {
 		setNoStoreHeaders(w)
 		writeJSON(w, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站修改下载任务，请同源调用或配置 API_KEY"))
 		return false
 	}
-
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if strings.EqualFold(origin, "null") {
-			setNoStoreHeaders(w)
-			writeJSON(w, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站修改下载任务，请同源调用或配置 API_KEY"))
-			return false
-		}
-		originURL, err := url.Parse(origin)
-		if err != nil || (originURL.Scheme != "http" && originURL.Scheme != "https") || !sameOriginHostMatch(originURL, r.Host) {
-			setNoStoreHeaders(w)
-			writeJSON(w, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站修改下载任务，请同源调用或配置 API_KEY"))
-			return false
-		}
-	}
-
 	return true
 }
 
@@ -374,18 +380,20 @@ func (s *Server) handleBilibiliDownloadResume(w http.ResponseWriter, r *http.Req
 func (s *Server) handleBilibiliDownloadFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
-		writeJSON(w, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
+		writeDownloadBinaryError(w, r, http.StatusMethodNotAllowed, contract.Fail(contract.CodeBadRequest, "仅支持 GET 或 HEAD 请求"))
 		return
 	}
 
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
-		writeDownloadBinaryError(w, r, contract.ErrBadRequest("缺少下载任务 ID"))
+		badErr := contract.ErrBadRequest("缺少下载任务 ID")
+		writeDownloadBinaryError(w, r, httpStatusForAuthBinaryError(badErr), contract.FromError(badErr))
 		return
 	}
 	dm := s.BilibiliDownloadManager()
 	if dm == nil {
-		writeDownloadBinaryError(w, r, contract.ErrInternal("哔哩哔哩下载管理器未初始化"))
+		intErr := contract.ErrInternal("哔哩哔哩下载管理器未初始化")
+		writeDownloadBinaryError(w, r, httpStatusForAuthBinaryError(intErr), contract.FromError(intErr))
 		return
 	}
 
@@ -394,20 +402,22 @@ func (s *Server) handleBilibiliDownloadFile(w http.ResponseWriter, r *http.Reque
 
 	absPath, downloadName, contentType, err := dm.ResolveTaskFile(id, assetName)
 	if err != nil {
-		writeDownloadBinaryError(w, r, err)
+		writeDownloadBinaryError(w, r, httpStatusForAuthBinaryError(err), contract.FromError(err))
 		return
 	}
 
 	f, err := os.Open(absPath)
 	if err != nil {
-		writeDownloadBinaryError(w, r, contract.ErrNotFound("下载文件不存在或无法读取"))
+		nfErr := contract.ErrNotFound("下载文件不存在或无法读取")
+		writeDownloadBinaryError(w, r, httpStatusForAuthBinaryError(nfErr), contract.FromError(nfErr))
 		return
 	}
 	defer func() { _ = f.Close() }()
 
 	stat, err := f.Stat()
 	if err != nil || stat.IsDir() || !stat.Mode().IsRegular() {
-		writeDownloadBinaryError(w, r, contract.ErrNotFound("下载文件不存在或类型无效"))
+		nfErr := contract.ErrNotFound("下载文件不存在或类型无效")
+		writeDownloadBinaryError(w, r, httpStatusForAuthBinaryError(nfErr), contract.FromError(nfErr))
 		return
 	}
 
@@ -424,19 +434,79 @@ func (s *Server) handleBilibiliDownloadFile(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Disposition", buildDownloadContentDisposition(disposition, downloadName))
 
-	http.ServeContent(w, r, downloadName, stat.ModTime(), f)
+	iw := &serveContent416Interceptor{
+		ResponseWriter: w,
+		method:         r.Method,
+		size:           stat.Size(),
+	}
+	http.ServeContent(iw, r, downloadName, stat.ModTime(), f)
 }
 
-func writeDownloadBinaryError(w http.ResponseWriter, r *http.Request, err error) {
-	status := httpStatusForAuthBinaryError(err)
+// serveContent416Interceptor translates http.ServeContent's plain-text 416 Range error into a
+// Unified JSON Format 3.0 ErrorResponse (and suppresses body bytes on HEAD requests).
+type serveContent416Interceptor struct {
+	http.ResponseWriter
+	method      string
+	size        int64
+	intercepted bool
+	wroteHeader bool
+}
+
+func (iw *serveContent416Interceptor) WriteHeader(status int) {
+	if iw.wroteHeader {
+		return
+	}
+	iw.wroteHeader = true
+	if status == http.StatusRequestedRangeNotSatisfiable {
+		iw.intercepted = true
+		h := iw.ResponseWriter.Header()
+		h.Set("Content-Type", "application/json; charset=utf-8")
+		h.Set("Cache-Control", "private, no-store")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Accept-Ranges", "bytes")
+		if h.Get("Content-Range") == "" {
+			h.Set("Content-Range", fmt.Sprintf("bytes */%d", iw.size))
+		}
+		h.Del("Content-Disposition")
+		iw.ResponseWriter.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		if iw.method != http.MethodHead {
+			raw, mErr := contract.Marshal(contract.Fail(contract.CodeBadRequest, "请求的 Range 字节范围无效或超出文件大小"))
+			if mErr != nil {
+				_, _ = iw.ResponseWriter.Write([]byte(`{"code":400,"msg":"请求的 Range 字节范围无效或超出文件大小","data":[]}`))
+			} else {
+				_, _ = iw.ResponseWriter.Write(raw)
+			}
+		}
+		return
+	}
+	iw.ResponseWriter.WriteHeader(status)
+}
+
+func (iw *serveContent416Interceptor) Write(p []byte) (int, error) {
+	if !iw.wroteHeader {
+		iw.WriteHeader(http.StatusOK)
+	}
+	if iw.intercepted {
+		return len(p), nil
+	}
+	return iw.ResponseWriter.Write(p)
+}
+
+func (iw *serveContent416Interceptor) Flush() {
+	if fl, ok := iw.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func writeDownloadBinaryError(w http.ResponseWriter, r *http.Request, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	if r.Method == http.MethodHead {
+	if r != nil && r.Method == http.MethodHead {
 		return
 	}
-	raw, mErr := contract.Marshal(contract.FromError(err))
+	raw, mErr := contract.Marshal(payload)
 	if mErr != nil {
 		_, _ = w.Write([]byte(`{"code":500,"msg":"响应序列化失败","data":[]}`))
 		return

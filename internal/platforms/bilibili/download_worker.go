@@ -55,6 +55,9 @@ type streamDownloadResult struct {
 }
 
 func newStreamingHTTPClient(base *httpx.Client) *http.Client {
+	if base == nil {
+		base = httpx.NewDefaultClient()
+	}
 	if base != nil && base.HTTPClient() != nil {
 		cp := *base.HTTPClient()
 		// Clear overall per-request Timeout so large or speed-limited transfers never abort mid-body.
@@ -62,7 +65,9 @@ func newStreamingHTTPClient(base *httpx.Client) *http.Client {
 		cp.Timeout = 0
 		return &cp
 	}
-	return &http.Client{Timeout: 0}
+	def := *httpx.NewDefaultClient().HTTPClient()
+	def.Timeout = 0
+	return &def
 }
 
 // downloadStreamWithIntegrity executes a resumable multi-thread Range download (with 200 single-stream fallback,
@@ -98,9 +103,10 @@ func downloadStreamWithIntegrity(ctx context.Context, req streamDownloadRequest)
 	const maxMD5Attempts = 2
 	const maxSizeResets = 2
 	sizeResets := 0
+	md5Attempts := 0
 	state := req.ExistingState.clone()
 
-	for md5Attempt := 0; md5Attempt < maxMD5Attempts; md5Attempt++ {
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -205,10 +211,14 @@ func downloadStreamWithIntegrity(ctx context.Context, req streamDownloadRequest)
 			return nil, fmt.Errorf("bilibili download: stat downloaded part: %w", statErr)
 		}
 		if totalSize > 0 && info.Size() != totalSize {
+			demoteHostNow(req.HostHealth, orderedCands, activeHost)
 			if sizeResets < maxSizeResets {
 				sizeResets++
 				_ = removeFileWithRetry(req.PartPath)
 				state = nil
+				if req.OnPersist != nil {
+					req.OnPersist(nil)
+				}
 				continue
 			}
 			return nil, fmt.Errorf("bilibili download: final size mismatch (got %d, want %d)", info.Size(), totalSize)
@@ -222,6 +232,7 @@ func downloadStreamWithIntegrity(ctx context.Context, req streamDownloadRequest)
 					return nil, ctx.Err()
 				}
 				if errors.Is(md5Err, ErrMD5ChecksumMismatch) {
+					md5Attempts++
 					// Demote the serving host immediately in HostHealth so the auto-redownload picks a different CDN.
 					demoteHostNow(req.HostHealth, orderedCands, activeHost)
 					_ = removeFileWithRetry(req.PartPath)
@@ -229,7 +240,7 @@ func downloadStreamWithIntegrity(ctx context.Context, req streamDownloadRequest)
 					if req.OnPersist != nil {
 						req.OnPersist(nil)
 					}
-					if md5Attempt+1 < maxMD5Attempts {
+					if md5Attempts < maxMD5Attempts {
 						continue
 					}
 				}
@@ -247,8 +258,6 @@ func downloadStreamWithIntegrity(ctx context.Context, req streamDownloadRequest)
 			State:      state.clone(),
 		}, nil
 	}
-
-	return nil, ErrMD5ChecksumMismatch
 }
 
 func buildFreshTrackState(totalSize, chunkSize int64, expectedMD5 string, singleMode bool) *trackTransferState {
@@ -530,9 +539,12 @@ func fetchChunkWithRetries(
 			report(ch.Index, cur, 0, false, cand.Host, true)
 			return ctx.Err()
 		}
-		if errors.Is(attemptErr, errSwitchToSingleStream) ||
-			errors.Is(attemptErr, ErrRemoteSizeChanged) ||
-			errors.Is(attemptErr, ErrETagMismatch) {
+		if errors.Is(attemptErr, ErrRemoteSizeChanged) || errors.Is(attemptErr, ErrETagMismatch) {
+			demoteHostNow(req.HostHealth, candidates, cand.Host)
+			report(ch.Index, cur, 0, false, cand.Host, true)
+			return attemptErr
+		}
+		if errors.Is(attemptErr, errSwitchToSingleStream) {
 			report(ch.Index, cur, 0, false, cand.Host, true)
 			return attemptErr
 		}
@@ -785,6 +797,7 @@ func downloadSingleStream(
 				_ = resp.Body.Close()
 				stopWatchdog()
 				cancelAttempt()
+				demoteHostNow(req.HostHealth, candidates, cand.Host)
 				return cand.Host, etagErr
 			}
 
@@ -1034,17 +1047,21 @@ func demoteHostNow(health *HostHealth, cands []CDNCandidate, host string) {
 	if health == nil || host == "" {
 		return
 	}
+	threshold := DefaultHostFailureThreshold
+	if health.failureThreshold > threshold {
+		threshold = health.failureThreshold
+	}
 	matched := false
 	for _, c := range cands {
 		if strings.EqualFold(c.Host, host) {
-			for i := 0; i < DefaultHostFailureThreshold; i++ {
+			for i := 0; i < threshold; i++ {
 				health.RecordFailure(c.Host, c.IsOriginal)
 			}
 			matched = true
 		}
 	}
 	if !matched {
-		for i := 0; i < DefaultHostFailureThreshold; i++ {
+		for i := 0; i < threshold; i++ {
 			health.RecordFailure(host, true)
 			health.RecordFailure(host, false)
 		}

@@ -34,6 +34,7 @@ const (
 	maxBatchExtractItems       = 50
 	batchParseConcurrency      = 3
 	minCommentParseTimeout     = 60 * time.Second
+	minDouyinHomeParseTimeout  = 45 * time.Second
 	minExpandableTimeout       = 15 * time.Second
 	authQRCreateRateLimitRPS   = 0.2
 	authQRCreateRateLimitBurst = 3
@@ -342,6 +343,10 @@ func (s *Server) maxBodyBytes() int64 {
 }
 
 func (s *Server) effectiveParseTimeout(req *registry.ParseRequest) time.Duration {
+	return s.effectiveParseTimeoutForPlatform("", req)
+}
+
+func (s *Server) effectiveParseTimeoutForPlatform(platform string, req *registry.ParseRequest) time.Duration {
 	timeout := 25 * time.Second
 	if s != nil && s.cfg.ParseTimeout > 0 {
 		timeout = s.cfg.ParseTimeout
@@ -351,7 +356,25 @@ func (s *Server) effectiveParseTimeout(req *registry.ParseRequest) time.Duration
 			return minCommentParseTimeout
 		}
 	}
+	isDouyinHome := isDouyinHomePlatformName(platform)
+	if !isDouyinHome && platform == "" && req != nil {
+		if matched, ok := shareurl.MatchPlatform(strings.TrimSpace(req.URL)); ok && matched == "douyinhome" {
+			isDouyinHome = true
+		}
+	}
+	if isDouyinHome && timeout >= minExpandableTimeout && timeout < minDouyinHomeParseTimeout {
+		return minDouyinHomeParseTimeout
+	}
 	return timeout
+}
+
+func isDouyinHomePlatformName(platform string) bool {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "douyinhome", "douyin-home", "dyzy":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleAutoParse(w http.ResponseWriter, r *http.Request) {
@@ -396,7 +419,7 @@ func (s *Server) servePlatform(w http.ResponseWriter, r *http.Request, platform 
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveParseTimeout(parseReq))
+	ctx, cancel := context.WithTimeout(r.Context(), s.effectiveParseTimeoutForPlatform(platform, parseReq))
 	defer cancel()
 
 	res, err := s.reg.ParsePlatform(ctx, platform, parseReq)

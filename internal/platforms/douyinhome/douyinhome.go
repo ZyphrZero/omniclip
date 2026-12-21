@@ -34,7 +34,10 @@ const (
 	pageSizeLimit              = 18
 	maxAllowedPages            = 10
 	defaultPageDelay           = 150 * time.Millisecond
-	homeBrowserTimeout         = 24 * time.Second
+	homeBrowserTimeout         = 38 * time.Second
+	homeSearchSoftDeadlineMax  = 14 * time.Second
+	homeSoftDeadlineReserve    = 2500 * time.Millisecond
+	minHomeSoftDeadlineMS      = int64(3500)
 	playCountEnrichConcurrency = 6
 	playCountEnrichTimeout     = 5 * time.Second
 )
@@ -683,103 +686,153 @@ func (p *Parser) hasExplicitRequestCookie(req *registry.ParseRequest) bool {
 	return strings.TrimSpace(req.Cookie) != "" || strings.TrimSpace(req.Param("cookie", "")) != ""
 }
 
-func (p *Parser) fetchUserWorksViaCDP(
-	ctx context.Context,
-	secUID string,
-	accountID string,
-	req *registry.ParseRequest,
-	targetCount int,
-	startCursor int64,
-	maxPages int,
-) ([]*contract.MediaData, bool, int64, string, error) {
-	anchorSecUID := secUID
-	if anchorSecUID == "" {
-		// Use the authenticated user's own `/user/<sec_uid>` page as a fast-loading same-origin bdms anchor
-		// (avoids homepage video-stream load delays when searching by Douyin account ID).
-		if selfSec, err := p.resolveSelfSecUID(ctx, req); err == nil && selfSec != "" {
-			anchorSecUID = selfSec
+// jsDouyinSearchResponseObserver is installed via CDP Page.addScriptToEvaluateOnNewDocument
+// before navigating to `/search/<accountID>?type=user`. It passively records Douyin's own native
+// XHR `/aweme/v1/web/discover/search` responses without touching `window.fetch` (preserving bdms
+// readiness detection).
+const jsDouyinSearchResponseObserver = `(() => {
+	try {
+		if (window.__omniclipSearchHooked) return;
+		window.__omniclipSearchHooked = true;
+		window.__omniclipSearchPayloads = [];
+		const origOpen = XMLHttpRequest.prototype.open;
+		const origSend = XMLHttpRequest.prototype.send;
+		XMLHttpRequest.prototype.open = function(method, reqUrl) {
+			try { this.__ocSearchUrl = String(reqUrl || ''); } catch (_) {}
+			return origOpen.apply(this, arguments);
+		};
+		XMLHttpRequest.prototype.send = function() {
+			const xhr = this;
+			try {
+				xhr.addEventListener('load', () => {
+					try {
+						const u = String(xhr.__ocSearchUrl || '');
+						if (!u.includes('/aweme/v1/web/discover/search')) return;
+						if (xhr.responseType && xhr.responseType !== 'text') return;
+						let verifyHdr = '';
+						try {
+							verifyHdr = xhr.getResponseHeader('bdturing-verify') || xhr.getResponseHeader('x-vc-bdturing-parameters') || '';
+						} catch (_) {}
+						if (window.__omniclipSearchPayloads.length < 8) {
+							window.__omniclipSearchPayloads.push({
+								url: u,
+								status: Number(xhr.status) || 0,
+								bdturing: String(verifyHdr || ''),
+								text: String(xhr.responseText || ''),
+								at: Date.now()
+							});
+						}
+					} catch (_) {}
+				});
+			} catch (_) {}
+			return origSend.apply(this, arguments);
+		};
+	} catch (_) {}
+})()`
+
+func computeHomeSoftDeadline(ctx context.Context, maxBudget time.Duration) (int64, int64) {
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			softAt := dl.Add(-homeSoftDeadlineReserve)
+			if maxBudget > 0 {
+				cappedAt := time.Now().Add(maxBudget)
+				if cappedAt.Before(softAt) {
+					softAt = cappedAt
+				}
+			}
+			budgetMS := time.Until(softAt).Milliseconds()
+			if budgetMS < minHomeSoftDeadlineMS {
+				budgetMS = minHomeSoftDeadlineMS
+			}
+			return budgetMS, softAt.UnixMilli()
 		}
 	}
-
-	targetPageURL := "https://www.douyin.com/about"
-	if anchorSecUID != "" {
-		targetPageURL = "https://www.douyin.com/user/" + url.PathEscape(anchorSecUID)
+	dur := homeBrowserTimeout - homeSoftDeadlineReserve
+	if maxBudget > 0 && maxBudget < dur {
+		dur = maxBudget
 	}
-	if !shareurl.AllowsCredentials("douyinhome", targetPageURL) {
-		return nil, false, startCursor, secUID, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据")
+	budgetMS := dur.Milliseconds()
+	if budgetMS < minHomeSoftDeadlineMS {
+		budgetMS = minHomeSoftDeadlineMS
 	}
+	return budgetMS, time.Now().Add(time.Duration(budgetMS) * time.Millisecond).UnixMilli()
+}
 
-	cookieHeader := p.resolveCookie(targetPageURL, req)
-	if cookieHeader == "" {
-		return nil, false, startCursor, secUID, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据或缺少有效 Cookie")
+func mapHomeCDPEvalError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
 	}
-
-	var cdpCookies []douyin.CDPCookie
-	if !p.hasExplicitRequestCookie(req) && p.sessionStore != nil {
-		cdpCookies = p.sessionStore.CDPCookiesForURL(targetPageURL)
+	if errors.Is(err, douyin.ErrCaptchaRequired) {
+		return contract.WrapError(contract.CodeTooManyRequests, "触发抖音安全验证拦截，请稍后重试", err)
 	}
-
-	evalTimeout := homeBrowserTimeout
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem > 0 && rem < evalTimeout {
-			evalTimeout = rem
-		}
+	if errors.Is(err, douyin.ErrBrowserNotFound) {
+		return contract.WrapError(contract.CodeInternalError, "服务端未找到可用 Chrome / Edge / Chromium 浏览器，无法完成抖音主页同源签名请求", err)
 	}
-	evalCtx, cancel := context.WithTimeout(ctx, evalTimeout)
-	defer cancel()
-
-	softDeadlineMS := int64((evalTimeout - 2500*time.Millisecond) / time.Millisecond)
-	if softDeadlineMS < 3500 {
-		softDeadlineMS = 3500
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() == context.DeadlineExceeded) {
+		return contract.WrapError(contract.CodeGatewayTimeout, "抖音主页浏览器签名拉取超时，请稍后重试", err)
 	}
-
-	jsExpr := buildDouyinHomeFetchJS(secUID, accountID, startCursor, targetCount, maxPages, softDeadlineMS)
-
-	evalFn := p.browserEval
-	if evalFn == nil {
-		evalFn = func(c context.Context, targetURL, cookieHdr string, cookies []douyin.CDPCookie, expr string) (string, error) {
-			return douyin.EvalInDouyinPage(c, douyin.CDPEvalConfig{
-				BrowserBin:   p.browserBin,
-				BrowserProxy: p.browserProxy,
-				TargetURL:    targetURL,
-				CookieHeader: cookieHdr,
-				Cookies:      cookies,
-				EvalJS:       expr,
-			})
-		}
+	var appErr *contract.AppError
+	if errors.As(err, &appErr) && appErr != nil {
+		return appErr
 	}
+	return contract.WrapError(contract.CodeInternalError, "抖音主页同源请求执行失败", err)
+}
 
-	rawOut, err := evalFn(evalCtx, targetPageURL, cookieHeader, cdpCookies, jsExpr)
-	if err != nil {
-		if errors.Is(err, douyin.ErrCaptchaRequired) {
-			return nil, false, startCursor, secUID, contract.WrapError(contract.CodeTooManyRequests, "触发抖音安全验证拦截，请稍后重试", err)
-		}
-		if errors.Is(err, douyin.ErrBrowserNotFound) {
-			return nil, false, startCursor, secUID, contract.WrapError(contract.CodeInternalError, "服务端未找到可用 Chrome / Edge / Chromium 浏览器，无法完成抖音主页同源签名请求", err)
-		}
-		if errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded {
-			return nil, false, startCursor, secUID, contract.WrapError(contract.CodeGatewayTimeout, "抖音主页浏览器签名拉取超时，请稍后重试", err)
-		}
-		var appErr *contract.AppError
-		if errors.As(err, &appErr) && appErr != nil {
-			return nil, false, startCursor, secUID, appErr
-		}
-		return nil, false, startCursor, secUID, contract.WrapError(contract.CodeInternalError, "抖音主页同源请求执行失败", err)
-	}
-
+func parseAccountSearchPayload(rawOut string, accountID string) (string, error) {
 	trimmed := strings.TrimSpace(rawOut)
 	if trimmed == "" {
-		return nil, false, startCursor, secUID, contract.ErrUnauthorized("主页接口返回空响应，可能是 Cookie 无效或触发风控校验")
+		return "", contract.ErrUnauthorized("抖音用户搜索返回空响应，可能是 Cookie 无效或触发风控校验")
+	}
+	payload, decErr := decodeJSONMap([]byte(trimmed))
+	if decErr != nil {
+		return "", contract.WrapError(contract.CodeInternalError, "抖音用户搜索返回数据解析失败", decErr)
+	}
+	if notFound, _ := payload["user_not_found"].(bool); notFound {
+		return "", contract.ErrNotFound(fmt.Sprintf("未找到抖音号为 %q 的用户，请核对抖音号是否准确或改用主页分享链接", accountID))
+	}
+	if rb, _ := payload["risk_blocked"].(bool); rb {
+		return "", contract.ErrTooManyRequests("触发抖音风控或安全验证拦截，请稍后重试")
+	}
+	if to, _ := payload["timed_out"].(bool); to {
+		return "", contract.WrapError(contract.CodeGatewayTimeout, "抖音号搜索解析超时，请稍后重试", context.DeadlineExceeded)
+	}
+	if sc, ok := asInt64(payload["status_code"]); ok && sc != 0 {
+		statusMsg := strings.TrimSpace(asString(payload["status_msg"]))
+		if sc == 8 || strings.Contains(statusMsg, "登录") {
+			return "", contract.ErrUnauthorized("抖音登录态无效: " + firstNonEmpty(statusMsg, fmt.Sprintf("status_code=%d", sc)))
+		}
+		return "", contract.ErrInternal("抖音用户搜索 API 错误: " + firstNonEmpty(statusMsg, fmt.Sprintf("status_code=%d", sc)))
+	}
+	if httpSt, ok := asInt64(payload["http_status"]); ok && (httpSt == 401 || httpSt == 403) {
+		return "", contract.ErrUnauthorized("抖音登录态已失效或无权搜索用户，请重新扫码登录")
+	}
+	resolvedSecUID := strings.TrimSpace(asString(payload["resolved_sec_uid"]))
+	if resolvedSecUID == "" || !safeSecUIDRegex.MatchString(resolvedSecUID) {
+		return "", contract.ErrNotFound(fmt.Sprintf("未找到抖音号为 %q 的用户，请核对抖音号是否准确或改用主页分享链接", accountID))
+	}
+	return resolvedSecUID, nil
+}
+
+func parseHomeWorksPayload(
+	ctx context.Context,
+	rawOut string,
+	resolvedSecUID string,
+	accountID string,
+	targetCount int,
+	startCursor int64,
+) ([]*contract.MediaData, bool, int64, string, error) {
+	trimmed := strings.TrimSpace(rawOut)
+	if trimmed == "" {
+		return nil, false, startCursor, resolvedSecUID, contract.ErrUnauthorized("主页接口返回空响应，可能是 Cookie 无效或触发风控校验")
 	}
 
 	payload, decErr := decodeJSONMap([]byte(trimmed))
 	if decErr != nil {
-		return nil, false, startCursor, secUID, contract.WrapError(contract.CodeInternalError, "主页浏览器返回数据解析失败", decErr)
+		return nil, false, startCursor, resolvedSecUID, contract.WrapError(contract.CodeInternalError, "主页浏览器返回数据解析失败", decErr)
 	}
 
-	resolvedSecUID := strings.TrimSpace(asString(payload["resolved_sec_uid"]))
-	if resolvedSecUID == "" {
-		resolvedSecUID = secUID
+	if fromPayload := strings.TrimSpace(asString(payload["resolved_sec_uid"])); fromPayload != "" && safeSecUIDRegex.MatchString(fromPayload) {
+		resolvedSecUID = fromPayload
 	}
 
 	if notFound, _ := payload["user_not_found"].(bool); notFound {
@@ -798,6 +851,12 @@ func (p *Parser) fetchUserWorksViaCDP(
 	if len(allRawItems) == 0 {
 		if rb, _ := payload["risk_blocked"].(bool); rb {
 			return nil, false, startCursor, resolvedSecUID, contract.ErrTooManyRequests("触发抖音风控或安全验证拦截，请稍后重试")
+		}
+		if to, _ := payload["timed_out"].(bool); to {
+			return nil, false, startCursor, resolvedSecUID, contract.WrapError(contract.CodeGatewayTimeout, "抖音主页浏览器签名拉取超时，请稍后重试", context.DeadlineExceeded)
+		}
+		if nonJSON, _ := payload["non_json_response"].(bool); nonJSON {
+			return nil, false, startCursor, resolvedSecUID, contract.ErrInternal("主页接口返回非 JSON 响应，请稍后重试")
 		}
 		if sc, ok := asInt64(payload["status_code"]); ok && sc != 0 {
 			statusMsg := strings.TrimSpace(asString(payload["status_msg"]))
@@ -836,22 +895,168 @@ func (p *Parser) fetchUserWorksViaCDP(
 	return parsed, hasMore, nextCursor, resolvedSecUID, nil
 }
 
-func buildDouyinHomeFetchJS(secUID string, accountID string, startCursor int64, targetCount int, maxPages int, softDeadlineMS int64) string {
-	secUIDJSON, _ := json.Marshal(secUID)
+func (p *Parser) fetchUserWorksViaCDP(
+	ctx context.Context,
+	secUID string,
+	accountID string,
+	req *registry.ParseRequest,
+	targetCount int,
+	startCursor int64,
+	maxPages int,
+) ([]*contract.MediaData, bool, int64, string, error) {
+	evalTimeout := homeBrowserTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem > 10*time.Second && rem-2*time.Second < evalTimeout {
+			evalTimeout = rem - 2*time.Second
+		} else if rem > 0 && rem < evalTimeout {
+			evalTimeout = rem
+		}
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, evalTimeout)
+	defer cancel()
+
+	// Two-step same-tab flow for Douyin account ID lookup:
+	// Step 1 navigates to `/search/<accountID>?type=user` so Douyin's own search page issues
+	// `/aweme/v1/web/discover/search/` natively without triggering cross-page WAF CAPTCHA.
+	// Step 2 navigates the SAME tab to `/user/<resolved_sec_uid>` to fetch `/aweme/v1/web/aweme/post/`
+	// (calling `aweme/post` from `/search/` returns HTML rather than JSON).
+	if secUID == "" && accountID != "" {
+		searchPageURL := "https://www.douyin.com/search/" + url.PathEscape(accountID) + "?type=user"
+		if !shareurl.AllowsCredentials("douyinhome", searchPageURL) {
+			return nil, false, startCursor, "", contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据")
+		}
+		cookieHeader := p.resolveCookie(searchPageURL, req)
+		if cookieHeader == "" {
+			return nil, false, startCursor, "", contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据或缺少有效 Cookie")
+		}
+		var cdpCookies []douyin.CDPCookie
+		if !p.hasExplicitRequestCookie(req) && p.sessionStore != nil {
+			cdpCookies = p.sessionStore.CDPCookiesForURL(searchPageURL)
+		}
+
+		searchSoftMS, searchSoftUnixMS := computeHomeSoftDeadline(evalCtx, homeSearchSoftDeadlineMax)
+		searchJS := buildDouyinAccountSearchJS(accountID, searchSoftMS, searchSoftUnixMS)
+
+		// Offline unit-test mock path using injected BrowserEval callback.
+		if p.browserEval != nil {
+			rawSearch, err := p.browserEval(evalCtx, searchPageURL, cookieHeader, cdpCookies, searchJS)
+			if err != nil {
+				return nil, false, startCursor, "", mapHomeCDPEvalError(ctx, err)
+			}
+			resolvedSecUID, err := parseAccountSearchPayload(rawSearch, accountID)
+			if err != nil {
+				return nil, false, startCursor, "", err
+			}
+			userPageURL := "https://www.douyin.com/user/" + url.PathEscape(resolvedSecUID)
+			if !shareurl.AllowsCredentials("douyinhome", userPageURL) {
+				return nil, false, startCursor, resolvedSecUID, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据")
+			}
+			worksSoftMS, worksSoftUnixMS := computeHomeSoftDeadline(evalCtx, 0)
+			worksJS := buildDouyinHomeFetchJS(resolvedSecUID, startCursor, targetCount, maxPages, worksSoftMS, worksSoftUnixMS)
+			rawWorks, err := p.browserEval(evalCtx, userPageURL, cookieHeader, cdpCookies, worksJS)
+			if err != nil {
+				return nil, false, startCursor, resolvedSecUID, mapHomeCDPEvalError(ctx, err)
+			}
+			return parseHomeWorksPayload(ctx, rawWorks, resolvedSecUID, accountID, targetCount, startCursor)
+		}
+
+		var (
+			resolvedSecUID string
+			rawWorks       string
+		)
+		err := douyin.WithDouyinCDPPage(evalCtx, douyin.CDPSessionConfig{
+			BrowserBin:   p.browserBin,
+			BrowserProxy: p.browserProxy,
+			CookieURL:    searchPageURL,
+			CookieHeader: cookieHeader,
+			Cookies:      cdpCookies,
+			PreNavScript: jsDouyinSearchResponseObserver,
+		}, func(sessCtx context.Context, page *douyin.CDPPage) error {
+			rawSearch, sErr := page.NavigateAndEval(sessCtx, searchPageURL, searchJS)
+			if sErr != nil {
+				return sErr
+			}
+			sec, parseErr := parseAccountSearchPayload(rawSearch, accountID)
+			if parseErr != nil {
+				return parseErr
+			}
+			resolvedSecUID = sec
+
+			userPageURL := "https://www.douyin.com/user/" + url.PathEscape(resolvedSecUID)
+			if !shareurl.AllowsCredentials("douyinhome", userPageURL) {
+				return contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据")
+			}
+			worksSoftMS, worksSoftUnixMS := computeHomeSoftDeadline(sessCtx, 0)
+			worksJS := buildDouyinHomeFetchJS(resolvedSecUID, startCursor, targetCount, maxPages, worksSoftMS, worksSoftUnixMS)
+			var wErr error
+			rawWorks, wErr = page.NavigateAndEvalWithPathPrefix(sessCtx, userPageURL, "/user/", worksJS)
+			return wErr
+		})
+		if err != nil {
+			return nil, false, startCursor, resolvedSecUID, mapHomeCDPEvalError(ctx, err)
+		}
+		return parseHomeWorksPayload(ctx, rawWorks, resolvedSecUID, accountID, targetCount, startCursor)
+	}
+
+	// Single-step flow when secUID is already known (e.g. Argus 403 upgrade on `/user/<sec_uid>`).
+	targetPageURL := "https://www.douyin.com/about"
+	if secUID != "" {
+		targetPageURL = "https://www.douyin.com/user/" + url.PathEscape(secUID)
+	}
+	if !shareurl.AllowsCredentials("douyinhome", targetPageURL) {
+		return nil, false, startCursor, secUID, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据")
+	}
+
+	cookieHeader := p.resolveCookie(targetPageURL, req)
+	if cookieHeader == "" {
+		return nil, false, startCursor, secUID, contract.ErrUnauthorized("目标接口域名不允许发送抖音登录凭据或缺少有效 Cookie")
+	}
+
+	var cdpCookies []douyin.CDPCookie
+	if !p.hasExplicitRequestCookie(req) && p.sessionStore != nil {
+		cdpCookies = p.sessionStore.CDPCookiesForURL(targetPageURL)
+	}
+
+	softDeadlineMS, softDeadlineUnixMS := computeHomeSoftDeadline(evalCtx, 0)
+	jsExpr := buildDouyinHomeFetchJS(secUID, startCursor, targetCount, maxPages, softDeadlineMS, softDeadlineUnixMS)
+
+	evalFn := p.browserEval
+	if evalFn == nil {
+		evalFn = func(c context.Context, targetURL, cookieHdr string, cookies []douyin.CDPCookie, expr string) (string, error) {
+			return douyin.EvalInDouyinPage(c, douyin.CDPEvalConfig{
+				BrowserBin:   p.browserBin,
+				BrowserProxy: p.browserProxy,
+				TargetURL:    targetURL,
+				CookieHeader: cookieHdr,
+				Cookies:      cookies,
+				EvalJS:       expr,
+			})
+		}
+	}
+
+	rawOut, err := evalFn(evalCtx, targetPageURL, cookieHeader, cdpCookies, jsExpr)
+	if err != nil {
+		return nil, false, startCursor, secUID, mapHomeCDPEvalError(ctx, err)
+	}
+	return parseHomeWorksPayload(ctx, rawOut, secUID, accountID, targetCount, startCursor)
+}
+
+func buildDouyinAccountSearchJS(accountID string, softDeadlineMS int64, softDeadlineUnixMS int64) string {
 	accountIDJSON, _ := json.Marshal(accountID)
 	return fmt.Sprintf(`(async () => {
-	let secUid = %s;
 	const accountId = %s;
-	let cursor = %d;
-	const targetCount = %d;
-	const maxPages = %d;
-	const pageSizeLimit = %d;
-	const deadlineAt = Date.now() + %d;
+	const targetLower = String(accountId || '').trim().toLowerCase();
+	const startedAt = Date.now();
+	const relDeadlineAt = startedAt + %d;
+	const absDeadlineAt = %d;
+	const deadlineAt = (absDeadlineAt > 0 && absDeadlineAt < relDeadlineAt) ? absDeadlineAt : relDeadlineAt;
+	const remainingBudgetMS = () => deadlineAt - Date.now();
 	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 	const isCaptchaVisible = () => {
 		if (typeof document === 'undefined' || !document.querySelectorAll) return false;
-		const nodes = document.querySelectorAll('.captcha_verify_container, #captcha_container');
+		const nodes = document.querySelectorAll('.captcha_verify_container, #captcha_container, iframe[src*="verifycenter/captcha"]');
 		for (const el of nodes) {
 			if (!el || el.id === 'nocaptcha-container') continue;
 			if ((el.offsetWidth || 0) > 10 && (el.offsetHeight || 0) > 10) return true;
@@ -859,100 +1064,239 @@ func buildDouyinHomeFetchJS(secUID string, accountID string, startCursor int64, 
 		return false;
 	};
 
+	const tryResolvePayload = (rawText, httpStatus, verifyHdr) => {
+		if (String(verifyHdr || '').trim() !== '') {
+			return { risk_blocked: true, http_status: Number(httpStatus) || 0 };
+		}
+		if (Number(httpStatus) && Number(httpStatus) !== 200) {
+			return { http_status: Number(httpStatus), risk_blocked: Number(httpStatus) === 429 };
+		}
+		const trimmed = String(rawText || '').trim();
+		if (!trimmed) return null;
+		let sData = null;
+		try { sData = JSON.parse(trimmed); } catch (_) { return null; }
+		if (!sData || typeof sData !== 'object') return null;
+
+		if (typeof sData.status_code === 'number' && sData.status_code !== 0) {
+			return {
+				http_status: 200,
+				status_code: sData.status_code,
+				status_msg: String(sData.status_msg || '')
+			};
+		}
+		if (sData.search_nil_info && String(sData.search_nil_info.search_nil_type || '').toLowerCase().includes('verify')) {
+			return { risk_blocked: true, http_status: 200 };
+		}
+		if (!Array.isArray(sData.user_list)) {
+			return null;
+		}
+		const userList = sData.user_list;
+		for (const entry of userList) {
+			const info = (entry && entry.user_info) || {};
+			const uniq = String(info.unique_id || '').trim().toLowerCase();
+			if (uniq && uniq === targetLower && info.sec_uid) {
+				return { resolved_sec_uid: String(info.sec_uid).trim(), http_status: 200 };
+			}
+		}
+		for (const entry of userList) {
+			const info = (entry && entry.user_info) || {};
+			const uniq = String(info.unique_id || '').trim();
+			const shortId = String(info.short_id || '').trim().toLowerCase();
+			if (!uniq && shortId && shortId === targetLower && info.sec_uid) {
+				return { resolved_sec_uid: String(info.sec_uid).trim(), http_status: 200 };
+			}
+		}
+		return { user_not_found: true, http_status: 200 };
+	};
+
+	const inspectCapturedPayloads = () => {
+		const arr = Array.isArray(window.__omniclipSearchPayloads) ? window.__omniclipSearchPayloads : [];
+		// Prefer native aweme_user_web responses first, then any captured discover/search payload.
+		for (let pass = 0; pass < 2; pass++) {
+			for (let i = arr.length - 1; i >= 0; i--) {
+				const p = arr[i];
+				if (!p) continue;
+				const isUserChannel = String(p.url || '').includes('aweme_user_web');
+				if (pass === 0 && !isUserChannel) continue;
+				if (pass === 1 && isUserChannel) continue;
+				const res = tryResolvePayload(p.text, p.status, p.bdturing);
+				if (res) return res;
+			}
+		}
+		return null;
+	};
+
+	// Phase 1: Wait for Douyin's own /search/<accountID>?type=user native XHR discover/search response.
+	const waitUntil = Math.min(deadlineAt - 1500, startedAt + Math.min(6500, Math.max(2500, Math.floor(remainingBudgetMS() * 0.65))));
+	while (true) {
+		if (isCaptchaVisible()) {
+			return JSON.stringify({ risk_blocked: true, http_status: 429 });
+		}
+		const captured = inspectCapturedPayloads();
+		if (captured) {
+			return JSON.stringify(captured);
+		}
+		if (Date.now() >= waitUntil || remainingBudgetMS() <= 1500) {
+			break;
+		}
+		await sleep(150);
+	}
+
+	// Phase 2: Fallback guarded same-origin fetch from /search/<accountID>?type=user if native XHR did not fire.
+	const remFetch = remainingBudgetMS();
+	if (remFetch <= 500) {
+		return JSON.stringify({ timed_out: true });
+	}
+	const sUrl = '/aweme/v1/web/discover/search/?device_platform=webapp&aid=6383&channel=channel_pc_web'
+		+ '&search_channel=aweme_user_web&keyword=' + encodeURIComponent(accountId)
+		+ '&search_source=normal_search&query_correct_type=1&is_filter_search=0&offset=0&count=10'
+		+ '&need_filter_settings=1&list_type=single'
+		+ '&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&platform=PC';
+
+	const ctrl = new AbortController();
+	const effectiveTimeout = Math.max(1000, Math.min(8000, Math.floor(remFetch)));
+	let timer = null;
+	let capTimer = null;
+	try {
+		const fetchPromise = window.fetch(sUrl, {
+			method: 'GET',
+			credentials: 'include',
+			signal: ctrl.signal,
+			headers: { 'Accept': 'application/json, text/plain, */*' }
+		}).then(async (resp) => {
+			const httpStatus = resp ? resp.status : 0;
+			const verifyHdr = (resp && resp.headers && typeof resp.headers.get === 'function')
+				? (resp.headers.get('bdturing-verify') || resp.headers.get('x-vc-bdturing-parameters') || '')
+				: '';
+			let text = '';
+			if (resp && httpStatus === 200 && String(verifyHdr).trim() === '') {
+				text = await resp.text();
+			}
+			return { ok: true, httpStatus, verifyHdr: String(verifyHdr || ''), text: String(text || '') };
+		}).catch((err) => ({ ok: false, error: String(err || '') }));
+
+		const guardPromise = new Promise((resolve) => {
+			timer = setTimeout(() => {
+				try { ctrl.abort(); } catch (_) {}
+				resolve({ ok: false, timedOut: true, captcha: isCaptchaVisible() });
+			}, effectiveTimeout);
+			capTimer = setInterval(() => {
+				if (isCaptchaVisible()) {
+					try { ctrl.abort(); } catch (_) {}
+					resolve({ ok: false, captcha: true });
+				}
+			}, 250);
+		});
+
+		const outcome = await Promise.race([fetchPromise, guardPromise]);
+		if (!outcome || !outcome.ok) {
+			if (outcome && outcome.captcha) {
+				return JSON.stringify({ risk_blocked: true, http_status: 429 });
+			}
+			if (outcome && outcome.timedOut) {
+				return JSON.stringify({ timed_out: true });
+			}
+			return JSON.stringify({ http_status: 0 });
+		}
+		const resolved = tryResolvePayload(outcome.text, outcome.httpStatus, outcome.verifyHdr);
+		if (resolved) {
+			return JSON.stringify(resolved);
+		}
+		return JSON.stringify({ user_not_found: true, http_status: outcome.httpStatus });
+	} finally {
+		if (timer) clearTimeout(timer);
+		if (capTimer) clearInterval(capTimer);
+	}
+})()`, string(accountIDJSON), softDeadlineMS, softDeadlineUnixMS)
+}
+
+func buildDouyinHomeFetchJS(secUID string, startCursor int64, targetCount int, maxPages int, softDeadlineMS int64, softDeadlineUnixMS int64) string {
+	secUIDJSON, _ := json.Marshal(secUID)
+	return fmt.Sprintf(`(async () => {
+	const secUid = %s;
+	let cursor = %d;
+	const targetCount = %d;
+	const maxPages = %d;
+	const pageSizeLimit = %d;
+	const relDeadlineAt = Date.now() + %d;
+	const absDeadlineAt = %d;
+	const deadlineAt = (absDeadlineAt > 0 && absDeadlineAt < relDeadlineAt) ? absDeadlineAt : relDeadlineAt;
+	const remainingBudgetMS = () => deadlineAt - Date.now();
+	const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+	const isCaptchaVisible = () => {
+		if (typeof document === 'undefined' || !document.querySelectorAll) return false;
+		const nodes = document.querySelectorAll('.captcha_verify_container, #captcha_container, iframe[src*="verifycenter/captcha"]');
+		for (const el of nodes) {
+			if (!el || el.id === 'nocaptcha-container') continue;
+			if ((el.offsetWidth || 0) > 10 && (el.offsetHeight || 0) > 10) return true;
+		}
+		return false;
+	};
+
+	const fetchWithGuard = async (targetUrl, timeoutMs) => {
+		const ctrl = new AbortController();
+		const effectiveTimeout = Math.max(1000, Math.min(8000, Math.floor(timeoutMs)));
+		let timer = null;
+		let capTimer = null;
+		try {
+			const fetchPromise = window.fetch(targetUrl, {
+				method: 'GET',
+				credentials: 'include',
+				signal: ctrl.signal,
+				headers: { 'Accept': 'application/json, text/plain, */*' }
+			}).then(async (resp) => {
+				const httpStatus = resp ? resp.status : 0;
+				const verifyHdr = (resp && resp.headers && typeof resp.headers.get === 'function')
+					? (resp.headers.get('bdturing-verify') || resp.headers.get('x-vc-bdturing-parameters') || '')
+					: '';
+				let text = '';
+				if (resp && httpStatus === 200 && String(verifyHdr).trim() === '') {
+					text = await resp.text();
+				}
+				return { ok: true, httpStatus, verifyHdr: String(verifyHdr || ''), text: String(text || '') };
+			}).catch((err) => ({ ok: false, error: String(err || '') }));
+
+			const guardPromise = new Promise((resolve) => {
+				timer = setTimeout(() => {
+					try { ctrl.abort(); } catch (_) {}
+					resolve({ ok: false, timedOut: true, captcha: isCaptchaVisible() });
+				}, effectiveTimeout);
+				capTimer = setInterval(() => {
+					if (isCaptchaVisible()) {
+						try { ctrl.abort(); } catch (_) {}
+						resolve({ ok: false, captcha: true });
+					}
+				}, 250);
+			});
+
+			return await Promise.race([fetchPromise, guardPromise]);
+		} finally {
+			if (timer) clearTimeout(timer);
+			if (capTimer) clearInterval(capTimer);
+		}
+	};
+
 	const items = [];
 	let hasMore = true;
 	let riskBlocked = false;
-	let userNotFound = false;
+	let timedOut = false;
+	let nonJsonResponse = false;
 	let lastHttpStatus = 0;
 	let lastStatusCode = 0;
 	let lastStatusMsg = '';
 	let hasAwemeList = false;
-
-	// Step 1: When queried by Douyin account ID (unique_id / short_id), resolve exact matching sec_uid first.
-	if (!secUid && accountId) {
-		if (isCaptchaVisible()) {
-			return JSON.stringify({ risk_blocked: true, aweme_list: [] });
-		}
-		const remSearch = deadlineAt - Date.now();
-		const sCtrl = new AbortController();
-		const sTimer = setTimeout(() => sCtrl.abort(), Math.min(8000, Math.max(1500, remSearch)));
-		try {
-			const sUrl = '/aweme/v1/web/discover/search/?device_platform=webapp&aid=6383&channel=channel_pc_web'
-				+ '&search_channel=aweme_user_web&keyword=' + encodeURIComponent(accountId)
-				+ '&search_source=normal_search&query_correct_type=1&is_filter_search=0&offset=0&count=10'
-				+ '&need_filter_settings=1&list_type=single';
-			const sResp = await window.fetch(sUrl, {
-				method: 'GET',
-				credentials: 'include',
-				signal: sCtrl.signal,
-				headers: { 'Accept': 'application/json, text/plain, */*' }
-			});
-			lastHttpStatus = sResp ? sResp.status : 0;
-			if (sResp && sResp.headers && typeof sResp.headers.get === 'function') {
-				const vHdr = sResp.headers.get('bdturing-verify') || sResp.headers.get('x-vc-bdturing-parameters') || '';
-				if (String(vHdr).trim() !== '') {
-					return JSON.stringify({ risk_blocked: true, http_status: lastHttpStatus, aweme_list: [] });
-				}
-			}
-			if (!sResp || sResp.status !== 200) {
-				return JSON.stringify({
-					http_status: lastHttpStatus,
-					risk_blocked: Boolean(sResp && sResp.status === 429),
-					aweme_list: []
-				});
-			}
-			const sText = await sResp.text();
-			const sData = JSON.parse(String(sText || '{}'));
-			if (typeof sData.status_code === 'number' && sData.status_code !== 0) {
-				return JSON.stringify({
-					http_status: 200,
-					status_code: sData.status_code,
-					status_msg: String(sData.status_msg || ''),
-					aweme_list: []
-				});
-			}
-			if (sData.search_nil_info && String(sData.search_nil_info.search_nil_type || '').toLowerCase().includes('verify')) {
-				return JSON.stringify({ risk_blocked: true, http_status: 200, aweme_list: [] });
-			}
-			const targetLower = String(accountId).trim().toLowerCase();
-			const userList = Array.isArray(sData.user_list) ? sData.user_list : [];
-			for (const entry of userList) {
-				const info = (entry && entry.user_info) || {};
-				const uniq = String(info.unique_id || '').trim().toLowerCase();
-				if (uniq && uniq === targetLower && info.sec_uid) {
-					secUid = String(info.sec_uid).trim();
-					break;
-				}
-			}
-			if (!secUid) {
-				for (const entry of userList) {
-					const info = (entry && entry.user_info) || {};
-					const uniq = String(info.unique_id || '').trim();
-					const shortId = String(info.short_id || '').trim().toLowerCase();
-					if (!uniq && shortId && shortId === targetLower && info.sec_uid) {
-						secUid = String(info.sec_uid).trim();
-						break;
-					}
-				}
-			}
-			if (!secUid) {
-				userNotFound = true;
-				return JSON.stringify({ user_not_found: true, http_status: 200, aweme_list: [] });
-			}
-		} catch (_) {
-			return JSON.stringify({ http_status: lastHttpStatus, aweme_list: [] });
-		} finally {
-			clearTimeout(sTimer);
-		}
-	}
 
 	for (let page = 0; secUid && hasMore && items.length < targetCount && page < maxPages; page++) {
 		if (isCaptchaVisible()) {
 			riskBlocked = true;
 			break;
 		}
-		const rem = deadlineAt - Date.now();
-		if (rem <= 500) break;
+		const rem = remainingBudgetMS();
+		if (rem <= 500) {
+			if (items.length === 0) timedOut = true;
+			break;
+		}
 		if (page > 0) await sleep(120);
 
 		const count = Math.min(pageSizeLimit, targetCount - items.length);
@@ -963,40 +1307,36 @@ func buildDouyinHomeFetchJS(secUID string, accountID string, startCursor int64, 
 			+ '&publish_video_strategy_type=2&pc_client_type=1&version_code=170400&version_name=17.4.0'
 			+ '&cookie_enabled=true&platform=PC';
 
-		const ctrl = new AbortController();
-		const timer = setTimeout(() => ctrl.abort(), Math.min(8000, Math.max(1000, rem)));
-		let text = '';
-		try {
-			const resp = await window.fetch(url, {
-				method: 'GET',
-				credentials: 'include',
-				signal: ctrl.signal,
-				headers: { 'Accept': 'application/json, text/plain, */*' }
-			});
-			lastHttpStatus = resp ? resp.status : 0;
-			if (resp && resp.headers && typeof resp.headers.get === 'function') {
-				const verifyHdr = resp.headers.get('bdturing-verify') || resp.headers.get('x-vc-bdturing-parameters') || '';
-				if (String(verifyHdr).trim() !== '') {
-					riskBlocked = true;
-					break;
-				}
+		const outcome = await fetchWithGuard(url, rem);
+		if (!outcome || !outcome.ok) {
+			if (outcome && outcome.captcha) {
+				riskBlocked = true;
+			} else if (outcome && outcome.timedOut) {
+				timedOut = true;
 			}
-			if (!resp || resp.status !== 200) {
-				if (resp && resp.status === 429) riskBlocked = true;
-				break;
-			}
-			text = await resp.text();
-		} catch (_) {
 			break;
-		} finally {
-			clearTimeout(timer);
+		}
+		lastHttpStatus = outcome.httpStatus || 0;
+		if (String(outcome.verifyHdr || '').trim() !== '') {
+			riskBlocked = true;
+			break;
+		}
+		if (lastHttpStatus !== 200) {
+			if (lastHttpStatus === 429) riskBlocked = true;
+			break;
 		}
 
-		const trimmed = String(text || '').trim();
+		const trimmed = String(outcome.text || '').trim();
 		if (!trimmed) break;
 		let data = null;
-		try { data = JSON.parse(trimmed); } catch (_) { break; }
-		if (!data || typeof data !== 'object') break;
+		try { data = JSON.parse(trimmed); } catch (_) {
+			nonJsonResponse = true;
+			break;
+		}
+		if (!data || typeof data !== 'object') {
+			nonJsonResponse = true;
+			break;
+		}
 
 		if (typeof data.status_code === 'number' && data.status_code !== 0) {
 			lastStatusCode = data.status_code;
@@ -1026,17 +1366,18 @@ func buildDouyinHomeFetchJS(secUID string, accountID string, startCursor int64, 
 
 	return JSON.stringify({
 		resolved_sec_uid: secUid,
-		user_not_found: userNotFound,
 		http_status: lastHttpStatus,
 		status_code: lastStatusCode,
 		status_msg: lastStatusMsg,
 		has_more: hasMore,
 		max_cursor: cursor,
 		risk_blocked: riskBlocked,
+		timed_out: timedOut,
+		non_json_response: nonJsonResponse,
 		has_aweme_list: hasAwemeList,
 		aweme_list: items
 	});
-})()`, secUIDJSON, accountIDJSON, startCursor, targetCount, maxPages, pageSizeLimit, softDeadlineMS)
+})()`, string(secUIDJSON), startCursor, targetCount, maxPages, pageSizeLimit, softDeadlineMS, softDeadlineUnixMS)
 }
 
 func formatHomeAwemeItem(ctx context.Context, aweme map[string]any, idx int) *contract.MediaData {

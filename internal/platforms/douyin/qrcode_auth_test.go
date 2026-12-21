@@ -1612,3 +1612,84 @@ func TestCDPProcessTreeAttachAndKillTree(t *testing.T) {
 		t.Fatalf("expected KillTree to terminate helper process promptly")
 	}
 }
+
+func TestWithDouyinCDPPage_SameTabMultiStepAndCredentialBoundary(t *testing.T) {
+	ctx := context.Background()
+
+	// Static checks: readiness probe accepts interactive||complete (avoiding 12s stalls on /user/ pages),
+	// guards verifycenter/captcha iframes, excludes #nocaptcha-container, and enforces optional pathname prefix.
+	if !strings.Contains(jsCheckDouyinPageReadyAndCaptcha, "state === 'interactive' || state === 'complete'") {
+		t.Fatalf("jsCheckDouyinPageReadyAndCaptcha must accept interactive or complete state: %s", jsCheckDouyinPageReadyAndCaptcha)
+	}
+	if !strings.Contains(jsCheckDouyinPageReadyAndCaptcha, `iframe[src*="verifycenter/captcha"]`) {
+		t.Fatalf("jsCheckDouyinPageReadyAndCaptcha must detect verifycenter captcha iframes: %s", jsCheckDouyinPageReadyAndCaptcha)
+	}
+	userProbe := buildDouyinPageReadyProbeJS("/user/")
+	if !strings.Contains(userProbe, `path.startsWith("/user/")`) || !strings.Contains(userProbe, "nocaptcha-container") {
+		t.Fatalf("buildDouyinPageReadyProbeJS missing pathname prefix or nocaptcha guard: %s", userProbe)
+	}
+
+	var (
+		launchCount atomic.Int32
+		captured    *mockDouyinBrowserPage
+		probeExprs  []string
+	)
+	err := WithDouyinCDPPage(ctx, CDPSessionConfig{
+		CookieURL:    "https://www.douyin.com/search/618554732?type=user",
+		CookieHeader: "sessionid=dy_multi_step_sid; ttwid=dy_ttwid",
+		PreNavScript: "window.__preNavInstalled = true;",
+		Timeout:      5 * time.Second,
+		Launcher: func(_ context.Context, _, initialURL string) (browserPageHandle, error) {
+			launchCount.Add(1)
+			mp := &mockDouyinBrowserPage{currentURL: initialURL}
+			mp.evalHandler = func(curURL, expr string, awaitPromise bool) (string, error) {
+				if !awaitPromise {
+					probeExprs = append(probeExprs, expr)
+					return `{"ready":true,"captcha":false}`, nil
+				}
+				if strings.Contains(curURL, "/search/") {
+					return `{"resolved_sec_uid":"MS4wLjABAAAA_target_123"}`, nil
+				}
+				return `{"aweme_list":[{"aweme_id":"1"}]}`, nil
+			}
+			captured = mp
+			return mp, nil
+		},
+	}, func(sessCtx context.Context, page *CDPPage) error {
+		out1, err := page.NavigateAndEval(sessCtx, "https://www.douyin.com/search/618554732?type=user", "(async()=>'s1')()")
+		if err != nil || !strings.Contains(out1, "MS4wLjABAAAA_target_123") {
+			t.Fatalf("step 1 NavigateAndEval unexpected: out=%q err=%v", out1, err)
+		}
+		out2, err := page.NavigateAndEvalWithPathPrefix(sessCtx, "https://www.douyin.com/user/MS4wLjABAAAA_target_123", "/user/", "(async()=>'s2')()")
+		if err != nil || !strings.Contains(out2, `"aweme_id":"1"`) {
+			t.Fatalf("step 2 NavigateAndEvalWithPathPrefix unexpected: out=%q err=%v", out2, err)
+		}
+		// Credential boundary: authenticated tab must refuse navigating to non-Douyin origin.
+		_, blockedErr := page.NavigateAndEval(sessCtx, "https://evil.example.com/user/MS4wLjABAAAA_target_123", "(async()=>'bad')()")
+		var appErr *contract.AppError
+		if !errors.As(blockedErr, &appErr) || appErr.Code != contract.CodeUnauthorized {
+			t.Fatalf("expected 401 when navigating credentialed CDP tab to evil host, got %v", blockedErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithDouyinCDPPage returned error: %v", err)
+	}
+	if launchCount.Load() != 1 {
+		t.Fatalf("expected single browser launch across two-step navigation, got %d", launchCount.Load())
+	}
+	if captured == nil || !captured.closed.Load() {
+		t.Fatalf("expected browser session closed after WithDouyinCDPPage")
+	}
+	if len(captured.initScripts) != 1 || captured.initScripts[0] != "window.__preNavInstalled = true;" {
+		t.Fatalf("expected PreNavScript installed via AddScriptOnNewDocument before navigation, got %v", captured.initScripts)
+	}
+	if len(captured.navHistory) != 2 ||
+		captured.navHistory[0] != "https://www.douyin.com/search/618554732?type=user" ||
+		captured.navHistory[1] != "https://www.douyin.com/user/MS4wLjABAAAA_target_123" {
+		t.Fatalf("unexpected navHistory (evil host must not have been navigated): %v", captured.navHistory)
+	}
+	if len(probeExprs) < 2 || !strings.Contains(probeExprs[1], `path.startsWith("/user/")`) {
+		t.Fatalf("expected step 2 readiness probe to check /user/ path prefix, got %v", probeExprs)
+	}
+}

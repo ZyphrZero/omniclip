@@ -166,13 +166,34 @@ type CDPEvalConfig struct {
 	TargetURL    string
 	CookieHeader string
 	Cookies      []CDPCookie
+	PreNavScript string
 	EvalJS       string
 	Timeout      time.Duration
 	Launcher     browserLauncherFunc
 }
 
+// CDPSessionConfig configures an ephemeral headless Douyin browser tab capable of executing
+// one or more credential-bounded navigations and async JS evaluations before the browser closes.
+type CDPSessionConfig struct {
+	BrowserBin   string
+	BrowserProxy string
+	CookieURL    string
+	CookieHeader string
+	Cookies      []CDPCookie
+	PreNavScript string
+	Timeout      time.Duration
+	Launcher     browserLauncherFunc
+}
+
+// CDPPage wraps an active ephemeral headless Douyin tab with credential-domain enforcement,
+// WAF readiness / visible-CAPTCHA detection, and transient navigation retry.
+type CDPPage struct {
+	handle         browserPageHandle
+	hasCredentials bool
+}
+
 const jsCheckDouyinPageReadyAndCaptcha = `(() => {
-	const captchaNodes = document.querySelectorAll('.captcha_verify_container, #captcha_container');
+	const captchaNodes = document.querySelectorAll('.captcha_verify_container, #captcha_container, iframe[src*="verifycenter/captcha"]');
 	for (const el of captchaNodes) {
 		if (el && el.id !== 'nocaptcha-container' && el.offsetWidth > 10 && el.offsetHeight > 10) {
 			return JSON.stringify({ ready: true, captcha: true });
@@ -185,26 +206,49 @@ const jsCheckDouyinPageReadyAndCaptcha = `(() => {
 	const state = String(document.readyState || '');
 	const hasBdms = Boolean(window.bdms);
 	const fetchWrapped = typeof window.fetch === 'function' && !String(window.fetch).includes('[native code]');
-	const ready = state === 'complete' && hasBdms && fetchWrapped;
+	const ready = (state === 'interactive' || state === 'complete') && hasBdms && fetchWrapped;
 	return JSON.stringify({ ready, captcha: false });
 })()`
 
-// EvalInDouyinPage launches an ephemeral headless browser tab (`about:blank`), optionally injects
-// sanitized `.douyin.com` cookies when CookieHeader is non-empty and TargetURL is an allowlisted
-// Douyin credential host, navigates to TargetURL, checks for any real visible CAPTCHA DOM (excluding
-// Douyin's hidden 0x0 `#nocaptcha-container`), evaluates async Promise JS (`awaitPromise: true`),
-// and always terminates the browser and deletes its temporary `--user-data-dir`.
-func EvalInDouyinPage(ctx context.Context, cfg CDPEvalConfig) (string, error) {
+func buildDouyinPageReadyProbeJS(expectedPathPrefix string) string {
+	prefix := strings.TrimSpace(expectedPathPrefix)
+	if prefix == "" {
+		return jsCheckDouyinPageReadyAndCaptcha
+	}
+	prefixJSON, _ := json.Marshal(prefix)
+	return fmt.Sprintf(`(() => {
+	const captchaNodes = document.querySelectorAll('.captcha_verify_container, #captcha_container, iframe[src*="verifycenter/captcha"]');
+	for (const el of captchaNodes) {
+		if (el && el.id !== 'nocaptcha-container' && el.offsetWidth > 10 && el.offsetHeight > 10) {
+			return JSON.stringify({ ready: true, captcha: true });
+		}
+	}
+	const href = String(location.href || '');
+	if (!href || href === 'about:blank') {
+		return JSON.stringify({ ready: false, captcha: false });
+	}
+	const path = String(location.pathname || '');
+	if (!path.startsWith(%s)) {
+		return JSON.stringify({ ready: false, captcha: false });
+	}
+	const state = String(document.readyState || '');
+	const hasBdms = Boolean(window.bdms);
+	const fetchWrapped = typeof window.fetch === 'function' && !String(window.fetch).includes('[native code]');
+	const ready = (state === 'interactive' || state === 'complete') && hasBdms && fetchWrapped;
+	return JSON.stringify({ ready, captcha: false });
+})()`, string(prefixJSON))
+}
+
+// WithDouyinCDPPage launches one ephemeral headless browser tab (`about:blank`), optionally installs
+// a pre-navigation script via `Page.addScriptToEvaluateOnNewDocument` and injects sanitized `.douyin.com`
+// cookies when CookieURL is an allowlisted Douyin credential host, invokes fn, and always closes the
+// browser and removes its temporary `--user-data-dir`.
+func WithDouyinCDPPage(ctx context.Context, cfg CDPSessionConfig, fn func(ctx context.Context, page *CDPPage) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	targetURL := strings.TrimSpace(cfg.TargetURL)
-	if targetURL == "" {
-		return "", errors.New("douyin: empty CDP target URL")
-	}
-	evalJS := strings.TrimSpace(cfg.EvalJS)
-	if evalJS == "" {
-		return "", errors.New("douyin: empty CDP EvalJS expression")
+	if fn == nil {
+		return errors.New("douyin: nil CDP session callback")
 	}
 
 	if cfg.Timeout > 0 {
@@ -224,35 +268,78 @@ func EvalInDouyinPage(ctx context.Context, cfg CDPEvalConfig) (string, error) {
 
 	page, err := launcher(ctx, cfg.BrowserBin, "about:blank")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer page.Close()
 
-	if shareurl.AllowsCredentials("douyin", targetURL) {
+	if preNav := strings.TrimSpace(cfg.PreNavScript); preNav != "" {
+		if installer, ok := page.(browserNewDocumentScriptInstaller); ok {
+			if err := installer.AddScriptOnNewDocument(ctx, preNav); err != nil {
+				return err
+			}
+		}
+	}
+
+	hasCredentials := false
+	cookieURL := strings.TrimSpace(cfg.CookieURL)
+	if cookieURL != "" && shareurl.AllowsCredentials("douyin", cookieURL) {
 		var cookies []CDPCookie
 		if len(cfg.Cookies) > 0 {
-			cookies = sanitizeDouyinCDPCookiesForInjection(cfg.Cookies, targetURL)
+			cookies = sanitizeDouyinCDPCookiesForInjection(cfg.Cookies, cookieURL)
 		} else if rawCookie := strings.TrimSpace(cfg.CookieHeader); rawCookie != "" {
 			cookies = parseDouyinCookieHeaderToCDPCookies(rawCookie, ".douyin.com")
 		}
 		if len(cookies) > 0 {
 			if err := page.SetCookies(ctx, cookies); err != nil {
-				return "", err
+				return err
 			}
+			hasCredentials = true
 		}
 	}
 
-	if err := page.Navigate(ctx, targetURL); err != nil {
+	return fn(ctx, &CDPPage{
+		handle:         page,
+		hasCredentials: hasCredentials,
+	})
+}
+
+// NavigateAndEval navigates the active tab to targetURL, waits for WAF/bdms readiness and verifies no
+// visible CAPTCHA gate is present, evaluates evalJS (`awaitPromise: true`), and retries transient
+// navigation context destruction errors.
+func (p *CDPPage) NavigateAndEval(ctx context.Context, targetURL string, evalJS string) (string, error) {
+	return p.NavigateAndEvalWithPathPrefix(ctx, targetURL, "", evalJS)
+}
+
+// NavigateAndEvalWithPathPrefix behaves like NavigateAndEval while also requiring `location.pathname`
+// to start with expectedPathPrefix before readiness succeeds (preventing stale-document evaluation
+// across same-tab multi-step navigations such as `/search/...` -> `/user/...`).
+func (p *CDPPage) NavigateAndEvalWithPathPrefix(ctx context.Context, targetURL string, expectedPathPrefix string, evalJS string) (string, error) {
+	if p == nil || p.handle == nil {
+		return "", ErrCDPClosed
+	}
+	targetURL = strings.TrimSpace(targetURL)
+	if targetURL == "" {
+		return "", errors.New("douyin: empty CDP target URL")
+	}
+	evalJS = strings.TrimSpace(evalJS)
+	if evalJS == "" {
+		return "", errors.New("douyin: empty CDP EvalJS expression")
+	}
+	if p.hasCredentials && !shareurl.AllowsCredentials("douyin", targetURL) {
+		return "", contract.ErrUnauthorized("目标页面域名不允许携带抖音登录凭据")
+	}
+
+	if err := p.handle.Navigate(ctx, targetURL); err != nil {
 		return "", err
 	}
 
 	var out string
 	for attempt := 0; attempt <= 2; attempt++ {
-		if err := waitDouyinPageReadyNoCaptcha(ctx, page); err != nil {
+		if err := waitDouyinPageReadyNoCaptchaForPrefix(ctx, p.handle, expectedPathPrefix); err != nil {
 			return "", err
 		}
 		var evalErr error
-		out, evalErr = page.EvalString(ctx, evalJS, true)
+		out, evalErr = p.handle.EvalString(ctx, evalJS, true)
 		if evalErr == nil {
 			break
 		}
@@ -275,10 +362,46 @@ func EvalInDouyinPage(ctx context.Context, cfg CDPEvalConfig) (string, error) {
 	}
 
 	// Post-check visible CAPTCHA DOM when EvalJS returned empty or non-JSON output.
-	if err := checkDouyinVisibleCaptchaOnce(ctx, page); err != nil {
+	if err := checkDouyinVisibleCaptchaOnce(ctx, p.handle); err != nil {
 		return "", err
 	}
 
+	return out, nil
+}
+
+// EvalInDouyinPage launches an ephemeral headless browser tab (`about:blank`), optionally injects
+// sanitized `.douyin.com` cookies when CookieHeader is non-empty and TargetURL is an allowlisted
+// Douyin credential host, navigates to TargetURL, checks for any real visible CAPTCHA DOM (excluding
+// Douyin's hidden 0x0 `#nocaptcha-container`), evaluates async Promise JS (`awaitPromise: true`),
+// and always terminates the browser and deletes its temporary `--user-data-dir`.
+func EvalInDouyinPage(ctx context.Context, cfg CDPEvalConfig) (string, error) {
+	targetURL := strings.TrimSpace(cfg.TargetURL)
+	if targetURL == "" {
+		return "", errors.New("douyin: empty CDP target URL")
+	}
+	evalJS := strings.TrimSpace(cfg.EvalJS)
+	if evalJS == "" {
+		return "", errors.New("douyin: empty CDP EvalJS expression")
+	}
+
+	var out string
+	err := WithDouyinCDPPage(ctx, CDPSessionConfig{
+		BrowserBin:   cfg.BrowserBin,
+		BrowserProxy: cfg.BrowserProxy,
+		CookieURL:    targetURL,
+		CookieHeader: cfg.CookieHeader,
+		Cookies:      cfg.Cookies,
+		PreNavScript: cfg.PreNavScript,
+		Timeout:      cfg.Timeout,
+		Launcher:     cfg.Launcher,
+	}, func(sessCtx context.Context, page *CDPPage) error {
+		var evalErr error
+		out, evalErr = page.NavigateAndEval(sessCtx, targetURL, evalJS)
+		return evalErr
+	})
+	if err != nil {
+		return "", err
+	}
 	return out, nil
 }
 
@@ -298,9 +421,14 @@ type douyinPageReadyProbe struct {
 }
 
 func waitDouyinPageReadyNoCaptcha(ctx context.Context, page browserPageHandle) error {
+	return waitDouyinPageReadyNoCaptchaForPrefix(ctx, page, "")
+}
+
+func waitDouyinPageReadyNoCaptchaForPrefix(ctx context.Context, page browserPageHandle, expectedPathPrefix string) error {
+	probeJS := buildDouyinPageReadyProbeJS(expectedPathPrefix)
 	deadline := time.Now().Add(cdpPageReadyBudget)
 	for {
-		raw, err := page.EvalString(ctx, jsCheckDouyinPageReadyAndCaptcha, false)
+		raw, err := page.EvalString(ctx, probeJS, false)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()

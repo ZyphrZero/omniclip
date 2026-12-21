@@ -579,33 +579,36 @@ func TestParse_BareDouyinUniqueIDRejectedAndSelfProfileResolution(t *testing.T) 
 
 func TestParse_DouyinAccountIDLookupViaCDPAndExactNotFound(t *testing.T) {
 	const (
-		anchorSelfSecUID = "MS4wLjABAAAA_self_anchor_001"
-		targetSecUID     = "MS4wLjABAAAAY6Qwlsihn2FMHkGABTlwOQvKDZXTmnWKz1UXEhTn_4E"
+		targetSecUID = "MS4wLjABAAAAY6Qwlsihn2FMHkGABTlwOQvKDZXTmnWKz1UXEhTn_4E"
 	)
 	t.Setenv("DOUYIN_COOKIE", "sessionid=acct_lookup_cookie")
 
+	var httpHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
-		if origHost == "www.douyin.com" && r.URL.Path == "/aweme/v1/web/user/profile/self/" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status_code":0,"user":{"sec_uid":"` + anchorSelfSecUID + `"}}`))
-			return
-		}
+		httpHits.Add(1)
 		http.NotFound(w, r)
 	}))
 	defer srv.Close()
 
-	var capturedAnchor string
-	var capturedJS string
+	var (
+		capturedTargets []string
+		capturedExprs   []string
+	)
 	zeroDelay := time.Duration(0)
 	parser := NewWithOptions(Options{
 		Client:            httpxtest.NewHostRewriteClient(srv),
 		PageDelay:         &zeroDelay,
 		EnableBrowserAuth: true,
 		BrowserEval: func(ctx context.Context, targetURL, cookieHeader string, cdpCookies []douyin.CDPCookie, asyncJSExpr string) (string, error) {
-			capturedAnchor = targetURL
-			capturedJS = asyncJSExpr
-			if strings.Contains(asyncJSExpr, `"618554732"`) {
+			capturedTargets = append(capturedTargets, targetURL)
+			capturedExprs = append(capturedExprs, asyncJSExpr)
+			if strings.HasPrefix(targetURL, "https://www.douyin.com/search/") {
+				if strings.Contains(asyncJSExpr, `"618554732"`) {
+					return `{"resolved_sec_uid":"` + targetSecUID + `","http_status":200}`, nil
+				}
+				return `{"user_not_found":true,"http_status":200}`, nil
+			}
+			if targetURL == "https://www.douyin.com/user/"+targetSecUID {
 				return `{
 					"resolved_sec_uid": "` + targetSecUID + `",
 					"http_status": 200,
@@ -624,31 +627,122 @@ func TestParse_DouyinAccountIDLookupViaCDPAndExactNotFound(t *testing.T) {
 					]
 				}`, nil
 			}
-			return `{"user_not_found": true, "http_status": 200, "aweme_list": []}`, nil
+			return `{}`, errors.New("unexpected targetURL: " + targetURL)
 		},
 	})
 
-	// 1. Exact Douyin account ID ("@618554732" -> "618554732") resolves sec_uid and returns works + pagination.sec_uid.
+	// 1. Exact Douyin account ID ("@618554732" -> "618554732") resolves via `/search/618554732?type=user`
+	// and fetches works on `/user/<targetSecUID>` without any `/user/profile/self/` HTTP round-trip.
 	res, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: "@618554732"})
 	if err != nil {
 		t.Fatalf("Parse(@618554732) failed: %v", err)
 	}
-	if capturedAnchor != "https://www.douyin.com/user/"+anchorSelfSecUID {
-		t.Errorf("expected fast self profile anchor URL, got %q", capturedAnchor)
+	if httpHits.Load() != 0 {
+		t.Errorf("expected 0 outbound HTTP calls during account ID lookup, got %d", httpHits.Load())
 	}
-	if !strings.Contains(capturedJS, `"618554732"`) {
-		t.Errorf("expected normalized accountId in JS")
+	if len(capturedTargets) != 2 ||
+		capturedTargets[0] != "https://www.douyin.com/search/618554732?type=user" ||
+		capturedTargets[1] != "https://www.douyin.com/user/"+targetSecUID {
+		t.Fatalf("unexpected 2-step CDP targets: %v", capturedTargets)
+	}
+	if !strings.Contains(capturedExprs[0], `"618554732"`) || !strings.Contains(capturedExprs[1], targetSecUID) {
+		t.Errorf("expected normalized accountId in step 1 JS and resolved sec_uid in step 2 JS")
 	}
 	pag, ok := res.ExtraFields["pagination"].(Pagination)
 	if !ok || pag.SecUID != targetSecUID || !pag.HasMore {
 		t.Fatalf("expected pagination.SecUID=%q, got %+v", targetSecUID, res.ExtraFields["pagination"])
 	}
 
-	// 2. Non-existent Douyin account ID returns 404 NotFound (never mismatched to similar accounts).
+	// 2. Non-existent Douyin account ID stops at step 1 and returns 404 NotFound (never mismatches similar accounts).
+	capturedTargets = nil
 	_, err = parser.Parse(context.Background(), &registry.ParseRequest{ID: "nonexistent_account_999"})
 	var appErr *contract.AppError
 	if !errors.As(err, &appErr) || appErr.Code != contract.CodeNotFound {
 		t.Fatalf("expected 404 NotFound for unmatched account ID, got %v", err)
+	}
+	if len(capturedTargets) != 1 || capturedTargets[0] != "https://www.douyin.com/search/nonexistent_account_999?type=user" {
+		t.Fatalf("expected only step 1 search call for not-found ID, got %v", capturedTargets)
+	}
+}
+
+func TestParse_DouyinHomeCDPGuardErrorsAndJSInvariants(t *testing.T) {
+	t.Setenv("DOUYIN_COOKIE", "sessionid=guard_test_cookie")
+
+	// 1. Static invariants: PreNav XHR observer must NOT touch window.fetch (preserving bdms readiness detection);
+	// search & post JS must race window.fetch against live CAPTCHA + timeout guards and enforce absolute deadlines.
+	if strings.Contains(jsDouyinSearchResponseObserver, "window.fetch") {
+		t.Fatalf("jsDouyinSearchResponseObserver must not hook window.fetch before bdms")
+	}
+	if !strings.Contains(jsDouyinSearchResponseObserver, "/aweme/v1/web/discover/search") {
+		t.Fatalf("jsDouyinSearchResponseObserver missing discover/search URL filter")
+	}
+	searchJS := buildDouyinAccountSearchJS("618554732", 8000, time.Now().Add(8*time.Second).UnixMilli())
+	worksJS := buildDouyinHomeFetchJS("MS4wLjABAAAA_test", 0, 18, 1, 8000, time.Now().Add(8*time.Second).UnixMilli())
+	for name, js := range map[string]string{
+		"buildDouyinAccountSearchJS": searchJS,
+		"buildDouyinHomeFetchJS":     worksJS,
+	} {
+		for _, mustHave := range []string{
+			"Promise.race",
+			"isCaptchaVisible",
+			"nocaptcha-container",
+			`iframe[src*="verifycenter/captcha"]`,
+			"absDeadlineAt",
+		} {
+			if !strings.Contains(js, mustHave) {
+				t.Errorf("%s missing required guard token %q", name, mustHave)
+			}
+		}
+	}
+
+	// 2. Step 1 CAPTCHA / risk_blocked returns 429 immediately without executing step 2.
+	zeroDelay := time.Duration(0)
+	var stepCount int
+	pRisk := NewWithOptions(Options{
+		PageDelay:         &zeroDelay,
+		EnableBrowserAuth: true,
+		BrowserEval: func(ctx context.Context, targetURL, cookieHeader string, cdpCookies []douyin.CDPCookie, asyncJSExpr string) (string, error) {
+			stepCount++
+			return `{"risk_blocked":true,"http_status":429}`, nil
+		},
+	})
+	_, err := pRisk.Parse(context.Background(), &registry.ParseRequest{ID: "618554732"})
+	var appErr *contract.AppError
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeTooManyRequests {
+		t.Fatalf("expected 429 TooManyRequests on step 1 risk_blocked, got %v", err)
+	}
+	if stepCount != 1 {
+		t.Fatalf("expected step 2 skipped when step 1 is risk_blocked, got %d calls", stepCount)
+	}
+
+	// 3. Step 1 timed_out returns 504 GatewayTimeout.
+	pTimeout := NewWithOptions(Options{
+		PageDelay:         &zeroDelay,
+		EnableBrowserAuth: true,
+		BrowserEval: func(ctx context.Context, targetURL, cookieHeader string, cdpCookies []douyin.CDPCookie, asyncJSExpr string) (string, error) {
+			return `{"timed_out":true}`, nil
+		},
+	})
+	_, err = pTimeout.Parse(context.Background(), &registry.ParseRequest{ID: "618554732"})
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeGatewayTimeout {
+		t.Fatalf("expected 504 GatewayTimeout on step 1 timed_out, got %v", err)
+	}
+
+	// 4. Step 2 non_json_response (e.g. HTML returned on HTTP 200) returns 500 InternalError (not misleading 404).
+	const secUID = "MS4wLjABAAAA_html_resp_test_1"
+	pHTML := NewWithOptions(Options{
+		PageDelay:         &zeroDelay,
+		EnableBrowserAuth: true,
+		BrowserEval: func(ctx context.Context, targetURL, cookieHeader string, cdpCookies []douyin.CDPCookie, asyncJSExpr string) (string, error) {
+			if strings.HasPrefix(targetURL, "https://www.douyin.com/search/") {
+				return `{"resolved_sec_uid":"` + secUID + `","http_status":200}`, nil
+			}
+			return `{"resolved_sec_uid":"` + secUID + `","http_status":200,"non_json_response":true,"aweme_list":[]}`, nil
+		},
+	})
+	_, err = pHTML.Parse(context.Background(), &registry.ParseRequest{ID: "618554732"})
+	if !errors.As(err, &appErr) || appErr.Code != contract.CodeInternalError {
+		t.Fatalf("expected 500 InternalError on non_json_response, got %v", err)
 	}
 }
 

@@ -1331,6 +1331,78 @@ func TestServerEffectiveParseTimeoutExpansionForIncludeComments(t *testing.T) {
 	}
 }
 
+func TestServerEffectiveParseTimeoutExpansionForDouyinHome(t *testing.T) {
+	newHomeTimeoutServer := func(t *testing.T, parseTimeout time.Duration, outRem *atomic.Int64) http.Handler {
+		t.Helper()
+		reg := registry.New()
+		reg.MustRegister(&mockPlatform{
+			name:    "douyinhome",
+			domains: []string{"douyin.com/user/"},
+			fn: func(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
+				if dl, ok := ctx.Deadline(); ok {
+					outRem.Store(time.Until(dl).Milliseconds())
+				} else {
+					outRem.Store(-1)
+				}
+				return registry.NewCustomResult([]any{}, "ok"), nil
+			},
+		})
+		reg.RegisterAlias("douyin-home", "douyinhome")
+		reg.RegisterAlias("dyzy", "douyinhome")
+		srv, err := New(Dependencies{
+			Config: Config{
+				ParseTimeout: parseTimeout,
+				RateLimitRPS: -1,
+			},
+			Registry: reg,
+			Logger:   newSilentLogger(),
+		})
+		if err != nil {
+			t.Fatalf("server.New failed: %v", err)
+		}
+		return srv.Handler()
+	}
+
+	// 1. Default 25s ParseTimeout expands to ~45s for /api/v1/parse/douyinhome, aliases, and auto-parse user profile URLs.
+	var remMS atomic.Int64
+	defaultH := newHomeTimeoutServer(t, 0, &remMS)
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "platform_douyinhome", method: http.MethodPost, path: "/api/v1/parse/douyinhome", body: `{"id":"618554732","count":18}`},
+		{name: "alias_douyin_home", method: http.MethodPost, path: "/api/v1/parse/douyin-home", body: `{"id":"618554732"}`},
+		{name: "alias_dyzy", method: http.MethodPost, path: "/api/v1/parse/dyzy", body: `{"id":"618554732"}`},
+		{name: "auto_parse_user_url", method: http.MethodGet, path: "/api/v1/parse?url=" + url.QueryEscape("https://www.douyin.com/user/MS4wLjABAAAA_test_user_001")},
+	} {
+		remMS.Store(0)
+		var req *http.Request
+		if tc.body != "" {
+			req = httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req = httptest.NewRequest(tc.method, tc.path, nil)
+		}
+		rec := httptest.NewRecorder()
+		defaultH.ServeHTTP(rec, req)
+		if got := remMS.Load(); got < 40000 || got > 46000 {
+			t.Fatalf("%s: expected expanded parse timeout ~45s for douyinhome, got %dms (body=%s)", tc.name, got, rec.Body.String())
+		}
+	}
+
+	// 2. Short explicit test timeout (<15s) must remain preserved.
+	var shortRemMS atomic.Int64
+	shortH := newHomeTimeoutServer(t, 2*time.Second, &shortRemMS)
+	reqShort := httptest.NewRequest(http.MethodPost, "/api/v1/parse/douyinhome", strings.NewReader(`{"id":"618554732"}`))
+	reqShort.Header.Set("Content-Type", "application/json")
+	shortH.ServeHTTP(httptest.NewRecorder(), reqShort)
+	if got := shortRemMS.Load(); got <= 0 || got > 2500 {
+		t.Fatalf("expected short test timeout (<15s) preserved at ~2s, got %dms", got)
+	}
+}
+
 func TestRecoverUnencodedQueryURL_ShareTextPlusAndParamBoundaries(t *testing.T) {
 	cases := []struct {
 		name     string

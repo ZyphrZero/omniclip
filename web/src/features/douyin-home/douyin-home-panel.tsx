@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react'
 
+import { QRPlatformLogo } from '@/components/icons/qr-platform-logos'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -42,11 +43,16 @@ import {
   downloadBlobFile,
   formatCount,
 } from '@/lib/platforms'
-import type { DouyinHomeRequestParams, MediaData } from '@/lib/types'
+import type {
+  DouyinHomeRequestParams,
+  MediaData,
+  StudioRoute,
+} from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 const DOWNLOAD_STAGGER_MS = 280
 const DOWNLOAD_CONFIRM_THRESHOLD = 40
+const AUTHOR_COLLECTION_ROUTE: StudioRoute = { view: 'parse', sub: 'author' }
 
 interface LoadedDouyinWork {
   uid: string
@@ -88,7 +94,10 @@ function buildDouyinHomeParams(
 
 function collectWorkDownloadHrefs(work: MediaData): string[] {
   const hrefs: string[] = []
-  const pushProxy = (url: string | null | undefined, mediaType: 'video' | 'image') => {
+  const pushProxy = (
+    url: string | null | undefined,
+    mediaType: 'video' | 'image',
+  ) => {
     if (isSafeHttpUrl(url)) {
       hrefs.push(
         buildProxyUrl(url, {
@@ -125,13 +134,7 @@ function formatWorkTypeBadge(work: MediaData): string {
   return `视频${work.quality ? ` · ${work.quality}` : ''}`
 }
 
-function ProxiedWorkCover({
-  src,
-  alt,
-}: {
-  src: string
-  alt: string
-}) {
+function ProxiedWorkCover({ src, alt }: { src: string; alt: string }) {
   const [failed, setFailed] = useState(false)
   const proxied = isSafeHttpUrl(src)
     ? buildProxyUrl(src, { platform: 'douyin', mediaType: 'image' })
@@ -157,13 +160,7 @@ function ProxiedWorkCover({
   )
 }
 
-function ProxiedAvatar({
-  src,
-  name,
-}: {
-  src?: string
-  name: string
-}) {
+function ProxiedAvatar({ src, name }: { src?: string; name: string }) {
   const [failed, setFailed] = useState(false)
   const proxied = isSafeHttpUrl(src)
     ? buildProxyUrl(src, { platform: 'douyin', mediaType: 'image' })
@@ -221,7 +218,8 @@ export function DouyinHomePanel() {
     douyinHomePrefill,
     clearDouyinHomePrefill,
     openAuthForPlatform,
-    openCredentialsModal,
+    openApiKeyPrompt,
+    openCredentialsSettings,
     openWorkDetail,
     setAuthRequired,
     showToast,
@@ -263,7 +261,7 @@ export function DouyinHomePanel() {
   const dispatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const latestRetryRef = useRef<() => void>(() => {})
 
-  // Adjust state during render when a cross-tab Douyin Home prefill arrives (avoids cascading effect renders)
+  // Adjust state during render when a cross-view Author Collection prefill arrives
   const incomingPrefill = douyinHomePrefill.trim()
   if (incomingPrefill && incomingPrefill !== lastPrefill) {
     setLastPrefill(incomingPrefill)
@@ -303,13 +301,13 @@ export function DouyinHomePanel() {
       if (!res.ok) {
         if (res.isServerApiKeyUnauthorized) {
           setAuthRequired(true)
-          openCredentialsModal()
+          openApiKeyPrompt()
         }
-        showToast(res.msg || '抖音主页解析失败', 'error')
+        showToast(res.msg || '作者主页采集失败', 'error')
         if (!isLoadMore) {
           setErrorState({
             code: res.code,
-            msg: res.msg || '抖音主页解析失败',
+            msg: res.msg || '作者主页采集失败',
             isServerApiKeyUnauthorized: res.isServerApiKeyUnauthorized,
           })
         }
@@ -336,12 +334,12 @@ export function DouyinHomePanel() {
 
       setLoadedWorks((prev) => (isLoadMore ? [...prev, ...wrapped] : wrapped))
     },
-    [openCredentialsModal, setAuthRequired, showToast],
+    [openApiKeyPrompt, setAuthRequired, showToast],
   )
 
   const applyHomeException = useCallback(
     (err: unknown, isLoadMore: boolean) => {
-      const msg = err instanceof Error ? err.message : '抖音主页请求失败'
+      const msg = err instanceof Error ? err.message : '作者主页请求失败'
       showToast(msg, 'error')
       if (!isLoadMore) {
         setErrorState({
@@ -457,7 +455,7 @@ export function DouyinHomePanel() {
     }
   }, [fetchHomePage, activeQuery, inputValue])
 
-  // Synchronize external network fetch when cross-tab prefill target arrives
+  // Synchronize external network fetch when cross-view prefill target arrives
   useEffect(() => {
     if (!autoFetchTarget) return
     lastToggledIndexRef.current = -1
@@ -515,7 +513,7 @@ export function DouyinHomePanel() {
       abortControllerRef.current = null
       setIsLoadingInitial(false)
       setIsLoadingMore(false)
-      showToast('已取消主页拉取请求', 'info')
+      showToast('已取消作者主页采集请求', 'info')
     }
   }, [showToast])
 
@@ -524,7 +522,7 @@ export function DouyinHomePanel() {
     void fetchHomePage(false, 'self')
   }, [fetchHomePage])
 
-  // Shift+Click range multi-select parity with batch-home.js
+  // Shift+Click range multi-select
   const handleToggleWorkSelection = useCallback(
     (index: number, nextChecked: boolean, shiftKey: boolean) => {
       const last = lastToggledIndexRef.current
@@ -606,7 +604,7 @@ export function DouyinHomePanel() {
       JSON.stringify(
         {
           code: 200,
-          msg: '抖音主页作品导出',
+          msg: '作者主页采集作品导出',
           sec_uid: secUid,
           count: loadedWorks.length,
           data: loadedWorks.map((item) => item.media),
@@ -696,59 +694,55 @@ export function DouyinHomePanel() {
   return (
     <section
       id="panel-douyinhome"
-      aria-label="抖音主页"
-      className="flex flex-col gap-5"
+      aria-label="媒体解析中心 · 作者主页采集"
+      className="flex flex-col gap-4"
     >
-      {/* Header with Live Douyin Web Session Chip */}
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <span className="mb-2 inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-[var(--accent-text)]">
-            <LayoutGrid className="size-3.5" />
-            <span>账号与主页</span>
+      {/* Compact Two-Tier Workspace Summary & Live Session Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--text-secondary)]">
+          <LayoutGrid className="size-3.5 shrink-0 text-[var(--accent-text)]" />
+          <span className="truncate">
+            输入<strong>抖音号</strong>、抖音 App「分享主页」口令/链接或{' '}
+            <code>sec_uid</code>，无状态游标分页提取全量无水印视频、图集与实况
           </span>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-[1.62rem]">
-            抖音作者主页作品拉取
-          </h1>
-          <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[var(--text-secondary)]">
-            输入<strong>抖音号</strong>、抖音 App「分享主页」口令 / 链接或{' '}
-            <code>sec_uid</code>，自动游标分页加载全量无水印视频、图集与实况。
-          </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            id="dyHomeAuthHint"
-            title="点击前往扫码会话管理抖音登录态"
-            onClick={() =>
-              openAuthForPlatform('douyin', { returnTab: 'douyinhome' })
-            }
-            className={cn(
-              'inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all hover:brightness-108',
-              isDouyinLoggedIn
-                ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
-                : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',
-            )}
-          >
-            {isDouyinLoggedIn ? (
-              <>
-                <CheckCircle2 className="size-3.5 shrink-0" />
-                <span>
-                  抖音扫码会话已就绪
-                  {douyinSession?.user?.nickname
-                    ? ` · ${douyinSession.user.nickname}`
-                    : ''}
-                </span>
-              </>
-            ) : (
-              <>
-                <QrCode className="size-3.5 shrink-0" />
-                <span>未检测到抖音扫码会话（点击扫码或配置 Cookie）</span>
-              </>
-            )}
-          </button>
-        </div>
-      </header>
+        <button
+          type="button"
+          id="dyHomeAuthHint"
+          title="点击前往认证与系统设置管理抖音扫码会话"
+          onClick={() =>
+            openAuthForPlatform('douyin', {
+              returnRoute: AUTHOR_COLLECTION_ROUTE,
+            })
+          }
+          className={cn(
+            'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.75 py-1 text-xs font-semibold transition-all hover:brightness-108',
+            isDouyinLoggedIn
+              ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
+              : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',
+          )}
+        >
+          <QRPlatformLogo
+            platform="douyin"
+            size="xs"
+            className="size-4 rounded-[4.5px]"
+          />
+          {isDouyinLoggedIn ? (
+            <>
+              <span>
+                抖音会话已就绪
+                {douyinSession?.user?.nickname
+                  ? ` · ${douyinSession.user.nickname}`
+                  : ''}
+              </span>
+              <CheckCircle2 className="size-3.5 shrink-0" />
+            </>
+          ) : (
+            <span>未检测到抖音会话（点击扫码或配 Cookie）</span>
+          )}
+        </button>
+      </div>
 
       {/* Input & Options Composer Card */}
       <Card className="gap-3 p-5 sm:px-5.5 sm:py-5">
@@ -793,7 +787,7 @@ export function DouyinHomePanel() {
               onClick={handleCancelFetch}
             >
               <Square className="size-3.5 fill-current" />
-              <span>取消拉取</span>
+              <span>取消采集</span>
             </Button>
           ) : (
             <Button
@@ -840,7 +834,7 @@ export function DouyinHomePanel() {
             variant="subtle"
             size="sm"
             disabled={isLoadingInitial}
-            title="直接拉取当前扫码登录抖音账号自己的主页作品"
+            title="直接采集当前扫码登录抖音账号自己的主页作品"
             onClick={handleFetchSelf}
           >
             <User className="size-3.5" />
@@ -862,7 +856,7 @@ export function DouyinHomePanel() {
         <Card className="items-center justify-center gap-3 px-6 py-10 text-center">
           <Loader2 className="size-8 animate-spin text-[var(--accent)]" />
           <p className="text-sm text-[var(--text-secondary)]">
-            正在通过抖音登录会话拉取主页无水印作品列表...
+            正在通过抖音登录会话游标拉取作者主页无水印作品...
           </p>
         </Card>
       )}
@@ -873,41 +867,56 @@ export function DouyinHomePanel() {
           <h3 className="text-base font-bold text-[var(--danger)]">
             {errorState.code === 400
               ? '输入格式提示'
-              : `主页拉取未成功 (状态码 ${errorState.code})`}
+              : `主页采集未成功 (状态码 ${errorState.code})`}
           </h3>
           <p className="max-w-xl text-sm text-[var(--text-secondary)]">
             {errorState.msg}
           </p>
 
           <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
-            {errorState.code === 401 &&
-            !errorState.isServerApiKeyUnauthorized ? (
-              <>
+            {errorState.code === 401 ? (
+              errorState.isServerApiKeyUnauthorized ? (
                 <Button
                   type="button"
                   variant="primary"
                   size="sm"
-                  onClick={() =>
-                    openAuthForPlatform('douyin', {
-                      autoStartQR: true,
-                      returnTab: 'douyinhome',
-                      onLoginSuccess: () => latestRetryRef.current(),
-                    })
-                  }
-                >
-                  <QrCode className="size-4" />
-                  <span>前往抖音 Web 扫码登录（自动持久化复用）</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={openCredentialsModal}
+                  onClick={openApiKeyPrompt}
                 >
                   <KeyRound className="size-4" />
-                  <span>配置请求 Cookie</span>
+                  <span>输入服务端 API Key</span>
                 </Button>
-              </>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    onClick={() =>
+                      openAuthForPlatform('douyin', {
+                        autoStartQR: true,
+                        returnRoute: AUTHOR_COLLECTION_ROUTE,
+                        onLoginSuccess: () => latestRetryRef.current(),
+                      })
+                    }
+                  >
+                    <QRPlatformLogo
+                      platform="douyin"
+                      size="xs"
+                      className="size-4 rounded-[4.5px]"
+                    />
+                    <span>前往抖音 Web 扫码登录（自动持久化复用）</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={openCredentialsSettings}
+                  >
+                    <KeyRound className="size-4" />
+                    <span>配置请求 Cookie</span>
+                  </Button>
+                </>
+              )
             ) : (
               <Button
                 type="button"
@@ -916,7 +925,7 @@ export function DouyinHomePanel() {
                 onClick={() => latestRetryRef.current()}
               >
                 <RefreshCw className="size-3.5" />
-                <span>重新尝试拉取</span>
+                <span>重新尝试采集</span>
               </Button>
             )}
           </div>
@@ -936,7 +945,7 @@ export function DouyinHomePanel() {
               name={authorDisplayName}
             />
             <span className="truncate text-[var(--text-primary)]">
-              {authorDisplayName} · 已加载 {loadedWorks.length} 个无水印作品
+              {authorDisplayName} · 已采集 {loadedWorks.length} 个无水印作品
               <span className="font-normal text-[var(--text-muted)]">
                 {hasMore ? '（还有更多可加载）' : '（已加载全部）'}
               </span>
@@ -1006,7 +1015,7 @@ export function DouyinHomePanel() {
                   openWorkDetail(work, {
                     platform: 'douyin',
                     rawResponse: { code: 200, msg: '解析成功', data: work },
-                    returnTab: 'douyinhome',
+                    returnRoute: AUTHOR_COLLECTION_ROUTE,
                   })
                 }
                 className={cn(
@@ -1023,7 +1032,6 @@ export function DouyinHomePanel() {
                     alt={titleText}
                   />
 
-                  {/* Bottom dark gradient vignette */}
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/55 to-transparent"
@@ -1036,12 +1044,10 @@ export function DouyinHomePanel() {
                     />
                   )}
 
-                  {/* Top-left media type pill */}
                   <span className="absolute top-2.5 left-2.5 z-10 rounded-full border border-white/16 bg-slate-950/68 px-2.5 py-0.5 text-[0.69rem] font-bold text-white backdrop-blur-xs">
                     {formatWorkTypeBadge(work)}
                   </span>
 
-                  {/* Top-right selection checkbox supporting Shift+Click range selection */}
                   <button
                     type="button"
                     role="checkbox"
@@ -1201,12 +1207,12 @@ export function DouyinHomePanel() {
 
       {/* 4-Tile Empty State */}
       {showEmptyState && (
-        <div className="rounded-[20px] border border-dashed border-[var(--border-strong)] px-6 py-8 text-center">
-          <p className="text-base font-bold text-[var(--text-primary)]">
-            支持的主页输入方式
+        <div className="rounded-[20px] border border-dashed border-[var(--border-strong)] px-6 py-7 text-center">
+          <p className="text-sm font-bold text-[var(--text-primary)] sm:text-base">
+            支持的主页采集输入方式
           </p>
 
-          <div className="mt-4.5 grid grid-cols-1 gap-2.5 text-left sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-4 grid grid-cols-1 gap-2.5 text-left sm:grid-cols-2 lg:grid-cols-4">
             {INPUT_GUIDE_TILES.map((tile) => {
               const Icon = tile.icon
               return (

@@ -96,7 +96,7 @@ type DownloadConfig struct {
 	MergeConcurrency int
 	// SpeedLimitKB sets the default per-task speed limit in KB/s (0 = unlimited).
 	SpeedLimitKB int64
-	// DefaultFilenameTemplate sets the Bili23-style output template (defaults to assets.DefaultFilenameTemplate).
+	// DefaultFilenameTemplate sets the default output template (defaults to assets.DefaultFilenameTemplate).
 	DefaultFilenameTemplate string
 	// FFmpegPath optionally specifies an explicit ffmpeg executable path; otherwise exec.LookPath("ffmpeg") is used.
 	FFmpegPath string

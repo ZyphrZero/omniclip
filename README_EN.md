@@ -43,7 +43,7 @@ The whole service is written with the Go standard library only and compiles into
 - **Original quality first**: original videos and images are preferred, with multi-bitrate fallback streams (`video_backup`), paired still image + video for live photos, and 7 NetEase quality levels with bilingual lyrics.
 - **Comment-section media**: for Douyin and Xiaohongshu, comments, replies and the watermark-free images / live photos posted in comments can be extracted too.
 - **Web QR login**: log in to Douyin and Xiaohongshu via local Chrome / Edge / Chromium CDP, or to Bilibili directly via its native Passport API without any browser. Sessions are persisted securely and reused for profile fetching, comment extraction, and Bilibili high-bitrate unlocking; raw cookies are never returned by the API.
-- **Built-in web studio**: open `/ui` for single parsing, batch parsing, Douyin profile multi-select download, the Bilibili high-speed download queue, and session management, with no separate frontend deployment.
+- **Built-in web studio**: open `/ui` for a two-tier workspace organized into 3 functional domains and 9 sub-workspaces—Media Parse Hub, a parse-first Bilibili Download Workstation (including download defaults & engine diagnostics), and Auth & System Settings—with no separate frontend deployment.
 - **Bilibili server-side high-speed downloader**: multi-threaded Range chunked downloads with resume across restarts, CDN mirror fallback, dual-mode muxing (full-featured `ffmpeg` when available, automatic zero-dependency pure-Go fMP4 lossless fallback otherwise), and companion asset extraction (cover, subtitles, danmaku, chapters, NFO/JSON metadata).
 - **Anti-hotlink streaming proxy**: `/api/v1/proxy` sets the right platform `Referer` automatically and supports `Range/206` seeking, `HEAD` probing, on-the-fly pure-Go DASH audio/video muxing, and RFC 5987 attachment downloads.
 - **Hardened by default**: SSRF protection (public-IP validation, IP pinning at dial time against DNS rebinding), controlled short-link expansion, per-domain cookie isolation, strict TLS 1.2+, response size limits, optional API key auth and per-IP rate limiting.
@@ -119,16 +119,19 @@ On `SIGINT` / `SIGTERM` the server cancels in-flight HTTP request contexts, drai
 
 The built-in studio lives at `/ui`. The page itself opens without an API key; if server-side auth is enabled, enter the key in the page (it is kept only in the current browser tab). Its source lives in `web/` (React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui) and compiles directly into `internal/webui/static/` for `//go:embed`, enforcing a strict `script-src 'self'` CSP with no inline scripts or external CDN requests.
 
-| Module | What it does |
-| --- | --- |
-| Single parse | Automatic platform detection; video stream switching, full-screen gallery with bulk download, live photo playback, synced lyrics, comment media; advanced options grouped into "Comments / Quality & format / Platform-specific" |
-| Batch parse | Paste mixed text, pre-extract and de-duplicate links, pick the ones you want, then parse in concurrent chunks; export JSON or copy all direct links |
-| Douyin profile | Fetch works by Douyin ID, profile link or `sec_uid`; select with checkboxes, Shift-range or select-all, then bulk download or copy links |
-| Bilibili downloads | Inspect FFmpeg / pure-Go fMP4 engine capability, bulk-enqueue links, filter queue by status, track live progress/speed/ETA, pause/resume/retry/delete, and download finished files & companion assets (`?tab=downloads`) |
-| QR sessions | Douyin, Xiaohongshu and Bilibili QR login; inspect and clear persisted sessions |
-| Keys & credentials | Set the API key and temporary platform cookies (kept only in the current tab) |
+| Functional Domain | Sub-Workspace (Route) | What it does |
+| --- | --- | --- |
+| **Media Parse Hub**<br>(`?view=parse`) | **Single Parse** (`single`, default `/ui`) | Automatic 13-platform detection; online stream/codec switching, full-screen gallery with bulk save, live photo playback, bilingual lyrics, comment media, and grouped advanced options; hands Bilibili links off to the Bilibili Workstation for episode picking |
+| | **Batch Extract & Parse** (`batch`) | Paste mixed text, pre-extract and de-duplicate links, pick items, and parse in concurrent chunks; export JSON, copy direct links, or stage Bilibili items into the Bilibili Workstation (without auto-downloading) |
+| | **Author Profile Collector** (`author`) | Paginated creator works by Douyin ID, profile link, `sec_uid`, or active logged-in session; checkbox, Shift-range, and select-all controls for bulk save or link copy |
+| **Bilibili Download Workstation**<br>(`?view=bili`) | **Link Parser & Episode Picker** (`parser`) | Non-direct, staged download workflow: parse first to expand multi-part UGC, Bangumi, Cheese courses, favlists, collections, or UP-space works into an episode table (with range selection like `1-12`, section filters, search, and pagination), then configure quality, codec, audio track, container, danmaku/subtitles/cover/metadata sidecars, and filename template before explicitly enqueueing |
+| | **Active Queue** (`active`) | Manage queued, active, muxing, paused, and failed tasks with live stage progress, speed, warnings, search, pause/resume/retry/cancel, and batch queue controls |
+| | **Completed Archive** (`completed`) | Search finished tasks with muxer/codec/size badges, save main output files and cover/subtitle/danmaku/metadata companion assets, or run batch cleanup |
+| | **Defaults & Engine** (`defaults`) | Configure default Bilibili stream/container/sidecar preferences, build filename templates visually with live preview, and inspect FFmpeg / pure-Go fMP4 engine diagnostics |
+| **Auth & System Settings**<br>(`?view=settings`) | **Platform QR Login** (`sessions`) | Douyin, Xiaohongshu (with site selector), and Bilibili (browserless native Passport API) QR login; inspect redacted sessions, log out, and return directly to the originating workspace |
+| | **API Key & Cookies** (`credentials`) | Manage `X-API-Key` and temporary platform cookies/tokens isolated strictly to the current browser tab's `sessionStorage` |
 
-Dark and light themes are supported, and `/ui?tab=batch`, `?tab=douyinhome`, `?tab=downloads` or `?tab=auth` opens a module directly.
+Dark and light themes are supported. Deep-link to any sub-workspace via `/ui?view=<parse|bili|settings>&sub=<subview>` (e.g. `/ui?view=bili&sub=parser` or `/ui?view=settings&sub=sessions`); legacy `?tab=single|batch|douyinhome|downloads|auth` URLs remain backward-compatible and automatically normalize to the matching workspace.
 
 ## Configuration
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
+  ArrowRight,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -12,12 +13,12 @@ import {
   Layers,
   ListChecks,
   Loader2,
-  QrCode,
   Square,
   Trash2,
-  Zap,
+  Tv2,
 } from 'lucide-react'
 
+import { QRPlatformLogo } from '@/components/icons/qr-platform-logos'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -32,13 +33,14 @@ import {
   disposeMediaWithin,
   extractBatchUrls,
   isSafeHttpUrl,
+  MAX_BATCH_EXTRACT_ITEMS,
   parseBatchChunked,
 } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
 import {
-  buildBilibiliQueuePayloadFromPrefs,
   buildSanitizedFilename,
   copyTextToClipboard,
+  detectPlatformHint,
   downloadBlobFile,
   getPlatformLabel,
   getPlatformMeta,
@@ -48,6 +50,7 @@ import type {
   BatchExtractItem,
   BatchParseItemResult,
   MediaData,
+  StudioRoute,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -63,23 +66,29 @@ interface BatchProgressState {
   failedChunkMsg?: string
 }
 
-const BILI_DISABLED_TITLE =
-  '服务端已禁用本地高速下载（BILIBILI_DOWNLOAD_DIR 未开启），请使用「直接下载」流式代理'
-const BILI_ENABLED_TITLE = '按当前高速下载偏好加入服务端多线程队列'
+const BATCH_PARSE_ROUTE: StudioRoute = { view: 'parse', sub: 'batch' }
 
 function isLoadedMediaData(data: unknown): data is MediaData {
   return Boolean(data && typeof data === 'object' && !Array.isArray(data))
 }
 
-function isSuccessfulBilibiliItem(item: BatchParseItemResult): boolean {
-  if (item.code !== 200 || !isLoadedMediaData(item.data)) {
-    return false
+function isBilibiliBatchResultItem(item: BatchParseItemResult): boolean {
+  if (item.platform === 'bilibili') {
+    return true
   }
-  const extra = item.data.extra || {}
-  return (
-    item.platform === 'bilibili' ||
-    Boolean(extra.bvid || Array.isArray(extra.dash_audio))
-  )
+  if (detectPlatformHint(item.input_url) === 'bilibili') {
+    return true
+  }
+  if (isLoadedMediaData(item.data)) {
+    const extra = item.data.extra || {}
+    return Boolean(
+      extra.bvid ||
+        extra.ep_id ||
+        extra.season_id ||
+        Array.isArray(extra.dash_audio),
+    )
+  }
+  return false
 }
 
 function resolveBilibiliBatchTargetUrl(item: BatchParseItemResult): string {
@@ -99,10 +108,7 @@ function resolveBilibiliBatchTargetUrl(item: BatchParseItemResult): string {
   return ''
 }
 
-function formatMediaTypeLabel(
-  media: MediaData,
-  platform: string,
-): string {
+function formatMediaTypeLabel(media: MediaData, platform: string): string {
   const isNetease =
     platform === 'netease' ||
     (typeof media.extra?.level === 'string' &&
@@ -165,23 +171,22 @@ const STEP_ITEMS = [
   {
     step: '2',
     title: '预提取并勾选（可选）',
-    desc: '「仅提取识别链接」去重后按需勾选',
+    desc: '「仅提取识别链接」去重后按需勾选或分流 B 站选集',
   },
   {
     step: '3',
     title: '分批解析与导出',
-    desc: '逐条预览下载，支持导出 JSON / 复制直链',
+    desc: '逐条在线预览 / 导出 JSON，B 站作品送入工作站选集配置',
   },
 ] as const
 
 export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
   const {
-    activeTab,
-    biliDownloadEnabled,
-    enqueueBilibiliDownload,
+    route,
+    stageToBiliDownloader,
     openWorkDetail,
     openAuthForPlatform,
-    openCredentialsModal,
+    openApiKeyPrompt,
     setAuthRequired,
     showToast,
   } = useApp()
@@ -193,10 +198,6 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
 
   const [results, setResults] = useState<BatchParseItemResult[]>([])
   const [progress, setProgress] = useState<BatchProgressState | null>(null)
-  const [queueingBiliKeys, setQueueingBiliKeys] = useState<Set<string>>(
-    () => new Set(),
-  )
-  const [queueingAllBili, setQueueingAllBili] = useState(false)
   const [expandedInlineKey, setExpandedInlineKey] = useState<string | null>(
     null,
   )
@@ -207,11 +208,12 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
   const abortControllerRef = useRef<AbortController | null>(null)
   const inlineCardStageRef = useRef<HTMLDivElement | null>(null)
 
+  const isBatchRouteActive = route.view === 'parse' && route.sub === 'batch'
   useEffect(() => {
-    if (activeTab !== 'batch') {
+    if (!isBatchRouteActive) {
       disposeMediaWithin(inlineCardStageRef.current)
     }
-  }, [activeTab])
+  }, [isBatchRouteActive])
 
   useEffect(() => {
     const stageEl = inlineCardStageRef.current
@@ -231,6 +233,21 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
     [extractedItems, checkedUrls],
   )
 
+  const selectedExtractedBiliUrls = useMemo(() => {
+    const seen = new Set<string>()
+    const urls: string[] = []
+    for (const it of extractedItems) {
+      if (!checkedUrls.has(it.url)) continue
+      const isBili =
+        it.platform === 'bilibili' || detectPlatformHint(it.url) === 'bilibili'
+      if (isBili && it.url && !seen.has(it.url)) {
+        seen.add(it.url)
+        urls.push(it.url)
+      }
+    }
+    return urls
+  }, [extractedItems, checkedUrls])
+
   const succeededCount = useMemo(
     () =>
       results.filter((r) => r.code === 200 && isLoadedMediaData(r.data)).length,
@@ -238,11 +255,11 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
   )
   const failedCount = results.length - succeededCount
 
-  const succeededBilibiliUrls = useMemo(() => {
+  const resultBilibiliUrls = useMemo(() => {
     const seen = new Set<string>()
     const urls: string[] = []
     for (const item of results) {
-      if (!isSuccessfulBilibiliItem(item)) continue
+      if (!isBilibiliBatchResultItem(item)) continue
       const targetUrl = resolveBilibiliBatchTargetUrl(item)
       if (targetUrl && !seen.has(targetUrl)) {
         seen.add(targetUrl)
@@ -254,7 +271,6 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
 
   const handleTextChange = useCallback((nextValue: string) => {
     setBatchText(nextValue)
-    // Reset stale pre-extraction selection when user edits the mixed text
     setExtractedItems([])
     setCheckedUrls(new Set())
   }, [])
@@ -327,7 +343,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
       if (!res.ok) {
         if (res.isServerApiKeyUnauthorized) {
           setAuthRequired(true)
-          openCredentialsModal()
+          openApiKeyPrompt()
         }
         showToast(res.msg || '未识别到有效链接', 'error')
         return
@@ -361,7 +377,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
       }
       setIsExtracting(false)
     }
-  }, [batchText, openCredentialsModal, setAuthRequired, showToast])
+  }, [batchText, openApiKeyPrompt, setAuthRequired, showToast])
 
   const executeChunkedParse = useCallback(
     async (explicitUrls?: string[]) => {
@@ -401,7 +417,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
           if (!extRes.ok) {
             if (extRes.isServerApiKeyUnauthorized) {
               setAuthRequired(true)
-              openCredentialsModal()
+              openApiKeyPrompt()
             }
             setProgress(null)
             showToast(extRes.msg || '未识别到受支持的平台链接', 'error')
@@ -491,7 +507,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
       selectedExtractedUrls,
       showToast,
       setAuthRequired,
-      openCredentialsModal,
+      openApiKeyPrompt,
     ],
   )
 
@@ -564,50 +580,6 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
     )
   }, [results, succeededCount, failedCount])
 
-  const handleEnqueueAllBilibili = useCallback(async () => {
-    if (!biliDownloadEnabled) {
-      showToast(BILI_DISABLED_TITLE, 'error')
-      return
-    }
-    if (succeededBilibiliUrls.length === 0) {
-      showToast('当前没有可入队的成功 B 站解析结果', 'info')
-      return
-    }
-    setQueueingAllBili(true)
-    try {
-      const payload = buildBilibiliQueuePayloadFromPrefs(succeededBilibiliUrls)
-      await enqueueBilibiliDownload(payload, { navigateToTab: false })
-    } finally {
-      setQueueingAllBili(false)
-    }
-  }, [
-    biliDownloadEnabled,
-    succeededBilibiliUrls,
-    enqueueBilibiliDownload,
-    showToast,
-  ])
-
-  const handleEnqueueSingleBilibili = useCallback(
-    async (rowKey: string, targetUrl: string) => {
-      if (!biliDownloadEnabled) {
-        showToast(BILI_DISABLED_TITLE, 'error')
-        return
-      }
-      setQueueingBiliKeys((prev) => new Set(prev).add(rowKey))
-      try {
-        const payload = buildBilibiliQueuePayloadFromPrefs(targetUrl)
-        await enqueueBilibiliDownload(payload, { navigateToTab: false })
-      } finally {
-        setQueueingBiliKeys((prev) => {
-          const next = new Set(prev)
-          next.delete(rowKey)
-          return next
-        })
-      }
-    },
-    [biliDownloadEnabled, enqueueBilibiliDownload, showToast],
-  )
-
   const handleCopyItemDirectUrls = useCallback(
     async (media: MediaData) => {
       const urls = collectDirectUrlsFromMedia(media)
@@ -641,32 +613,33 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
   return (
     <section
       id="panel-batch"
-      aria-label="批量解析"
-      className="flex flex-col gap-5"
+      aria-label="批量混排提取"
+      className="flex flex-col gap-4"
     >
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <span className="mb-2 inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-[var(--accent-text)]">
-            <Layers className="size-3.5" />
-            <span>解析工作台</span>
+      {/* Compact Two-Tier Workspace Summary Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--text-secondary)]">
+          <Layers className="size-3.5 shrink-0 text-[var(--accent-text)]" />
+          <span className="truncate">
+            粘贴混排聊天记录或收藏清单，先预提取去重（上限 {MAX_BATCH_EXTRACT_ITEMS} 条），再按每批 {BATCH_CHUNK_SIZE} 条并发解析；B 站链接可一键送入下载工作站选集
           </span>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-[1.62rem]">
-            批量混排链接提取与并发解析
-          </h1>
-          <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[var(--text-secondary)]">
-            粘贴包含多条分享口令或 URL
-            的聊天记录、收藏清单，先预提取去重（最多 50
-            条），再自动分批并发解析（服务端每批上限 10 条）。
-          </p>
         </div>
-      </header>
+        <div className="flex items-center gap-1.5">
+          <Badge variant="neutral" className="text-[0.68rem]">
+            单次上限 {MAX_BATCH_EXTRACT_ITEMS} 条
+          </Badge>
+          <Badge variant="accent" className="text-[0.68rem]">
+            {BATCH_CHUNK_SIZE} 条 / 批次
+          </Badge>
+        </div>
+      </div>
 
       <Card className="gap-3.5 p-5 sm:px-5.5 sm:py-5">
         <Textarea
           id="batchInput"
           rows={6}
           spellCheck={false}
-          className="min-h-[148px] resize-y text-[0.93rem] leading-relaxed"
+          className="min-h-[144px] resize-y text-[0.93rem] leading-relaxed"
           placeholder="每行一条，或直接粘贴整段混排文本（可同时包含抖音、小红书、B站、快手、微博、网易云音乐等不同平台链接）..."
           value={batchText}
           onChange={(e) => handleTextChange(e.target.value)}
@@ -831,6 +804,25 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
               >
                 清空勾选
               </Button>
+
+              {selectedExtractedBiliUrls.length > 0 && (
+                <Button
+                  type="button"
+                  variant="bili"
+                  size="sm"
+                  title="将已勾选的 B 站链接送入下载工作站解析剧集表与配置画质（不会直接触发下载）"
+                  onClick={() =>
+                    stageToBiliDownloader({ urls: selectedExtractedBiliUrls })
+                  }
+                >
+                  <Tv2 className="size-3.5" />
+                  <span>
+                    将 B 站链接送入下载工作站选集 (
+                    {selectedExtractedBiliUrls.length}) →
+                  </span>
+                </Button>
+              )}
+
               <Button
                 type="button"
                 variant="primary"
@@ -903,24 +895,19 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {succeededBilibiliUrls.length > 0 && (
+            {resultBilibiliUrls.length > 0 && (
               <Button
                 type="button"
                 variant="bili"
                 size="sm"
-                disabled={!biliDownloadEnabled || queueingAllBili}
-                title={
-                  biliDownloadEnabled
-                    ? `一键将当前 ${succeededBilibiliUrls.length} 条解析成功的 B 站作品加入高速下载队列`
-                    : BILI_DISABLED_TITLE
+                title="将识别到的 B 站链接送入下载工作站展开选集表与画质配置（不直接下载）"
+                onClick={() =>
+                  stageToBiliDownloader({ urls: resultBilibiliUrls })
                 }
-                onClick={() => void handleEnqueueAllBilibili()}
               >
-                <Zap className="size-3.5" />
+                <Tv2 className="size-3.5" />
                 <span>
-                  {queueingAllBili
-                    ? `正在入队 (${succeededBilibiliUrls.length})...`
-                    : `批量转入 B 站高速下载 (${succeededBilibiliUrls.length})`}
+                  将 B 站链接送入下载工作站选集 ({resultBilibiliUrls.length}) →
                 </span>
               </Button>
             )}
@@ -962,11 +949,10 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
             const isOk = item.code === 200 && isLoadedMediaData(item.data)
             const media = isOk ? (item.data as MediaData) : null
             const platStr = String(item.platform || 'auto')
-            const isBili = isSuccessfulBilibiliItem(item)
+            const isBili = isBilibiliBatchResultItem(item)
             const biliTargetUrl = isBili
               ? resolveBilibiliBatchTargetUrl(item)
               : ''
-            const isQueueingThisBili = queueingBiliKeys.has(rowKey)
 
             const coverCandidate = media
               ? media.cover ||
@@ -975,49 +961,21 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                 ''
               : ''
 
-            // Build direct proxy download link when a primary media stream or first image exists
+            // Direct proxy download link is ONLY built for non-Bilibili platforms (zero direct Bilibili downloads)
             let directDownloadHref = ''
             let directDownloadLabel = '直接下载'
-            if (media) {
-              const extra = media.extra || {}
+            if (media && !isBili) {
               if (isSafeHttpUrl(media.url)) {
-                const dashAudioUrl =
-                  extra.stream_mode === 'dash' ||
-                  (isBili &&
-                    Array.isArray(extra.dash_audio) &&
-                    extra.dash_audio.length > 0)
-                    ? Array.isArray(extra.dash_audio) &&
-                      isSafeHttpUrl(extra.dash_audio[0]?.url)
-                      ? extra.dash_audio[0].url
-                      : isSafeHttpUrl(media.music?.url)
-                        ? media.music.url
-                        : ''
-                    : ''
-
                 const filename = buildSanitizedFilename(
-                  isBili
-                    ? [
-                        media.title,
-                        extra.part && extra.part !== media.title
-                          ? extra.part
-                          : '',
-                        extra.bvid || (extra.ep_id ? `ep${extra.ep_id}` : ''),
-                        media.quality,
-                      ]
-                    : [media.title, media.quality],
-                  isBili ? 'bilibili_video' : 'media',
+                  [media.title, media.quality],
+                  'media',
                 )
-
                 directDownloadHref = buildProxyUrl(media.url, {
-                  platform: isBili ? 'bilibili' : platStr,
+                  platform: platStr,
                   mediaType: platStr === 'netease' ? 'audio' : 'video',
-                  audioUrl: dashAudioUrl || undefined,
                   filename,
                   download: true,
                 })
-                if (dashAudioUrl) {
-                  directDownloadLabel = '直接下载 (有声)'
-                }
               } else if (isSafeHttpUrl(media.images?.[0])) {
                 const filename = buildSanitizedFilename(
                   [media.title, '1'],
@@ -1113,54 +1071,54 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                   <div className="flex flex-wrap items-center gap-1.5">
                     {isOk && media ? (
                       <>
-                        {isBili && biliTargetUrl && (
+                        {isBili ? (
                           <Button
                             type="button"
                             variant="bili"
                             size="xs"
-                            disabled={
-                              !biliDownloadEnabled || isQueueingThisBili
-                            }
-                            title={
-                              biliDownloadEnabled
-                                ? BILI_ENABLED_TITLE
-                                : BILI_DISABLED_TITLE
-                            }
+                            title="送入 B 站下载工作站进行剧集勾选与画质/弹幕参数配置"
                             onClick={() =>
-                              void handleEnqueueSingleBilibili(
-                                rowKey,
-                                biliTargetUrl,
-                              )
+                              stageToBiliDownloader({
+                                seedMedia: media,
+                                rawResponse: {
+                                  code: item.code,
+                                  msg: item.msg,
+                                  data: item.data,
+                                },
+                                sourceUrl: item.input_url || biliTargetUrl,
+                              })
                             }
                           >
-                            <Zap className="size-3" />
-                            <span>
-                              {isQueueingThisBili ? '入队中...' : '高速下载'}
-                            </span>
+                            <span>送入下载工作站选集</span>
+                            <ArrowRight className="size-3" />
                           </Button>
-                        )}
-
-                        <Button
-                          type="button"
-                          variant="subtle"
-                          size="xs"
-                          onClick={() => void handleCopyItemDirectUrls(media)}
-                        >
-                          <Copy className="size-3" />
-                          <span>复制直链</span>
-                        </Button>
-
-                        {directDownloadHref && (
-                          <Button asChild variant="subtle" size="xs">
-                            <a
-                              href={directDownloadHref}
-                              download=""
-                              rel="noopener"
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              variant="subtle"
+                              size="xs"
+                              onClick={() =>
+                                void handleCopyItemDirectUrls(media)
+                              }
                             >
-                              <Download className="size-3" />
-                              <span>{directDownloadLabel}</span>
-                            </a>
-                          </Button>
+                              <Copy className="size-3" />
+                              <span>复制直链</span>
+                            </Button>
+
+                            {directDownloadHref && (
+                              <Button asChild variant="subtle" size="xs">
+                                <a
+                                  href={directDownloadHref}
+                                  download=""
+                                  rel="noopener"
+                                >
+                                  <Download className="size-3" />
+                                  <span>{directDownloadLabel}</span>
+                                </a>
+                              </Button>
+                            )}
+                          </>
                         )}
 
                         <Button
@@ -1177,7 +1135,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                                 msg: item.msg,
                                 data: item.data,
                               },
-                              returnTab: 'batch',
+                              returnRoute: BATCH_PARSE_ROUTE,
                             })
                           }
                         >
@@ -1198,12 +1156,12 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                                 msg: item.msg,
                                 data: item.data,
                               },
-                              returnTab: 'batch',
+                              returnRoute: BATCH_PARSE_ROUTE,
                             })
                           }
                         >
                           <Eye className="size-3" />
-                          <span>详情预览</span>
+                          <span>{isBili ? '在线预览' : '详情预览'}</span>
                         </Button>
 
                         {renderMediaCard && (
@@ -1235,6 +1193,20 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                       </>
                     ) : (
                       <>
+                        {isBili && biliTargetUrl && (
+                          <Button
+                            type="button"
+                            variant="bili"
+                            size="xs"
+                            onClick={() =>
+                              stageToBiliDownloader({ urls: [biliTargetUrl] })
+                            }
+                          >
+                            <span>送入下载工作站</span>
+                            <ArrowRight className="size-3" />
+                          </Button>
+                        )}
+
                         {item.code === 401 && isQRAuthPlatform(platStr) && (
                           <Button
                             type="button"
@@ -1243,14 +1215,19 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                             onClick={() =>
                               openAuthForPlatform(platStr, {
                                 autoStartQR: true,
-                                returnTab: 'batch',
+                                returnRoute: BATCH_PARSE_ROUTE,
                               })
                             }
                           >
-                            <QrCode className="size-3" />
+                            <QRPlatformLogo
+                              platform={platStr}
+                              size="xs"
+                              className="size-3.75 rounded-[4px]"
+                            />
                             <span>扫码登录</span>
                           </Button>
                         )}
+
                         <Button
                           type="button"
                           variant="subtle"
@@ -1275,6 +1252,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                     {renderMediaCard({
                       media,
                       platformHint: platStr,
+                      sourceUrl: item.input_url || '',
                       rawResponse: {
                         code: item.code,
                         msg: item.msg,
@@ -1309,11 +1287,11 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
 
       {/* 3-Step Empty State */}
       {showEmptyState && (
-        <div className="rounded-[20px] border border-dashed border-[var(--border-strong)] px-6 py-8 text-center">
-          <p className="text-base font-bold text-[var(--text-primary)]">
-            三步完成批量解析
+        <div className="rounded-[20px] border border-dashed border-[var(--border-strong)] px-6 py-7 text-center">
+          <p className="text-sm font-bold text-[var(--text-primary)] sm:text-base">
+            三步完成批量混排提取与解析
           </p>
-          <ol className="mt-4.5 grid list-none grid-cols-1 gap-3 p-0 text-left md:grid-cols-3">
+          <ol className="mt-4 grid list-none grid-cols-1 gap-3 p-0 text-left md:grid-cols-3">
             {STEP_ITEMS.map((item) => (
               <li
                 key={item.step}

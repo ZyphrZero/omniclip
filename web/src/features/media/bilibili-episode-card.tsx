@@ -1,544 +1,41 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUpRight,
-  ChevronDown,
+  ArrowRight,
   ListVideo,
   Loader2,
+  Play,
   Search,
-  Settings2,
   Square,
-  Zap,
 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
 import { parseByPlatform } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
-import {
-  loadBiliDownloadPrefs,
-  saveBiliDownloadPrefs,
-  showToast,
-  type PartialBiliDownloadPrefs,
-} from '@/lib/platforms'
+import { showToast } from '@/lib/platforms'
 import type {
-  BilibiliDanmakuFormat,
-  BilibiliDownloadAudioFormat,
-  BilibiliDownloadContainer,
-  BilibiliDownloadMode,
-  BilibiliDownloadPrefs,
-  BilibiliMetadataFormat,
-  BilibiliSubtitleFormat,
-  CreateBilibiliDownloadPayload,
   MediaData,
   MediaExtra,
   NormalizedBilibiliEpisode,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
-  buildBilibiliEnginePayloadOptions,
-  DISABLED_BATCH_HINT,
-  DISABLED_ENGINE_HINT,
   getEpisodeIdentityKeys,
   MAX_LOAD_ALL_ITEMS,
   MAX_LOAD_ALL_PAGES,
   normalizeBilibiliEpisodes,
   resolveCanonicalBilibiliUrl,
   resolveCollectionPaginationTarget,
-  type NormalizedAudioTrack,
-  type NormalizedVideoStream,
 } from './media-helpers'
 
-const MODE_SHORT_LABELS: Record<string, string> = {
-  video_audio: '音画合并',
-  video_only: '仅视频',
-  audio_only: '仅音频',
-}
-
-// ==================== Bilibili Collapsible Advanced Download Drawer ====================
-
-export interface BilibiliDownloadDrawerProps {
-  media: MediaData
-  extra: MediaExtra
-  sourceUrl?: string
-  selectedVideo: NormalizedVideoStream | null
-  selectedAudio: NormalizedAudioTrack | null
-  prefs: BilibiliDownloadPrefs
-  onPrefsChange: (next: BilibiliDownloadPrefs) => void
-}
-
-export function BilibiliDownloadDrawer({
-  media,
-  extra,
-  sourceUrl,
-  selectedVideo,
-  selectedAudio,
-  prefs,
-  onPrefsChange,
-}: BilibiliDownloadDrawerProps) {
-  const {
-    biliDownloadConfig,
-    biliDownloadEnabled,
-    enqueueBilibiliDownload,
-    prefillBilibiliDownload,
-  } = useApp()
-
-  const [open, setOpen] = useState(false)
-  const [submitBusy, setSubmitBusy] = useState(false)
-
-  const maxThreads = Number(biliDownloadConfig.max_threads) || 10
-  const defaultThreads = Number(biliDownloadConfig.default_threads) || 4
-  const displayThreads =
-    prefs.threads > 0
-      ? Math.min(maxThreads, Math.max(1, prefs.threads))
-      : defaultThreads
-
-  const updatePrefs = (partial: PartialBiliDownloadPrefs) => {
-    const saved = saveBiliDownloadPrefs(partial)
-    onPrefsChange(saved)
-  }
-
-  const summaryText = useMemo(() => {
-    const mode = prefs.mode || 'video_audio'
-    let fmtPart = prefs.container.toUpperCase()
-    if (mode === 'audio_only') {
-      fmtPart = prefs.audio_format === 'mp3' ? 'MP3' : '原音轨'
-    }
-    const modePart = MODE_SHORT_LABELS[mode] || '音画合并'
-    const pillParts = [fmtPart, modePart]
-    if (selectedVideo?.label) {
-      pillParts.push(selectedVideo.label)
-    }
-    if (displayThreads > 0) {
-      pillParts.push(`${displayThreads} 线程`)
-    }
-    const enabledExtras = [
-      prefs.extras.cover && '封面',
-      prefs.extras.embed_cover && '内封',
-      prefs.extras.subtitles && '字幕',
-      prefs.extras.danmaku && '弹幕',
-      prefs.extras.chapters && '章节',
-      prefs.extras.metadata && '元数据',
-    ].filter((x): x is string => Boolean(x))
-
-    if (enabledExtras.length > 0) {
-      pillParts.push(
-        enabledExtras.length <= 2
-          ? `含${enabledExtras.join('/')}`
-          : `附属×${enabledExtras.length}`,
-      )
-    }
-    return pillParts.join(' · ')
-  }, [displayThreads, prefs, selectedVideo])
-
-  const handleSubmitWithDrawerPrefs = async () => {
-    if (!biliDownloadEnabled) {
-      showToast(DISABLED_ENGINE_HINT, 'error')
-      return
-    }
-    const targetUrl = resolveCanonicalBilibiliUrl(media, extra, sourceUrl)
-    if (!targetUrl) {
-      showToast('缺少有效的 B 站目标链接，无法提交下载任务', 'error')
-      return
-    }
-    const engineOpts = buildBilibiliEnginePayloadOptions(
-      prefs,
-      biliDownloadConfig,
-      selectedVideo,
-      selectedAudio,
-    )
-    setSubmitBusy(true)
-    try {
-      await enqueueBilibiliDownload(
-        { url: targetUrl, ...engineOpts },
-        { navigateToTab: false },
-      )
-    } finally {
-      setSubmitBusy(false)
-    }
-  }
-
-  const handleOpenInDownloadsTab = () => {
-    const targetUrl = resolveCanonicalBilibiliUrl(media, extra, sourceUrl)
-    if (!targetUrl) {
-      showToast('缺少有效的 B 站目标链接', 'error')
-      return
-    }
-    prefillBilibiliDownload(
-      {
-        urls: [targetUrl],
-        quality: selectedVideo?.label || undefined,
-        codec: selectedVideo?.codec || undefined,
-        qn: selectedVideo && selectedVideo.qn > 0 ? selectedVideo.qn : undefined,
-        audio_id:
-          selectedAudio && selectedAudio.id > 0 ? selectedAudio.id : undefined,
-      },
-      { navigate: true },
-    )
-  }
-
-  return (
-    <Collapsible
-      open={open}
-      onOpenChange={setOpen}
-      className={cn(
-        'overflow-hidden rounded-[16px] border bg-[var(--bg-subtle)] transition-colors',
-        open ? 'border-[var(--border-strong)]' : 'border-[var(--border-subtle)]',
-      )}
-    >
-      <CollapsibleTrigger asChild>
-        <button
-          type="button"
-          className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2.5 bg-[linear-gradient(90deg,rgba(251,114,153,0.08),rgba(0,174,236,0.06)_55%,transparent)] px-4 py-2.5 text-left transition-colors hover:bg-[linear-gradient(90deg,rgba(251,114,153,0.13),rgba(0,174,236,0.1)_60%,transparent)]"
-        >
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <Settings2 className="size-4 shrink-0 text-[#fb7299]" />
-            <strong className="text-[0.88rem] text-[var(--text-primary)]">
-              高级下载参数与附属资源
-            </strong>
-            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 py-0.5 text-xs text-[var(--text-secondary)]">
-              {summaryText}
-            </span>
-          </div>
-          <span className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)]">
-            <span>{open ? '收起配置' : '展开配置'}</span>
-            <ChevronDown
-              className={cn(
-                'size-4 transition-transform duration-200',
-                open && 'rotate-180',
-              )}
-            />
-          </span>
-        </button>
-      </CollapsibleTrigger>
-
-      <CollapsibleContent className="border-t border-[var(--border-subtle)] p-4">
-        <div className="flex flex-col gap-3.5">
-          {/* Core Parameters Grid */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="flex flex-col gap-1.5">
-              <Label>下载模式</Label>
-              <Select
-                value={prefs.mode}
-                onValueChange={(val) =>
-                  updatePrefs({ mode: val as BilibiliDownloadMode })
-                }
-              >
-                <SelectTrigger size="sm">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="video_audio">音视频合并 (推荐)</SelectItem>
-                  <SelectItem value="video_only">仅视频 (无声)</SelectItem>
-                  <SelectItem value="audio_only">仅音频</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label>封装容器</Label>
-              <Select
-                value={prefs.container}
-                disabled={prefs.mode === 'audio_only'}
-                onValueChange={(val) =>
-                  updatePrefs({ container: val as BilibiliDownloadContainer })
-                }
-              >
-                <SelectTrigger size="sm">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="mp4">MP4 (通用兼容)</SelectItem>
-                  <SelectItem value="mkv">MKV (多轨/章节友好)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label>音频格式</Label>
-              <Select
-                value={prefs.audio_format}
-                onValueChange={(val) =>
-                  updatePrefs({
-                    audio_format: val as BilibiliDownloadAudioFormat,
-                  })
-                }
-              >
-                <SelectTrigger size="sm">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="original">原音轨 (无损直出)</SelectItem>
-                  <SelectItem value="mp3">转码 MP3 (需 FFmpeg)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label>并发线程 (1-{maxThreads})</Label>
-              <Input
-                type="number"
-                min={1}
-                max={maxThreads}
-                value={displayThreads}
-                className="h-8.5 rounded-[10px] text-[0.83rem]"
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10)
-                  const threads =
-                    Number.isFinite(parsed) && parsed >= 1
-                      ? Math.min(maxThreads, Math.max(1, parsed))
-                      : 0
-                  updatePrefs({ threads })
-                }}
-              />
-            </div>
-
-            <div className="flex flex-col gap-1.5">
-              <Label>限速 (KB/s, 0不限)</Label>
-              <Input
-                type="number"
-                min={0}
-                step={100}
-                value={prefs.speed_limit_kb}
-                placeholder="0 表示不限速"
-                className="h-8.5 rounded-[10px] text-[0.83rem]"
-                onChange={(e) => {
-                  const parsed = Number.parseInt(e.target.value, 10)
-                  const speed =
-                    Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
-                  updatePrefs({ speed_limit_kb: speed })
-                }}
-              />
-            </div>
-          </div>
-
-          {/* Filename Template + CDN Fallback */}
-          <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-[minmax(0,1.5fr)_minmax(240px,1fr)]">
-            <div className="flex flex-col gap-1.5">
-              <Label>文件名模板</Label>
-              <Input
-                type="text"
-                value={prefs.filename_template}
-                placeholder={
-                  biliDownloadConfig.default_filename_template ||
-                  '{title}<_P{page}_{part}>_{bvid}_{quality}'
-                }
-                className="h-8.5 rounded-[10px] text-[0.83rem]"
-                onChange={(e) =>
-                  updatePrefs({ filename_template: e.target.value })
-                }
-              />
-              <span className="text-[0.72rem] text-[var(--text-muted)]">
-                支持变量: {'{title}'} {'{part}'} {'{page}'} {'{bvid}'}{' '}
-                {'{quality}'} {'{codec}'} {'{author}'}，可选段 {'<...>'}
-              </span>
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-3 self-center rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 py-2.5 transition-colors hover:border-[var(--accent-border)]">
-              <Switch
-                checked={prefs.cdn_mirror_fallback}
-                onCheckedChange={(checked) =>
-                  updatePrefs({ cdn_mirror_fallback: Boolean(checked) })
-                }
-              />
-              <div className="min-w-0">
-                <div className="text-[0.83rem] font-semibold text-[var(--text-primary)]">
-                  CDN 镜像自动回退
-                </div>
-                <div className="text-[0.73rem] text-[var(--text-muted)]">
-                  遇限速节点自动切换可用镜像源
-                </div>
-              </div>
-            </label>
-          </div>
-
-          {/* Extra Assets Packager */}
-          <div className="flex flex-col gap-2.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-            <div className="text-xs font-bold text-[var(--text-secondary)]">
-              附加资源打包（随下载任务一并拉取保存）
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <label className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)]">
-                <Checkbox
-                  checked={prefs.extras.cover}
-                  onCheckedChange={(c) =>
-                    updatePrefs({ extras: { cover: Boolean(c) } })
-                  }
-                />
-                <span>封面图</span>
-              </label>
-
-              <label className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)]">
-                <Checkbox
-                  checked={prefs.extras.embed_cover}
-                  onCheckedChange={(c) =>
-                    updatePrefs({ extras: { embed_cover: Boolean(c) } })
-                  }
-                />
-                <span>内嵌封面</span>
-              </label>
-
-              <div className="inline-flex items-center gap-1.5">
-                <label className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)]">
-                  <Checkbox
-                    checked={prefs.extras.subtitles}
-                    onCheckedChange={(c) =>
-                      updatePrefs({ extras: { subtitles: Boolean(c) } })
-                    }
-                  />
-                  <span>字幕</span>
-                </label>
-                <Select
-                  value={prefs.extras.subtitle_format}
-                  disabled={!prefs.extras.subtitles}
-                  onValueChange={(val) =>
-                    updatePrefs({
-                      extras: {
-                        subtitle_format: val as BilibiliSubtitleFormat,
-                      },
-                    })
-                  }
-                >
-                  <SelectTrigger size="sm" className="h-8 w-[82px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="srt">SRT</SelectItem>
-                    <SelectItem value="ass">ASS</SelectItem>
-                    <SelectItem value="json">JSON</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="inline-flex items-center gap-1.5">
-                <label className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)]">
-                  <Checkbox
-                    checked={prefs.extras.danmaku}
-                    onCheckedChange={(c) =>
-                      updatePrefs({ extras: { danmaku: Boolean(c) } })
-                    }
-                  />
-                  <span>弹幕</span>
-                </label>
-                <Select
-                  value={prefs.extras.danmaku_format}
-                  disabled={!prefs.extras.danmaku}
-                  onValueChange={(val) =>
-                    updatePrefs({
-                      extras: { danmaku_format: val as BilibiliDanmakuFormat },
-                    })
-                  }
-                >
-                  <SelectTrigger size="sm" className="h-8 w-[82px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="xml">XML</SelectItem>
-                    <SelectItem value="ass">ASS</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <label className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)]">
-                <Checkbox
-                  checked={prefs.extras.chapters}
-                  onCheckedChange={(c) =>
-                    updatePrefs({ extras: { chapters: Boolean(c) } })
-                  }
-                />
-                <span>章节</span>
-              </label>
-
-              <div className="inline-flex items-center gap-1.5">
-                <label className="inline-flex h-8 cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-xs text-[var(--text-secondary)]">
-                  <Checkbox
-                    checked={prefs.extras.metadata}
-                    onCheckedChange={(c) =>
-                      updatePrefs({ extras: { metadata: Boolean(c) } })
-                    }
-                  />
-                  <span>元数据</span>
-                </label>
-                <Select
-                  value={prefs.extras.metadata_format}
-                  disabled={!prefs.extras.metadata}
-                  onValueChange={(val) =>
-                    updatePrefs({
-                      extras: {
-                        metadata_format: val as BilibiliMetadataFormat,
-                      },
-                    })
-                  }
-                >
-                  <SelectTrigger size="sm" className="h-8 w-[82px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="nfo">NFO</SelectItem>
-                    <SelectItem value="json">JSON</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              variant="primary"
-              disabled={submitBusy || !biliDownloadEnabled}
-              onClick={handleSubmitWithDrawerPrefs}
-              title={biliDownloadEnabled ? '' : DISABLED_ENGINE_HINT}
-            >
-              <Zap className="size-4" />
-              <span>
-                {submitBusy
-                  ? '正在加入队列...'
-                  : '按当前高级参数加入下载队列'}
-              </span>
-            </Button>
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={handleOpenInDownloadsTab}
-            >
-              <ArrowUpRight className="size-4" />
-              <span>前往下载队列页编辑</span>
-            </Button>
-          </div>
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
-  )
-}
-
-// ==================== Bilibili Unified Episode & Collection Selector ====================
-
 export interface BilibiliEpisodeCardProps {
+  media: MediaData
   initialEpisodes: NormalizedBilibiliEpisode[]
   extra: MediaExtra
+  rawResponse?: unknown
   sourceUrl?: string
-  selectedVideo: NormalizedVideoStream | null
-  selectedAudio: NormalizedAudioTrack | null
-  getBiliEngineOptions?: () => Omit<
-    CreateBilibiliDownloadPayload,
-    'url' | 'urls'
-  >
+  previewOnly?: boolean
   onSelectEpisode?: (
     ep: NormalizedBilibiliEpisode,
     isMultiP: boolean,
@@ -546,32 +43,23 @@ export interface BilibiliEpisodeCardProps {
 }
 
 export function BilibiliEpisodeCard({
+  media,
   initialEpisodes,
   extra,
+  rawResponse,
   sourceUrl,
-  selectedVideo,
-  selectedAudio,
-  getBiliEngineOptions,
+  previewOnly = false,
   onSelectEpisode,
 }: BilibiliEpisodeCardProps) {
-  const {
-    biliDownloadConfig,
-    biliDownloadEnabled,
-    enqueueBilibiliDownload,
-    prefillBilibiliDownload,
-  } = useApp()
+  const { openApiKeyPrompt, setAuthRequired, stageToBiliDownloader } = useApp()
 
   const col =
     extra.collection && typeof extra.collection === 'object'
       ? extra.collection
       : null
-  const extraRec = extra as Record<string, unknown>
 
   const [episodes, setEpisodes] = useState<NormalizedBilibiliEpisode[]>(() =>
     initialEpisodes.map((ep, idx) => ({ ...ep, index: ep.index || idx + 1 })),
-  )
-  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(
-    () => new Set(),
   )
   const [searchQuery, setSearchQuery] = useState('')
 
@@ -586,7 +74,7 @@ export function BilibiliEpisodeCard({
     Math.max(
       initialEpisodes.length,
       Number(col?.total) ||
-        Number(extraRec.total_episodes) ||
+        Number(extra.total_episodes) ||
         Number(extra.total_count) ||
         initialEpisodes.length,
     ),
@@ -596,13 +84,12 @@ export function BilibiliEpisodeCard({
     if (typeof extra.has_more === 'boolean') return extra.has_more
     const reportedTotal =
       Number(col?.total) ||
-      Number(extraRec.total_episodes) ||
+      Number(extra.total_episodes) ||
       Number(extra.total_count) ||
       initialEpisodes.length
     return Boolean(col) && initialEpisodes.length < reportedTotal
   })
 
-  const [batchBusy, setBatchBusy] = useState(false)
   const [isFetchingSingle, setIsFetchingSingle] = useState(false)
   const [isLoadingAll, setIsLoadingAll] = useState(false)
 
@@ -631,7 +118,6 @@ export function BilibiliEpisodeCard({
     hasMoreRef.current = hasMore
   }, [hasMore])
 
-  // Seed seenKeysRef once for initial episodes and abort in-flight pagination on unmount
   useEffect(() => {
     const keys = new Set<string>()
     for (const ep of episodesRef.current) {
@@ -679,110 +165,23 @@ export function BilibiliEpisodeCard({
 
   const normalizedQuery = searchQuery.trim().toLowerCase()
 
-  const visibleEntries = useMemo(() => {
-    const result: Array<{ ep: NormalizedBilibiliEpisode; idx: number }> = []
-    episodes.forEach((ep, idx) => {
-      if (!normalizedQuery) {
-        result.push({ ep, idx })
-        return
-      }
+  const visibleEpisodes = useMemo(() => {
+    if (!normalizedQuery) return episodes
+    return episodes.filter((ep) => {
       const hay =
         `${ep.title} ${ep.part} ${ep.section} ${ep.bvid} ${ep.epId} ${ep.author}`.toLowerCase()
-      if (hay.includes(normalizedQuery)) {
-        result.push({ ep, idx })
-      }
+      return hay.includes(normalizedQuery)
     })
-    return result
   }, [episodes, normalizedQuery])
 
-  const handleToggleOne = (idx: number, checked: boolean) => {
-    setSelectedIndices((prev) => {
-      const next = new Set(prev)
-      if (checked) next.add(idx)
-      else next.delete(idx)
-      return next
+  const handleStageCollectionToDownloader = () => {
+    const canonicalUrl =
+      sourceUrl?.trim() || resolveCanonicalBilibiliUrl(media, extra)
+    stageToBiliDownloader({
+      seedMedia: media,
+      rawResponse,
+      sourceUrl: canonicalUrl || undefined,
     })
-  }
-
-  const handleSelectAllVisible = () => {
-    setSelectedIndices((prev) => {
-      const next = new Set(prev)
-      for (const { idx } of visibleEntries) {
-        next.add(idx)
-      }
-      return next
-    })
-  }
-
-  const handleInvertVisible = () => {
-    setSelectedIndices((prev) => {
-      const next = new Set(prev)
-      for (const { idx } of visibleEntries) {
-        if (next.has(idx)) next.delete(idx)
-        else next.add(idx)
-      }
-      return next
-    })
-  }
-
-  const handleClearSelection = () => {
-    setSelectedIndices(new Set())
-  }
-
-  const collectSelectedEpisodeUrls = (): string[] =>
-    [...selectedIndices]
-      .toSorted((a, b) => a - b)
-      .map((idx) => episodes[idx]?.url || '')
-      .map((u) => u.trim())
-      .filter(Boolean)
-
-  const handleBatchEnqueue = async () => {
-    if (!biliDownloadEnabled) {
-      showToast(DISABLED_BATCH_HINT, 'error')
-      return
-    }
-    const urls = collectSelectedEpisodeUrls()
-    if (urls.length === 0) {
-      showToast('所选分集缺少可下载的链接地址', 'error')
-      return
-    }
-    const baseOpts = getBiliEngineOptions
-      ? getBiliEngineOptions()
-      : buildBilibiliEnginePayloadOptions(
-          loadBiliDownloadPrefs(),
-          biliDownloadConfig,
-          selectedVideo,
-          selectedAudio,
-        )
-
-    setBatchBusy(true)
-    try {
-      await enqueueBilibiliDownload(
-        { ...baseOpts, urls },
-        { navigateToTab: false },
-      )
-    } finally {
-      setBatchBusy(false)
-    }
-  }
-
-  const handleBatchPrefillToDownloads = () => {
-    const urls = collectSelectedEpisodeUrls()
-    if (urls.length === 0) {
-      showToast('所选分集缺少可推送的链接地址', 'error')
-      return
-    }
-    prefillBilibiliDownload(
-      {
-        urls,
-        quality: selectedVideo?.label || undefined,
-        codec: selectedVideo?.codec || undefined,
-        qn: selectedVideo && selectedVideo.qn > 0 ? selectedVideo.qn : undefined,
-        audio_id:
-          selectedAudio && selectedAudio.id > 0 ? selectedAudio.id : undefined,
-      },
-      { navigate: true },
-    )
   }
 
   const fetchNextCollectionPage = async (
@@ -806,6 +205,10 @@ export function BilibiliEpisodeCard({
     )
 
     if (!res.ok) {
+      if (res.isServerApiKeyUnauthorized) {
+        setAuthRequired(true)
+        openApiKeyPrompt()
+      }
       showToast(res.msg || `加载第 ${nextPage} 页分集失败`, 'error')
       return { ok: false, added: 0 }
     }
@@ -840,10 +243,9 @@ export function BilibiliEpisodeCard({
 
     const combinedLength = episodesRef.current.length + appended.length
     const resolvedPage = Math.max(nextPage, Number(nextCol?.page) || nextPage)
-    const nextExtraRec = nextExtra as Record<string, unknown>
     const reportedTotal =
       Number(nextCol?.total) ||
-      Number(nextExtraRec.total_episodes) ||
+      Number(nextExtra.total_episodes) ||
       Number(nextExtra.total_count) ||
       0
 
@@ -981,7 +383,7 @@ export function BilibiliEpisodeCard({
 
   const colTitle =
     col?.title || extra.series_title || extra.season?.title || ''
-  const selectedCount = selectedIndices.size
+  const displayTotalCount = Math.max(episodes.length, totalCount)
   const remainingItems = Math.max(0, totalCount - episodes.length)
   const remainingPages =
     remainingItems <= 0
@@ -992,76 +394,39 @@ export function BilibiliEpisodeCard({
 
   return (
     <section className="flex flex-col gap-3 rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-4">
-      {/* Header & Selection Toolbar */}
+      {/* Header: Online Episode Switcher & Staged Workstation Handoff */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <ListVideo className="size-4 shrink-0 text-[#fb7299]" />
           <strong className="text-[0.92rem] text-[var(--text-primary)]">
-            {colTitle ? `分集 / 合集选集 · 《${colTitle}》` : '分集 / 合集选集'}
+            {colTitle
+              ? `在线选集切换 · 《${colTitle}》`
+              : '在线选集切换'}
           </strong>
           <Badge variant="neutral">
             {hasMore || totalCount > episodes.length
-              ? `当前 ${episodes.length} / 共 ${totalCount} 项`
-              : `共 ${episodes.length} 项`}
+              ? `当前 ${episodes.length} / 共 ${totalCount} 集`
+              : `共 ${episodes.length} 集`}
           </Badge>
+          <span className="text-xs text-[var(--text-muted)]">
+            点击任意分集切换上方在线预览
+          </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        {!previewOnly && (
           <Button
             type="button"
-            variant="subtle"
-            size="xs"
-            onClick={handleSelectAllVisible}
+            variant="bili"
+            size="sm"
+            onClick={handleStageCollectionToDownloader}
+            title="前往 B 站下载工作站进行批量区间勾选、分节筛选与画质/弹幕/命名模板配置"
           >
-            全选
-          </Button>
-          <Button
-            type="button"
-            variant="subtle"
-            size="xs"
-            onClick={handleInvertVisible}
-          >
-            反选
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={handleClearSelection}
-          >
-            清空
-          </Button>
-          <span className="px-1 text-xs font-semibold text-[var(--text-secondary)] tabular-nums">
-            已选 {selectedCount} 项
-          </span>
-          <Button
-            type="button"
-            variant="primary"
-            size="xs"
-            disabled={batchBusy || selectedCount === 0 || !biliDownloadEnabled}
-            onClick={handleBatchEnqueue}
-            title={biliDownloadEnabled ? '' : DISABLED_BATCH_HINT}
-          >
-            <Zap className="size-3.5" />
             <span>
-              {selectedCount > 0
-                ? `批量提交高速下载 (${selectedCount})`
-                : '批量提交高速下载'}
+              在 B 站下载工作站中展开选集与下载配置 (共 {displayTotalCount} 集)
             </span>
+            <ArrowRight className="size-3.5" />
           </Button>
-          {selectedCount > 0 && (
-            <Button
-              type="button"
-              variant="bili"
-              size="xs"
-              onClick={handleBatchPrefillToDownloads}
-              title="将已勾选分集推送至 B 站高速下载工作台"
-            >
-              <ArrowUpRight className="size-3.5" />
-              <span>推送下载台 ({selectedCount})</span>
-            </Button>
-          )}
-        </div>
+        )}
       </div>
 
       {/* Filter Search Input */}
@@ -1078,16 +443,15 @@ export function BilibiliEpisodeCard({
         </div>
       )}
 
-      {/* Episode Grid */}
-      <div className="grid max-h-[320px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
-        {visibleEntries.length === 0 ? (
+      {/* Online Episode Switcher Grid (no direct download checkboxes inside parse/single) */}
+      <div className="grid max-h-[300px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+        {visibleEpisodes.length === 0 ? (
           <p className="col-span-full my-3 text-center text-[0.84rem] text-[var(--text-muted)]">
             未找到匹配的分集条目
           </p>
         ) : (
-          visibleEntries.map(({ ep, idx }) => {
+          visibleEpisodes.map((ep) => {
             const active = isCurrentEpisode(ep)
-            const checked = selectedIndices.has(idx)
             const isMultiP = Boolean(
               !col &&
                 ep.part &&
@@ -1110,35 +474,20 @@ export function BilibiliEpisodeCard({
             }
 
             return (
-              <div
+              <button
                 key={`ep-${ep.index}-${ep.bvid || ep.epId || ep.url}-${ep.page}`}
+                type="button"
+                onClick={() => onSelectEpisode?.(ep, isMultiP)}
                 className={cn(
-                  'flex items-stretch overflow-hidden rounded-[10px] border transition-colors',
+                  'flex min-w-0 cursor-pointer items-center justify-between gap-2 overflow-hidden rounded-[10px] border px-3 py-2 text-left transition-colors',
                   active
                     ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[inset_3px_0_0_var(--accent)]'
                     : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
-                  checked && 'border-[#fb7299]/50',
                 )}
               >
-                <label
-                  title="勾选以批量高速下载"
-                  className="flex shrink-0 cursor-pointer items-center justify-center border-r border-[var(--border-subtle)] px-2.5"
-                >
-                  <Checkbox
-                    checked={checked}
-                    onCheckedChange={(val) =>
-                      handleToggleOne(idx, Boolean(val))
-                    }
-                  />
-                </label>
-
-                <button
-                  type="button"
-                  onClick={() => onSelectEpisode?.(ep, isMultiP)}
-                  className="flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 px-2.5 py-2 text-left text-[var(--text-primary)]"
-                >
+                <div className="min-w-0 flex-1">
                   <div
-                    className="truncate text-[0.81rem] font-semibold"
+                    className="truncate text-[0.81rem] font-semibold text-[var(--text-primary)]"
                     title={displayTitle}
                   >
                     {displayTitle}
@@ -1146,16 +495,22 @@ export function BilibiliEpisodeCard({
                   <div className="truncate text-[0.71rem] text-[var(--text-muted)] tabular-nums">
                     {metaParts.join(' · ')}
                   </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
                   {ep.badge && (
                     <Badge
                       variant="warn"
-                      className="mt-0.5 self-start px-1.5 py-0 text-[0.66rem]"
+                      className="px-1.5 py-0 text-[0.66rem]"
                     >
                       {ep.badge}
                     </Badge>
                   )}
-                </button>
-              </div>
+                  {active && (
+                    <Play className="size-3.5 fill-current text-[var(--accent-text)]" />
+                  )}
+                </div>
+              </button>
             )
           })
         )}
@@ -1166,7 +521,7 @@ export function BilibiliEpisodeCard({
         <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-xs text-[var(--text-secondary)] tabular-nums">
           <span>
             {hasMore
-              ? `已加载 ${episodes.length} / 共 ${Math.max(episodes.length, totalCount)} 项（第 ${currentPage} 页）`
+              ? `已加载 ${episodes.length} / 共 ${displayTotalCount} 项（第 ${currentPage} 页）`
               : `已加载全部 ${episodes.length} 项（共 ${currentPage} 页）`}
           </span>
 

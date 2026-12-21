@@ -20,6 +20,8 @@ export type RenderMediaCardFn = (props: {
     },
   ) => void
   compact?: boolean
+  sourceUrl?: string
+  previewOnly?: boolean
 }) => ReactNode
 
 export interface SingleParsePanelProps {
@@ -38,13 +40,13 @@ export const VIDEO_QUALITY_OPTIONS: ReadonlyArray<{
   label: string
 }> = [
   { value: 'auto', label: 'auto · 默认最高可用画质' },
-  { value: '8k', label: '8K 超高清 (qn=127)' },
-  { value: 'dolby', label: '杜比视界 (qn=126)' },
-  { value: 'hdr', label: 'HDR 真彩 (qn=125)' },
-  { value: '4k', label: '4K 超清 (qn=120)' },
-  { value: '1080p60', label: '1080P 60帧 (qn=116)' },
-  { value: '1080p+', label: '1080P+ 高码率 (qn=112)' },
-  { value: '1080p', label: '1080P 高清 (qn=80)' },
+  { value: '8k', label: '8K 超高清 (qn=127 · 大会员)' },
+  { value: 'dolby', label: '杜比视界 (qn=126 · 大会员)' },
+  { value: 'hdr', label: 'HDR 真彩 (qn=125 · 大会员)' },
+  { value: '4k', label: '4K 超清 (qn=120 · 大会员)' },
+  { value: '1080p60', label: '1080P 60帧 (qn=116 · 大会员)' },
+  { value: '1080p+', label: '1080P+ 高码率 (qn=112 · 大会员)' },
+  { value: '1080p', label: '1080P 高清 (qn=80 · 需登录)' },
   { value: '720p', label: '720P 高清 (qn=64)' },
   { value: '480p', label: '480P 清晰 (qn=32)' },
   { value: '360p', label: '360P 流畅 (qn=16)' },

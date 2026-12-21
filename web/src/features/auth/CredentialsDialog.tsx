@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
-import { Cookie, KeyRound, ShieldCheck } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff, KeyRound, Lock } from 'lucide-react'
 
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -12,36 +13,23 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Textarea } from '@/components/ui/textarea'
 import { useApp } from '@/lib/app-context'
-import type { SessionCredentials } from '@/lib/types'
 
-const EMPTY_FORM: SessionCredentials = {
-  apiKey: '',
-  platformCookie: '',
-  rednoteCookie: '',
-  tokenSupplement: '',
-}
-
-interface CredentialsFormProps {
-  initialCredentials: SessionCredentials
+interface ApiKeyPromptFormProps {
+  initialApiKey: string
   onCancel: () => void
-  onSave: (draft: SessionCredentials) => Promise<void>
-  onClearAll: () => void
+  onOpenFullSettings: () => void
+  onSubmitKey: (apiKey: string) => Promise<void>
 }
 
-function CredentialsForm({
-  initialCredentials,
+function ApiKeyPromptForm({
+  initialApiKey,
   onCancel,
-  onSave,
-  onClearAll,
-}: CredentialsFormProps) {
-  const [draft, setDraft] = useState<SessionCredentials>(() => ({
-    apiKey: initialCredentials.apiKey || '',
-    platformCookie: initialCredentials.platformCookie || '',
-    rednoteCookie: initialCredentials.rednoteCookie || '',
-    tokenSupplement: initialCredentials.tokenSupplement || '',
-  }))
+  onOpenFullSettings,
+  onSubmitKey,
+}: ApiKeyPromptFormProps) {
+  const [apiKeyDraft, setApiKeyDraft] = useState(initialApiKey)
+  const [showSecret, setShowSecret] = useState(false)
   const [saving, setSaving] = useState(false)
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
@@ -49,15 +37,10 @@ function CredentialsForm({
     if (saving) return
     setSaving(true)
     try {
-      await onSave(draft)
+      await onSubmitKey(apiKeyDraft)
     } finally {
       setSaving(false)
     }
-  }
-
-  const handleClear = () => {
-    onClearAll()
-    setDraft(EMPTY_FORM)
   }
 
   return (
@@ -68,197 +51,139 @@ function CredentialsForm({
             <KeyRound className="size-4.5" />
           </span>
           <div className="min-w-0">
-            <DialogTitle className="text-[1.06rem]">
-              访问密钥与可选请求级凭证
+            <DialogTitle className="text-[1.04rem]">
+              输入服务端访问密钥
             </DialogTitle>
             <DialogDescription className="mt-1">
-              仅暂存于当前标签页内存 /{' '}
+              服务端已启用{' '}
               <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[0.72rem]">
-                sessionStorage
-              </code>
-              ，绝不写入持久磁盘或外发第三方。
+                API_KEY
+              </code>{' '}
+              鉴权。在此解锁不会清空或中断当前工作区中正在编辑的链接与选集。
             </DialogDescription>
           </div>
         </div>
       </DialogHeader>
 
       <div className="flex flex-col gap-3.5 px-5 py-4.5">
-        {/* Section 1: Server Access Auth */}
-        <section className="flex flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-          <h3 className="m-0 flex items-center gap-1.75 text-[0.84rem] font-bold text-[var(--text-primary)]">
-            <ShieldCheck className="size-4 text-[var(--accent-text)]" />
-            <span>服务端访问鉴权</span>
-          </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="accent">
+            <Lock className="size-3" />
+            <span>仅限当前标签页 sessionStorage</span>
+          </Badge>
+          <span className="text-xs text-[var(--text-muted)]">
+            关闭浏览器标签页后自动清除
+          </span>
+        </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="inputApiKey">
+        <div className="flex flex-col gap-1.75">
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="modalInputApiKey">
               <span>访问密钥</span>
               <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.72rem] font-normal text-[var(--text-secondary)]">
                 X-API-Key
               </code>
             </Label>
-            <Input
-              id="inputApiKey"
-              type="password"
-              autoComplete="off"
-              placeholder="若服务端配置了 API_KEY 环境变量，请在此填入"
-              value={draft.apiKey}
-              onChange={(e) =>
-                setDraft((prev) => ({ ...prev, apiKey: e.target.value }))
-              }
-            />
-            <span className="text-xs leading-relaxed text-[var(--text-muted)]">
-              所有 API 请求自动通过{' '}
-              <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[0.72rem]">
-                X-API-Key
-              </code>{' '}
-              请求头携带；同源流式代理播放将自动附加鉴权参数。
-            </span>
-          </div>
-        </section>
-
-        {/* Section 2: Platform Request Credentials */}
-        <section className="flex flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-          <h3 className="m-0 flex items-center gap-1.75 text-[0.84rem] font-bold text-[var(--text-primary)]">
-            <Cookie className="size-4 text-[var(--accent-text)]" />
-            <span>平台请求凭证</span>
-            <span className="rounded-full border border-[var(--border-strong)] px-1.75 py-0 text-[0.68rem] font-semibold text-[var(--text-muted)]">
-              可选
-            </span>
-          </h3>
-
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="inputPlatformCookie">
-              <span>单次 / 会话覆盖平台 Cookie</span>
-              <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.72rem] font-normal text-[var(--text-secondary)]">
-                X-Platform-Cookie
-              </code>
-            </Label>
-            <Textarea
-              id="inputPlatformCookie"
-              rows={2}
-              spellCheck={false}
-              placeholder="可选：如 B站高码率 SESSDATA、网易云无损 MUSIC_U、豆包或抖音临时 Cookie"
-              value={draft.platformCookie}
-              onChange={(e) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  platformCookie: e.target.value,
-                }))
-              }
-              className="min-h-17 px-3 py-2 font-mono text-xs"
-            />
-            <span className="text-xs leading-relaxed text-[var(--text-muted)]">
-              服务端严格执行主域隔离（
-              <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[0.72rem]">
-                shareurl.AllowsCredentials
-              </code>
-              ），短链域绝不发送此 Cookie。
-            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setShowSecret((prev) => !prev)}
+              aria-label={showSecret ? '隐藏密钥明文' : '显示密钥明文'}
+            >
+              {showSecret ? (
+                <>
+                  <EyeOff className="size-3.5" />
+                  <span>隐藏</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="size-3.5" />
+                  <span>显示</span>
+                </>
+              )}
+            </Button>
           </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="inputRednoteCookie">
-              <span>RedNote 国际版独立 Cookie</span>
-              <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.72rem] font-normal text-[var(--text-secondary)]">
-                X-Rednote-Cookie
-              </code>
-            </Label>
-            <Input
-              id="inputRednoteCookie"
-              type="password"
-              autoComplete="off"
-              placeholder="可选：仅在解析 rednote.com 笔记时生效"
-              value={draft.rednoteCookie}
-              onChange={(e) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  rednoteCookie: e.target.value,
-                }))
-              }
-            />
-          </div>
+          <Input
+            id="modalInputApiKey"
+            type={showSecret ? 'text' : 'password'}
+            autoFocus
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="请输入服务端配置的 API_KEY 访问密钥"
+            value={apiKeyDraft}
+            onChange={(e) => setApiKeyDraft(e.target.value)}
+            className="font-mono text-xs"
+          />
+        </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="inputTokenSupplement">
-              <span>豆包视频补充令牌</span>
-              <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.72rem] font-normal text-[var(--text-secondary)]">
-                X-Tt-Token-Supplement
-              </code>
-            </Label>
-            <Input
-              id="inputTokenSupplement"
-              type="password"
-              autoComplete="off"
-              placeholder="可选：解析豆包直接视频分享时可二选一提供"
-              value={draft.tokenSupplement}
-              onChange={(e) =>
-                setDraft((prev) => ({
-                  ...prev,
-                  tokenSupplement: e.target.value,
-                }))
-              }
-            />
-          </div>
-        </section>
+        <div className="rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2.25">
+          <button
+            type="button"
+            onClick={onOpenFullSettings}
+            className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--accent-text)] transition-opacity hover:underline"
+          >
+            <span>前往完整凭证与 Cookie 设置 →</span>
+            <ArrowRight className="sr-only" />
+          </button>
+          <p className="mt-0.5 mb-0 text-[0.72rem] text-[var(--text-muted)]">
+            如需同时配置平台级 Cookie（SESSDATA / MUSIC_U / RedNote）或豆包补充令牌，可在完整设置页集中管理。
+          </p>
+        </div>
       </div>
 
-      <DialogFooter className="flex-row flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5 sm:justify-between">
+      <DialogFooter className="flex-row flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-5 py-3.5">
         <Button
           type="button"
-          variant="destructive-ghost"
+          variant="ghost"
           size="sm"
-          onClick={handleClear}
+          onClick={onCancel}
           disabled={saving}
         >
-          清除全部暂存凭证
+          取消
         </Button>
-        <div className="flex items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={onCancel}
-            disabled={saving}
-          >
-            取消
-          </Button>
-          <Button type="submit" variant="primary" size="sm" disabled={saving}>
-            {saving ? '保存中...' : '保存并生效'}
-          </Button>
-        </div>
+        <Button type="submit" variant="primary" size="sm" disabled={saving}>
+          {saving ? '验证并同步中...' : '保存并解锁访问'}
+        </Button>
       </DialogFooter>
     </form>
   )
 }
 
-export function CredentialsDialog() {
+export function ApiKeyPromptDialog() {
   const {
     credentials,
-    credentialsModalOpen,
-    closeCredentialsModal,
+    apiKeyPromptOpen,
+    closeApiKeyPrompt,
+    openCredentialsSettings,
     updateCredentials,
-    resetCredentials,
     refreshBilibiliDownloadConfig,
   } = useApp()
 
   return (
     <Dialog
-      open={credentialsModalOpen}
+      open={apiKeyPromptOpen}
       onOpenChange={(open) => {
         if (!open) {
-          closeCredentialsModal()
+          closeApiKeyPrompt()
         }
       }}
     >
-      <DialogContent className="max-h-[90vh] overflow-y-auto p-0 sm:max-w-[580px]">
-        {credentialsModalOpen && (
-          <CredentialsForm
-            initialCredentials={credentials}
-            onCancel={closeCredentialsModal}
-            onClearAll={resetCredentials}
-            onSave={async (draft) => {
-              await updateCredentials(draft)
+      <DialogContent className="max-h-[90vh] overflow-y-auto p-0 sm:max-w-[460px]">
+        {apiKeyPromptOpen && (
+          <ApiKeyPromptForm
+            initialApiKey={credentials.apiKey || ''}
+            onCancel={closeApiKeyPrompt}
+            onOpenFullSettings={() => {
+              closeApiKeyPrompt()
+              openCredentialsSettings()
+            }}
+            onSubmitKey={async (nextApiKey) => {
+              await updateCredentials({
+                ...credentials,
+                apiKey: nextApiKey,
+              })
               await refreshBilibiliDownloadConfig()
             }}
           />
@@ -267,3 +192,5 @@ export function CredentialsDialog() {
     </Dialog>
   )
 }
+
+export { ApiKeyPromptDialog as CredentialsDialog }

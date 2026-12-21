@@ -1,10 +1,13 @@
-// Platform metadata for all 13 OmniClip platforms, share text / URL auto-detection,
-// route-mismatch detection, platform-scoped advanced option filters, Bilibili download
-// preferences, and formatting helpers.
+// Platform metadata for all 13 OmniClip platforms, Two-Tier Studio route serializer/migrator,
+// Bilibili filename template tokens & AST preview renderer (matching Go `assets/template.go`),
+// share text / URL auto-detection, route-mismatch detection, platform-scoped advanced option filters,
+// Bilibili download preferences, and formatting helpers.
 
 import { showToast } from '@/components/ui/toast'
 import type {
   AdvancedParseOptions,
+  BiliFilenameTemplateVars,
+  BiliFilenameTokenDef,
   BilibiliDanmakuFormat,
   BilibiliDownloadAudioFormat,
   BilibiliDownloadConfig,
@@ -13,13 +16,699 @@ import type {
   BilibiliDownloadPrefs,
   BilibiliMetadataFormat,
   BilibiliSubtitleFormat,
+  BiliSubView,
   CreateBilibiliDownloadPayload,
+  ParseSubView,
   PlatformId,
   QRAuthPlatform,
+  SettingsSubView,
   SingleRoutePlatform,
+  StudioRoute,
+  StudioTab,
+  WorkspaceSubView,
+  WorkspaceView,
 } from './types'
 
 export { showToast }
+
+// ==================== Two-Tier 3-Domain / 9-Sub-Workspace Route Helpers ====================
+
+export const DEFAULT_STUDIO_ROUTE: StudioRoute = Object.freeze({
+  view: 'parse',
+  sub: 'single',
+})
+
+export const PARSE_SUBVIEWS: readonly ParseSubView[] = [
+  'single',
+  'batch',
+  'author',
+] as const
+
+export const BILI_SUBVIEWS: readonly BiliSubView[] = [
+  'parser',
+  'active',
+  'completed',
+  'defaults',
+] as const
+
+export const SETTINGS_SUBVIEWS: readonly SettingsSubView[] = [
+  'sessions',
+  'credentials',
+] as const
+
+export const WORKSPACE_SUBVIEWS: Record<
+  WorkspaceView,
+  readonly WorkspaceSubView[]
+> = {
+  parse: PARSE_SUBVIEWS,
+  bili: BILI_SUBVIEWS,
+  settings: SETTINGS_SUBVIEWS,
+}
+
+export const DEFAULT_SUBVIEW_FOR_VIEW: Record<WorkspaceView, WorkspaceSubView> =
+  {
+    parse: 'single',
+    bili: 'parser',
+    settings: 'sessions',
+  }
+
+export function isWorkspaceView(raw?: string | null): raw is WorkspaceView {
+  return raw === 'parse' || raw === 'bili' || raw === 'settings'
+}
+
+export function normalizeStudioRoute(
+  view?: WorkspaceView | string | null,
+  sub?: WorkspaceSubView | string | null,
+): StudioRoute {
+  // Backward-compatible migration: `settings/defaults` moved under `bili/defaults`
+  if (view === 'settings' && sub === 'defaults') {
+    return { view: 'bili', sub: 'defaults' }
+  }
+  const v: WorkspaceView = isWorkspaceView(view) ? view : 'parse'
+  if (v === 'parse') {
+    const s: ParseSubView = PARSE_SUBVIEWS.includes(sub as ParseSubView)
+      ? (sub as ParseSubView)
+      : 'single'
+    return { view: 'parse', sub: s }
+  }
+  if (v === 'bili') {
+    const s: BiliSubView = BILI_SUBVIEWS.includes(sub as BiliSubView)
+      ? (sub as BiliSubView)
+      : 'parser'
+    return { view: 'bili', sub: s }
+  }
+  const s: SettingsSubView = SETTINGS_SUBVIEWS.includes(sub as SettingsSubView)
+    ? (sub as SettingsSubView)
+    : 'sessions'
+  return { view: 'settings', sub: s }
+}
+
+export function isSameStudioRoute(
+  a?: StudioRoute | null,
+  b?: StudioRoute | null,
+): boolean {
+  return Boolean(a && b && a.view === b.view && a.sub === b.sub)
+}
+
+export function legacyTabToRoute(tab?: StudioTab | string | null): StudioRoute {
+  switch (String(tab || '').trim().toLowerCase()) {
+    case 'batch':
+      return { view: 'parse', sub: 'batch' }
+    case 'douyinhome':
+    case 'author':
+      return { view: 'parse', sub: 'author' }
+    case 'downloads':
+    case 'bili':
+      return { view: 'bili', sub: 'parser' }
+    case 'auth':
+    case 'sessions':
+      return { view: 'settings', sub: 'sessions' }
+    case 'single':
+    default:
+      return { view: 'parse', sub: 'single' }
+  }
+}
+
+export function routeToLegacyTab(route: StudioRoute): StudioTab {
+  if (route.view === 'parse') {
+    if (route.sub === 'batch') return 'batch'
+    if (route.sub === 'author') return 'douyinhome'
+    return 'single'
+  }
+  if (route.view === 'bili') {
+    return 'downloads'
+  }
+  return 'auth'
+}
+
+export function parseRouteFromSearch(search: string): StudioRoute {
+  const params = new URLSearchParams(search || '')
+  const rawView = params.get('view')
+  const rawSub = params.get('sub')
+  if (isWorkspaceView(rawView)) {
+    return normalizeStudioRoute(rawView, rawSub)
+  }
+  const legacyTab = params.get('tab')
+  if (legacyTab) {
+    return legacyTabToRoute(legacyTab)
+  }
+  return { ...DEFAULT_STUDIO_ROUTE }
+}
+
+export function readRouteFromLocation(): StudioRoute {
+  if (typeof window === 'undefined') {
+    return { ...DEFAULT_STUDIO_ROUTE }
+  }
+  return parseRouteFromSearch(window.location.search)
+}
+
+export function serializeRouteToUrl(
+  route: StudioRoute,
+  baseHref?: string,
+): string {
+  const normalized = normalizeStudioRoute(route.view, route.sub)
+  const href =
+    baseHref ||
+    (typeof window !== 'undefined' ? window.location.href : 'http://localhost/ui')
+  const url = new URL(href)
+  // Always clean up legacy `?tab=` parameter on canonical route serialization
+  url.searchParams.delete('tab')
+
+  if (normalized.view === 'parse' && normalized.sub === 'single') {
+    url.searchParams.delete('view')
+    url.searchParams.delete('sub')
+  } else {
+    url.searchParams.set('view', normalized.view)
+    url.searchParams.set('sub', normalized.sub)
+  }
+  return url.pathname + url.search + url.hash
+}
+
+// ==================== Bilibili Filename Template Tokens & Preview Renderer ====================
+
+export const DEFAULT_BILI_FILENAME_TEMPLATE =
+  '{title}<_P{page}_{part}>_{bvid}_{quality}'
+
+export const FILENAME_TEMPLATE_TOKENS: readonly BiliFilenameTokenDef[] = [
+  {
+    token: '{title}',
+    label: '作品主标题',
+    description: '视频、番剧或课程主标题',
+    example: '深度学习与大模型架构导论',
+  },
+  {
+    token: '<_P{page:02d}_{part}>',
+    label: '多P可选段 (补零)',
+    description: '仅在多 P / 多集时生效，单 P 视频自动整段省略',
+    example: '_P02_Transformer核心注意力机制',
+  },
+  {
+    token: '<_P{page}_{part}>',
+    label: '多P可选段',
+    description: '仅在多 P / 多集时输出分 P 序号与子标题',
+    example: '_P2_Transformer核心注意力机制',
+  },
+  {
+    token: '{part}',
+    label: '分P / 单集标题',
+    description: '当前分 P 或番剧单集子标题',
+    example: 'Transformer核心注意力机制',
+  },
+  {
+    token: '{index:02d}',
+    label: '列表序号 (补零)',
+    description: '选集列表序号（两位补零，如 01、02）',
+    example: '02',
+  },
+  {
+    token: '{page:02d}',
+    label: '分P号 (补零)',
+    description: '分 P 页码（两位补零，如 01、02）',
+    example: '02',
+  },
+  {
+    token: '{bvid}',
+    label: 'BV 号',
+    description: '投稿视频 BV 编号',
+    example: 'BV1xx411c7mD',
+  },
+  {
+    token: '{ep_id}',
+    label: '番剧 EP 号',
+    description: '番剧或课堂单集 ep_id 数字编号',
+    example: '785412',
+  },
+  {
+    token: '{quality}',
+    label: '清晰度标签',
+    description: '实际下载流画质描述（如 4K 超清、1080P 高码率）',
+    example: '4K 超清',
+  },
+  {
+    token: '{codec}',
+    label: '视频编码',
+    description: '视频编码格式（如 h264、h265、av1）',
+    example: 'h265',
+  },
+  {
+    token: '{author}',
+    label: 'UP 主昵称',
+    description: '投稿 UP 主或创作者名称',
+    example: 'OmniClip官方',
+  },
+  {
+    token: '{series_title}',
+    label: '合集 / 剧集名',
+    description: '所属合集、收藏夹或番剧季度标题',
+    example: '2026 AI 工程实战系列',
+  },
+  {
+    token: '{publish_date}',
+    label: '发布日期',
+    description: '作品发布日期（YYYY-MM-DD）',
+    example: '2026-05-18',
+  },
+  {
+    token: '{aid}',
+    label: 'av 数字号',
+    description: '视频 aid 数字编号',
+    example: '170001',
+  },
+  {
+    token: '{cid}',
+    label: '音视频 CID',
+    description: '单集媒体流 cid 数字编号',
+    example: '987654321',
+  },
+  {
+    token: '{season_id}',
+    label: '季度 SS 号',
+    description: '番剧或课程 season_id 编号',
+    example: '45201',
+  },
+  {
+    token: '{total_pages}',
+    label: '总分P数',
+    description: '当前投稿总分 P 数量',
+    example: '12',
+  },
+] as const
+
+export const DEFAULT_BILI_FILENAME_SAMPLE: Required<BiliFilenameTemplateVars> =
+  Object.freeze({
+    title: '深度学习与大模型架构导论',
+    part: 'Transformer核心注意力机制',
+    bvid: 'BV1xx411c7mD',
+    aid: '170001',
+    cid: '987654321',
+    ep_id: '',
+    season_id: '',
+    page: 2,
+    total_pages: 12,
+    quality: '4K 超清',
+    codec: 'h265',
+    author: 'OmniClip官方',
+    series_title: '2026 AI 工程实战系列',
+    publish_date: '2026-05-18',
+    index: 2,
+  })
+
+const WINDOWS_RESERVED_NAMES = new Set([
+  'CON',
+  'PRN',
+  'AUX',
+  'NUL',
+  'COM1',
+  'COM2',
+  'COM3',
+  'COM4',
+  'COM5',
+  'COM6',
+  'COM7',
+  'COM8',
+  'COM9',
+  'LPT1',
+  'LPT2',
+  'LPT3',
+  'LPT4',
+  'LPT5',
+  'LPT6',
+  'LPT7',
+  'LPT8',
+  'LPT9',
+])
+
+const MAX_TEMPLATE_DEPTH = 8
+const MAX_FILENAME_RUNES = 150
+
+interface TemplateNode {
+  kind: 'literal' | 'field' | 'optional'
+  text?: string
+  field?: string
+  spec?: string
+  children?: TemplateNode[]
+}
+
+function trimSpacesAndDots(s: string): string {
+  return s.replace(/^[\s.]+|[\s.]+$/g, '')
+}
+
+function sanitizeTemplateFieldValue(raw: string): string {
+  if (!raw) return ''
+  let out = ''
+  let lastSpace = false
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0
+    if (ch === '\r' || ch === '\n' || ch === '\t') {
+      if (!lastSpace) {
+        out += ' '
+        lastSpace = true
+      }
+    } else if (code < 0x20 || code === 0x7f) {
+      continue
+    } else if ('/\\:*?"<>|'.includes(ch)) {
+      out += '_'
+      lastSpace = false
+    } else if (/\s/.test(ch)) {
+      if (!lastSpace) {
+        out += ' '
+        lastSpace = true
+      }
+    } else {
+      out += ch
+      lastSpace = false
+    }
+  }
+  while (out.includes('..')) {
+    out = out.replaceAll('..', '.')
+  }
+  return trimSpacesAndDots(out)
+}
+
+function sanitizePathSegmentGoParity(raw: string): string {
+  let out = sanitizeTemplateFieldValue(raw)
+  if (!out) return ''
+  const chars = Array.from(out)
+  if (chars.length > MAX_FILENAME_RUNES) {
+    out = trimSpacesAndDots(chars.slice(0, MAX_FILENAME_RUNES).join(''))
+  }
+  if (!out) return ''
+  const dotIdx = out.indexOf('.')
+  const base = (dotIdx >= 0 ? out.slice(0, dotIdx) : out).trim().toUpperCase()
+  if (WINDOWS_RESERVED_NAMES.has(base)) {
+    const prefixed = Array.from(`_${out}`).slice(0, MAX_FILENAME_RUNES).join('')
+    out = trimSpacesAndDots(prefixed)
+  }
+  return out
+}
+
+function formatIntWithSpec(val: number, spec: string): string {
+  if (spec && spec.endsWith('d')) {
+    let widthSpec = spec.slice(0, -1)
+    const zeroPad = widthSpec.startsWith('0')
+    if (zeroPad) {
+      widthSpec = widthSpec.slice(1)
+    }
+    const width = Number.parseInt(widthSpec, 10)
+    if (Number.isFinite(width) && width > 0 && width <= 12) {
+      return String(val).padStart(width, zeroPad ? '0' : ' ')
+    }
+  }
+  return String(val)
+}
+
+function parseBiliTemplateNodes(
+  tmpl: string,
+  pos: number,
+  depth: number,
+): [TemplateNode[], number] {
+  const nodes: TemplateNode[] = []
+  let lit = ''
+  const flushLit = () => {
+    if (lit.length > 0) {
+      nodes.push({ kind: 'literal', text: lit })
+      lit = ''
+    }
+  }
+
+  let i = pos
+  const n = tmpl.length
+  while (i < n) {
+    const ch = tmpl[i]
+    if (ch === '{') {
+      if (i + 1 < n && tmpl[i + 1] === '{') {
+        lit += '{'
+        i += 2
+        continue
+      }
+      const endRel = tmpl.slice(i + 1).indexOf('}')
+      if (endRel < 0) {
+        lit += '{'
+        i++
+        continue
+      }
+      flushLit()
+      const rawField = tmpl.slice(i + 1, i + 1 + endRel)
+      const colonIdx = rawField.indexOf(':')
+      const name = colonIdx >= 0 ? rawField.slice(0, colonIdx) : rawField
+      const spec = colonIdx >= 0 ? rawField.slice(colonIdx + 1) : ''
+      nodes.push({
+        kind: 'field',
+        field: name.trim().toLowerCase(),
+        spec: spec.trim(),
+      })
+      i = i + 1 + endRel + 1
+    } else if (ch === '}') {
+      if (i + 1 < n && tmpl[i + 1] === '}') {
+        lit += '}'
+        i += 2
+        continue
+      }
+      lit += '}'
+      i++
+    } else if (ch === '<') {
+      if (depth + 1 > MAX_TEMPLATE_DEPTH) {
+        i++
+        continue
+      }
+      flushLit()
+      const [children, nextIdx] = parseBiliTemplateNodes(tmpl, i + 1, depth + 1)
+      if (nextIdx >= n || tmpl[nextIdx] !== '>') {
+        nodes.push(...children)
+        i = nextIdx
+        continue
+      }
+      nodes.push({ kind: 'optional', children })
+      i = nextIdx + 1
+    } else if (ch === '>') {
+      if (depth === 0) {
+        i++
+        continue
+      }
+      flushLit()
+      return [nodes, i]
+    } else {
+      lit += ch
+      i++
+    }
+  }
+  flushLit()
+  return [nodes, i]
+}
+
+function isBlankTemplateText(s: string): boolean {
+  return trimSpacesAndDots(s) === ''
+}
+
+function lookupBiliTemplateVar(
+  vars: Required<BiliFilenameTemplateVars>,
+  name: string,
+  spec: string,
+): [string, boolean] {
+  const page = Number(vars.page) || 0
+  const totalPages = Number(vars.total_pages) || 0
+  const index = Number(vars.index) || 0
+  const singlePage = totalPages <= 1 && page <= 1
+
+  switch (name) {
+    case 'title': {
+      const v = String(vars.title || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'part': {
+      const v = String(vars.part || '').trim()
+      const sameAsTitle =
+        v.toLowerCase() === String(vars.title || '').trim().toLowerCase()
+      return [v, isBlankTemplateText(v) || (singlePage && sameAsTitle)]
+    }
+    case 'bvid': {
+      const v = String(vars.bvid || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'aid': {
+      const v = String(vars.aid ?? '').trim()
+      return [v, isBlankTemplateText(v) || v === '0']
+    }
+    case 'cid': {
+      const v = String(vars.cid ?? '').trim()
+      return [v, isBlankTemplateText(v) || v === '0']
+    }
+    case 'epid':
+    case 'ep_id': {
+      const v = String(vars.ep_id ?? '').trim()
+      return [v, isBlankTemplateText(v) || v === '0']
+    }
+    case 'ssid':
+    case 'season_id': {
+      const v = String(vars.season_id ?? '').trim()
+      return [v, isBlankTemplateText(v) || v === '0']
+    }
+    case 'page':
+    case 'p': {
+      if (page <= 0) return ['', true]
+      return [formatIntWithSpec(page, spec), singlePage]
+    }
+    case 'totalpages':
+    case 'total_pages': {
+      if (totalPages <= 0) return ['', true]
+      return [formatIntWithSpec(totalPages, spec), totalPages <= 1]
+    }
+    case 'quality': {
+      const v = String(vars.quality || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'codec': {
+      const v = String(vars.codec || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'author':
+    case 'uploader': {
+      const v = String(vars.author || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'seriestitle':
+    case 'series_title':
+    case 'series': {
+      const v = String(vars.series_title || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'publishdate':
+    case 'publish_date':
+    case 'pubdate':
+    case 'pub_date': {
+      const v = String(vars.publish_date || '').trim()
+      return [v, isBlankTemplateText(v)]
+    }
+    case 'index': {
+      if (index <= 0) return ['', true]
+      return [formatIntWithSpec(index, spec), false]
+    }
+    default:
+      return ['', true]
+  }
+}
+
+interface TemplatePiece {
+  text: string
+  isField: boolean
+  isEmptyVar: boolean
+}
+
+function isPureSep(s: string): boolean {
+  return s.length > 0 && /^[_-\s]+$/.test(s)
+}
+
+function restAllEmptyOrSep(pieces: TemplatePiece[]): boolean {
+  for (const p of pieces) {
+    if (p.isField) {
+      if (!p.isEmptyVar) return false
+      continue
+    }
+    if (!isPureSep(p.text)) return false
+  }
+  return true
+}
+
+function renderBiliTemplateNodes(
+  nodes: TemplateNode[],
+  vars: Required<BiliFilenameTemplateVars>,
+  inOptional: boolean,
+): [string, boolean] {
+  const pieces: TemplatePiece[] = []
+  let anyNonBlank = false
+
+  for (const node of nodes) {
+    if (node.kind === 'literal') {
+      pieces.push({ text: node.text || '', isField: false, isEmptyVar: false })
+    } else if (node.kind === 'field') {
+      const [val, optBlank] = lookupBiliTemplateVar(
+        vars,
+        node.field || '',
+        node.spec || '',
+      )
+      const sanitized = sanitizeTemplateFieldValue(val)
+      if (!sanitized) {
+        pieces.push({ text: '', isField: true, isEmptyVar: true })
+        continue
+      }
+      if (!inOptional || !optBlank) {
+        anyNonBlank = true
+      }
+      pieces.push({ text: sanitized, isField: true, isEmptyVar: false })
+    } else if (node.kind === 'optional') {
+      const [subText, subKept] = renderBiliTemplateNodes(
+        node.children || [],
+        vars,
+        true,
+      )
+      if (subKept && subText) {
+        anyNonBlank = true
+        pieces.push({ text: subText, isField: true, isEmptyVar: false })
+      } else {
+        pieces.push({ text: '', isField: true, isEmptyVar: true })
+      }
+    }
+  }
+
+  if (inOptional && !anyNonBlank) {
+    return ['', false]
+  }
+
+  let out = ''
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i]
+    if (!p.isField) {
+      let lit = p.text
+      const prevEmpty = i > 0 && pieces[i - 1].isEmptyVar
+      const nextEmpty = i + 1 < pieces.length && pieces[i + 1].isEmptyVar
+
+      if (prevEmpty && nextEmpty && isPureSep(lit)) {
+        continue
+      }
+      if (nextEmpty && restAllEmptyOrSep(pieces.slice(i + 1))) {
+        lit = lit.replace(/[_-\s]+$/g, '')
+      }
+      if (prevEmpty && out.length === 0) {
+        lit = lit.replace(/^[_-\s]+/g, '')
+      }
+      if (prevEmpty && out.length > 0 && isPureSep(lit) && out.endsWith(lit)) {
+        continue
+      }
+      out += lit
+      continue
+    }
+    if (!p.isEmptyVar) {
+      out += p.text
+    }
+  }
+
+  return [out, anyNonBlank]
+}
+
+/**
+ * Client-side 1:1 port of Go `assets.RenderFilename(tmpl, vars)` (`internal/platforms/bilibili/assets/template.go`).
+ * Supports `{var}`, `{page:02d}` / `{index:02d}`, `<...>` optional segments, orphaned separator trimming, and OS-safe path sanitization.
+ */
+export function renderBiliFilenamePreview(
+  template?: string | null,
+  sample?: BiliFilenameTemplateVars,
+): string {
+  const effectiveTemplate = String(template || '').trim()
+    ? String(template).trim()
+    : DEFAULT_BILI_FILENAME_TEMPLATE
+
+  const mergedVars: Required<BiliFilenameTemplateVars> = {
+    ...DEFAULT_BILI_FILENAME_SAMPLE,
+    ...sample,
+  }
+
+  const [nodes] = parseBiliTemplateNodes(effectiveTemplate, 0, 0)
+  const [rendered] = renderBiliTemplateNodes(nodes, mergedVars, false)
+  const cleaned = sanitizePathSegmentGoParity(rendered)
+  return cleaned || 'bilibili_video'
+}
+
+// ==================== Platform Metadata ====================
 
 export interface PlatformMetaItem {
   id: PlatformId
@@ -49,7 +738,10 @@ export const PLATFORM_IDS: readonly PlatformId[] = [
   'zuiyou',
 ] as const
 
-export const SINGLE_ROUTE_PLATFORMS: readonly Exclude<PlatformId, 'douyinhome'>[] = [
+export const SINGLE_ROUTE_PLATFORMS: readonly Exclude<
+  PlatformId,
+  'douyinhome'
+>[] = [
   'douyin',
   'xiaohongshu',
   'bilibili',
@@ -70,7 +762,9 @@ export const QR_AUTH_PLATFORMS: readonly QRAuthPlatform[] = [
   'bilibili',
 ] as const
 
-export function isQRAuthPlatform(platform?: string | null): platform is QRAuthPlatform {
+export function isQRAuthPlatform(
+  platform?: string | null,
+): platform is QRAuthPlatform {
   return (
     platform === 'douyin' ||
     platform === 'xiaohongshu' ||
@@ -226,7 +920,8 @@ export const PLATFORM_META: Record<PlatformId, PlatformMetaItem> = {
 
 // ==================== Share Text / URL Auto-Detection ====================
 
-const BARE_BILIBILI_ID_RE = /^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$/i
+const BARE_BILIBILI_ID_RE =
+  /^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$/i
 const DOUYIN_WORK_QUERY_RE = /[?&](?:modal_id|aweme_id|vid)=[A-Za-z0-9_-]+/i
 
 export function isBareBilibiliId(text?: string | null): boolean {
@@ -245,11 +940,13 @@ const HOST_HINTS: readonly HostHintRule[] = [
     platform: 'douyinhome',
   },
   {
-    pattern: /(?:v\.douyin\.com|(?:www\.|m\.|qingtao\.)?douyin\.com|(?:www\.|m\.)?iesdouyin\.com)/i,
+    pattern:
+      /(?:v\.douyin\.com|(?:www\.|m\.|qingtao\.)?douyin\.com|(?:www\.|m\.)?iesdouyin\.com)/i,
     platform: 'douyin',
   },
   {
-    pattern: /(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|xhs\.com|rednote\.com)/i,
+    pattern:
+      /(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|xhs\.com|rednote\.com)/i,
     platform: 'xiaohongshu',
   },
   {
@@ -310,24 +1007,32 @@ export const BILIBILI_CONTENT_TYPE_LABELS: Record<string, string> = {
   series: '合集',
 }
 
-export function getBilibiliContentTypeLabel(contentType?: string | null): string {
+export function getBilibiliContentTypeLabel(
+  contentType?: string | null,
+): string {
   if (!contentType) return ''
   const key = String(contentType).toLowerCase()
-  return BILIBILI_CONTENT_TYPE_LABELS[key] || String(contentType).toUpperCase()
+  return (
+    BILIBILI_CONTENT_TYPE_LABELS[key] || String(contentType).toUpperCase()
+  )
 }
 
 export function detectBilibiliSubtypeLabel(rawInput?: string | null): string {
   const s = String(rawInput || '').trim()
   if (!s) return ''
 
-  // Bare IDs
   if (/^(?:ep|ss|md)[1-9]\d*$/i.test(s)) return '番剧 / 影视'
   if (/^ml[1-9]\d*$/i.test(s)) return '收藏夹'
   if (/^(?:BV[0-9A-Za-z]{10}|av[1-9]\d*)$/i.test(s)) return '投稿视频'
 
-  // Explicit Bilibili URL subtypes in specificity order
-  if (/bilibili\.com\/cheese\/play\/(?:ep|ss)[1-9]\d*/i.test(s)) return '课堂课程'
-  if (/bilibili\.com\/bangumi\/(?:play\/(?:ep|ss)|media\/md)[1-9]\d*/i.test(s)) return '番剧 / 影视'
+  if (/bilibili\.com\/cheese\/play\/(?:ep|ss)[1-9]\d*/i.test(s)) {
+    return '课堂课程'
+  }
+  if (
+    /bilibili\.com\/bangumi\/(?:play\/(?:ep|ss)|media\/md)[1-9]\d*/i.test(s)
+  ) {
+    return '番剧 / 影视'
+  }
   if (/bilibili\.com\/festival\/[A-Za-z0-9_-]+/i.test(s)) return '活动专题'
   if (
     /(?:bilibili\.com\/(?:list\/ml|medialist\/detail\/ml)[1-9]\d*|space\.bilibili\.com\/[1-9]\d*\/favlist)/i.test(
@@ -343,9 +1048,17 @@ export function detectBilibiliSubtypeLabel(rawInput?: string | null): string {
   ) {
     return '合集 / 列表'
   }
-  if (/space\.bilibili\.com\/[1-9]\d*(?:\/video)?(?:[/?#\s]|$)/i.test(s)) return 'UP 主空间'
-  if (/(?:b23\.tv|bili2233\.cn|bili\.im)\/[A-Za-z0-9_-]+/i.test(s)) return '短链分享'
-  if (/(?:bilibili\.com\/video\/(?:BV[0-9A-Za-z]{10}|av[1-9]\d*)|\bBV1[0-9A-Za-z]{9}\b)/i.test(s)) {
+  if (/space\.bilibili\.com\/[1-9]\d*(?:\/video)?(?:[/?#\s]|$)/i.test(s)) {
+    return 'UP 主空间'
+  }
+  if (/(?:b23\.tv|bili2233\.cn|bili\.im)\/[A-Za-z0-9_-]+/i.test(s)) {
+    return '短链分享'
+  }
+  if (
+    /(?:bilibili\.com\/video\/(?:BV[0-9A-Za-z]{10}|av[1-9]\d*)|\bBV1[0-9A-Za-z]{9}\b)/i.test(
+      s,
+    )
+  ) {
     return '投稿视频'
   }
 
@@ -465,7 +1178,7 @@ export function formatDetectedPlatformHint(rawText: string): {
   if (detected === 'douyinhome') {
     return {
       detected,
-      text: '已识别：抖音用户主页 → 建议切换至「抖音主页」批量提取',
+      text: '已识别：抖音用户主页 → 建议切换至「作者主页采集」批量提取',
     }
   }
   if (detected === 'bilibili') {
@@ -574,16 +1287,28 @@ export function hasActiveAdvancedOptions(
       (opts.include_comments ||
         opts.comment_max_pages.trim() ||
         opts.comments_data.trim())) ||
-      (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.neteaseAudio) &&
+      (platformMatchesScope(
+        effectivePlat,
+        ADVANCED_OPTION_SCOPES.neteaseAudio,
+      ) &&
         opts.level) ||
-      (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.bilibiliStream) &&
+      (platformMatchesScope(
+        effectivePlat,
+        ADVANCED_OPTION_SCOPES.bilibiliStream,
+      ) &&
         (opts.p.trim() || (opts.format && opts.format !== 'auto'))) ||
-      (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.videoQuality) &&
+      (platformMatchesScope(
+        effectivePlat,
+        ADVANCED_OPTION_SCOPES.videoQuality,
+      ) &&
         opts.quality &&
         opts.quality !== 'auto') ||
       (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.codec) &&
         opts.codec) ||
-      (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.xiaohongshuImage) &&
+      (platformMatchesScope(
+        effectivePlat,
+        ADVANCED_OPTION_SCOPES.xiaohongshuImage,
+      ) &&
         (opts.image_format || opts.probe_size || opts.initial_state.trim())) ||
       (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.doubaoMode) &&
         opts.mode),
@@ -633,7 +1358,9 @@ export function buildSingleParseRequest(
     }
   }
 
-  if (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.videoQuality)) {
+  if (
+    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.videoQuality)
+  ) {
     if (opts.quality && opts.quality !== 'auto') {
       body.quality = opts.quality
     }
@@ -643,18 +1370,26 @@ export function buildSingleParseRequest(
     if (opts.codec) body.codec = opts.codec
   }
 
-  if (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.bilibiliStream)) {
+  if (
+    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.bilibiliStream)
+  ) {
     if (opts.p.trim()) body.p = opts.p.trim()
     if (opts.format && opts.format !== 'auto') body.format = opts.format
   }
 
-  if (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.xiaohongshuImage)) {
+  if (
+    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.xiaohongshuImage)
+  ) {
     if (opts.image_format) body.image_format = opts.image_format
     if (opts.probe_size) body.probe_size = '1'
-    if (opts.initial_state.trim()) body.initial_state = opts.initial_state.trim()
+    if (opts.initial_state.trim()) {
+      body.initial_state = opts.initial_state.trim()
+    }
   }
 
-  if (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.neteaseAudio)) {
+  if (
+    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.neteaseAudio)
+  ) {
     if (opts.level) body.level = opts.level
   }
 
@@ -708,7 +1443,7 @@ export const DEFAULT_BILI_DOWNLOAD_CONFIG: BilibiliDownloadConfig = {
   max_concurrency: 2,
   merge_concurrency: 1,
   speed_limit_kb: 0,
-  default_filename_template: '{title}<_P{page}_{part}>_{bvid}_{quality}',
+  default_filename_template: DEFAULT_BILI_FILENAME_TEMPLATE,
   cdn_mirror_fallback: true,
 }
 
@@ -758,7 +1493,9 @@ function normalizeNonNegInt(val: unknown, fallback = 0): number {
   return Math.floor(n)
 }
 
-export function normalizeBiliDownloadPrefs(raw: unknown): BilibiliDownloadPrefs {
+export function normalizeBiliDownloadPrefs(
+  raw: unknown,
+): BilibiliDownloadPrefs {
   const src =
     raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const ex =
@@ -877,6 +1614,9 @@ export function saveBiliDownloadPrefs(
   } catch {
     // ignore private-browsing / storage quota failures
   }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('bili:prefs-updated'))
+  }
   return merged
 }
 
@@ -931,8 +1671,11 @@ export function sanitizeFilename(
   fallback = 'media',
 ): string {
   const s = String(raw || '')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(
+      // eslint-disable-next-line no-control-regex
+      /[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g,
+      '',
+    )
     .replace(/[\\/:*?"<>|;]+/g, '_')
     .replace(/\.\.+/g, '_')
     .replace(/\s+/g, ' ')
@@ -1002,7 +1745,12 @@ export function formatEta(seconds?: number | null): string {
 export const formatETA = formatEta
 
 export function formatCount(val?: number | string | null): string | null {
-  if (val === null || val === undefined || val === '' || Number.isNaN(Number(val))) {
+  if (
+    val === null ||
+    val === undefined ||
+    val === '' ||
+    Number.isNaN(Number(val))
+  ) {
     return null
   }
   const n = Number(val)
@@ -1012,7 +1760,9 @@ export function formatCount(val?: number | string | null): string | null {
 }
 
 export function formatDuration(seconds?: number | null): string {
-  if (seconds === null || seconds === undefined || Number(seconds) <= 0) return ''
+  if (seconds === null || seconds === undefined || Number(seconds) <= 0) {
+    return ''
+  }
   const total = Math.round(Number(seconds))
   const hrs = Math.floor(total / 3600)
   const mins = Math.floor((total % 3600) / 60)

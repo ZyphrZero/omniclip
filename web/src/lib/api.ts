@@ -480,6 +480,32 @@ export function parseByPlatform<T = MediaData>(
   })
 }
 
+export interface BilibiliParseParams {
+  url?: string
+  id?: string
+  p?: number | string
+  pn?: number | string
+  ps?: number | string
+  quality?: string
+  codec?: string
+  format?: string
+}
+
+/**
+ * Parses a Bilibili video, multi-P, bangumi (`ep`/`ss`/`md`), course, favorites (`ml`),
+ * collection, or UP space via `POST /api/v1/parse/bilibili` (parse-only; never enqueues downloads).
+ */
+export function parseBilibili(
+  params: BilibiliParseParams | Record<string, unknown>,
+  signal?: AbortSignal,
+) {
+  return apiRequest<MediaData>('/api/v1/parse/bilibili', {
+    method: 'POST',
+    body: params,
+    signal,
+  })
+}
+
 // ==================== URL Pre-Extraction & Chunked Batch Parse ====================
 
 /**

@@ -1,3 +1,8 @@
+export {
+  SettingsWorkspace,
+  type SettingsWorkspaceProps,
+} from './SettingsWorkspace'
 export { WebQRAuthPanel } from './WebQRAuthPanel'
-export { CredentialsDialog } from './CredentialsDialog'
+export { CredentialsPanel } from './CredentialsPanel'
+export { ApiKeyPromptDialog, CredentialsDialog } from './CredentialsDialog'
 export { AuthAlertBanner } from './AuthAlertBanner'

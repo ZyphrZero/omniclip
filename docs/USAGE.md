@@ -17,7 +17,11 @@
    - `internal/shareurl.Resolve` 统一受控展开已登记短链（3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包二次校验、仅认 `301/302/303/307/308` 且拒绝多 `Location` 头、短链阶段零业务 Cookie 发送）；非短链无合法作品路径零网络请求拒绝；业务 Cookie 仅在命中 `shareurl.AllowsCredentials` 的 HTTPS 平台主域时发送（绝不发往 `v.kuaishou.com`、`v.m.chenzhongtech.com`、`xhslink.*`、`xhs.com` 等非主域）；
    - 内置可选常量时间 `X-API-Key` 鉴权、按 IP 令牌桶限流（自动清理过期桶防内存泄漏）、CORS `OPTIONS -> 204` 预检、Panic 自动恢复与 `log/slog` 结构化日志。
 5. **零缓冲 403 流式防盗链代理与 B 站服务端高速下载引擎**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、可选 DASH `audio_url`/`audioproxyurl` 纯 Go fMP4 无损混流、`filename` RFC 5987 安全下载命名、`type=auto` 多平台自动匹配 `Referer`、`Range`/`206` 拖动播放与 `HEAD` 探测；`internal/platforms/bilibili` 内置多线程 Range 分片断点续传下载队列（双模式：`ffmpeg` 全功能封装 / 零外部依赖纯 Go fMP4 无损降级）与附属资源（封面/字幕/弹幕/章节/NFO-JSON 元数据）提取。
-6. **现代化内嵌 Web 工作台（`/ui`）**：`web/` 目录采用 React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui 构建前端工作台，编译产物直接输出至 `internal/webui/static/`（`base: '/ui/'`，严格遵循 `script-src 'self'` CSP，零内联脚本、零外部 CDN 依赖），由 `internal/webui` 通过 `//go:embed static` 内嵌至单二进制中，`go.mod` 始终保持零第三方 Go 依赖且无 `go.sum`。
+6. **现代化双层架构内嵌 Web 工作台（`/ui`）**：`web/` 目录采用 React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui 构建三大功能域与九个子工作区（兼容旧版 `?tab=` 深链自动映射）：
+   - **媒体解析中心（`?view=parse`）**：包含 `单作品解析 (single)`、`批量混排提取 (batch)` 与 `作者主页采集 (author)`；
+   - **B 站下载工作站（`?view=bili`）**：非直下式分阶段下载工作流，涵盖 `链接解析与选集 (parser)`（先解析展开分 P / 番剧 / 课堂 / 收藏夹 / 合集 / UP 空间剧集表，支持区间勾选与分节筛选，再配置画质 / 编码 / 音轨 / 弹幕 / 字幕 / 封面 / 命名模板后显式入队）、`正在下载 (active)`、`下载完成 (completed)` 与 `默认偏好与引擎 (defaults)`；
+   - **认证与系统设置（`?view=settings`）**：包含 `平台扫码登录 (sessions)` 与 `访问密钥与 Cookie (credentials)`（`sessionStorage` 标签页级隔离）；
+   前端编译产物直接输出至 `internal/webui/static/`（`base: '/ui/'`，严格遵循 `script-src 'self'` CSP，零内联脚本、零外部 CDN 依赖），由 `internal/webui` 通过 `//go:embed static` 内嵌至单二进制中，`go.mod` 始终保持零第三方 Go 依赖且无 `go.sum`。
 
 ### 项目包结构
 
@@ -50,7 +54,7 @@ omniclip/
 │       └── netease/           #   网易云音乐（纯标准库 AES-ECB/MD5 eapi + 3 路并发详情/歌词/音质）
 ├── web/                       # Web 工作台前端源码（React + TypeScript + Vite 8 + oxlint + shadcn/ui，构建输出至 internal/webui/static/）
 │   ├── public/                #   静态图标资源（favicon.svg）
-│   ├── src/                   #   React 组件、shadcn/ui 基础库、3.0 API SDK 与各业务模块
+│   ├── src/                   #   React 三大功能域 / 九子工作区组件、shadcn/ui 基础库与 3.0 API SDK
 │   ├── package.json           #   前端脚本（dev / lint / typecheck / build）
 │   └── vite.config.ts         #   Vite 8 配置（base: '/ui/'，outDir: '../internal/webui/static'）
 └── docs/
@@ -173,7 +177,7 @@ cd web && npm install && npm run lint && npm run build
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（范围 `1..32`） | Range 分片块大小（MiB） |
 | `BILIBILI_DOWNLOAD_MERGE_CONCURRENCY` | `1`（范围 `1..4`） | 同时执行的 FFmpeg / fMP4 混流任务上限 |
 | `BILIBILI_DOWNLOAD_SPEED_LIMIT_KB` | `0`（不限速） | 默认单任务下载限速（KB/s，`0` 为不限速） |
-| `BILIBILI_DOWNLOAD_FILENAME_TEMPLATE` | 空（默认 `{title}<_P{page}_{part}>_{bvid}_{quality}`） | 默认 Bili23 风格输出文件名模板（支持 `<...>` 条件片段） |
+| `BILIBILI_DOWNLOAD_FILENAME_TEMPLATE` | 空（默认 `{title}<_P{page}_{part}>_{bvid}_{quality}`） | 默认输出文件名模板（支持 `<...>` 条件片段） |
 | `BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK` | `true` | 是否开启第二层官方 UPOS CDN 镜像回退（自动剔除 PCDN/MCDN 并具备节点熔断） |
 | `FFMPEG_PATH` | 空（自动从 `PATH` 探测） | 可选显式指定本机 `ffmpeg` 可执行文件路径 |
 
@@ -369,7 +373,7 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 
 ### 6. B 站服务端多线程高速下载队列（`/api/v1/bilibili/downloads/*`）
 
-支持 UGC 视频/多 P、番剧（`ep`/`ss`/`md`）、课堂（`cheese`）、UP 空间、收藏夹（`ml`）与合集/系列；内置 Range 多线程分片、3 级容错重试与 CDN 镜像回退、ETag/MD5 校验、断点续传、可选附属资源（封面、SRT/ASS/JSON 字幕、XML/ASS 弹幕、章节、NFO/JSON 元数据）以及 Web 工作台「B 站高速下载」标签页（`/ui?tab=downloads`）。开启限流时 `POST /api/v1/bilibili/downloads` 受独立按 IP `1 RPS / Burst 10` 限流保护；未配置 `API_KEY` 时写操作受跨站 `Origin` / `Sec-Fetch-Site` 保护，且 Cookie 仅存内存绝不落盘或回显。
+支持 UGC 视频/多 P、番剧（`ep`/`ss`/`md`）、课堂（`cheese`）、UP 空间、收藏夹（`ml`）与合集/系列；内置 Range 多线程分片、3 级容错重试与 CDN 镜像回退、ETag/MD5 校验、断点续传、可选附属资源（封面、SRT/ASS/JSON 字幕、XML/ASS 弹幕、章节、NFO/JSON 元数据）以及 Web 工作台「B 站下载工作站」（`/ui?view=bili&sub=parser` 先解析展开选集表并配置流/附属资源/命名模板后显式入队，`/ui?view=bili&sub=active` 与 `sub=completed` 分别管理活跃队列与已完成归档，向下兼容旧版 `/ui?tab=downloads`）。开启限流时 `POST /api/v1/bilibili/downloads` 受独立按 IP `1 RPS / Burst 10` 限流保护；未配置 `API_KEY` 时写操作受跨站 `Origin` / `Sec-Fetch-Site` 保护，且 Cookie 仅存内存绝不落盘或回显。
 
 ```bash
 # 1. 查询引擎能力（FFmpeg vs 纯 Go fMP4 模式）与默认配置

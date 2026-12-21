@@ -1,66 +1,169 @@
 import { useRef, type ComponentType, type KeyboardEvent } from 'react'
 import {
+  ArrowDownToLine,
+  CheckCircle2,
+  Compass,
   KeyRound,
   Layers,
-  LayoutGrid,
+  ListVideo,
   Moon,
   QrCode,
+  ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Sun,
-  Zap,
+  Tv2,
+  UserRoundSearch,
 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useApp } from '@/lib/app-context'
-import type { ServerHealthStatus, StudioTab } from '@/lib/types'
+import type {
+  ServerHealthStatus,
+  StudioRoute,
+  WorkspaceSubView,
+  WorkspaceView,
+} from '@/lib/types'
 import { cn } from '@/lib/utils'
 
-export interface NavTabDefinition {
-  id: StudioTab
-  group: 'workbench' | 'account'
+export interface SubWorkspaceDefinition {
+  view: WorkspaceView
+  sub: WorkspaceSubView
   title: string
+  shortTitle: string
   subtitle: string
   icon: ComponentType<{ className?: string }>
 }
 
-export const STUDIO_NAV_TABS: readonly NavTabDefinition[] = [
+export interface DomainDefinition {
+  view: WorkspaceView
+  title: string
+  shortTitle: string
+  description: string
+  icon: ComponentType<{ className?: string }>
+  items: readonly SubWorkspaceDefinition[]
+}
+
+export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
   {
-    id: 'single',
-    group: 'workbench',
-    title: '单作品解析',
-    subtitle: '口令 / 链接 / ID 一键去水印',
-    icon: Sparkles,
+    view: 'parse',
+    title: '媒体解析中心',
+    shortTitle: '解析中心',
+    description: '13 站无水印提取 · 在线预览 · 主页采集',
+    icon: Compass,
+    items: [
+      {
+        view: 'parse',
+        sub: 'single',
+        title: '单作品解析',
+        shortTitle: '单作品解析',
+        subtitle: '口令 / 链接 / ID 无水印直解',
+        icon: Sparkles,
+      },
+      {
+        view: 'parse',
+        sub: 'batch',
+        title: '批量混排提取',
+        shortTitle: '批量提取',
+        subtitle: '多平台混排去重 · 分批并发',
+        icon: Layers,
+      },
+      {
+        view: 'parse',
+        sub: 'author',
+        title: '作者主页采集',
+        shortTitle: '主页采集',
+        subtitle: '抖音作者作品游标分页拉取',
+        icon: UserRoundSearch,
+      },
+    ],
   },
   {
-    id: 'batch',
-    group: 'workbench',
-    title: '批量解析',
-    subtitle: '混排文本提取 · 分批并发',
-    icon: Layers,
+    view: 'bili',
+    title: 'B 站下载工作站',
+    shortTitle: 'B站下载器',
+    description: '先解析选集 · 配流与附件 · 队列与默认偏好',
+    icon: Tv2,
+    items: [
+      {
+        view: 'bili',
+        sub: 'parser',
+        title: '链接解析与选集',
+        shortTitle: '解析与选集',
+        subtitle: 'BV / 番剧 / 收藏夹 / 空间选集',
+        icon: ListVideo,
+      },
+      {
+        view: 'bili',
+        sub: 'active',
+        title: '正在下载',
+        shortTitle: '正在下载',
+        subtitle: '多线程分片 · 断点续传监控',
+        icon: ArrowDownToLine,
+      },
+      {
+        view: 'bili',
+        sub: 'completed',
+        title: '下载完成',
+        shortTitle: '下载完成',
+        subtitle: '成品取回 · 弹幕字幕封面附件',
+        icon: CheckCircle2,
+      },
+      {
+        view: 'bili',
+        sub: 'defaults',
+        title: '默认偏好与引擎',
+        shortTitle: '偏好与引擎',
+        subtitle: '画质 / 附件预设 · 命名模板 · FFmpeg',
+        icon: SlidersHorizontal,
+      },
+    ],
   },
   {
-    id: 'downloads',
-    group: 'workbench',
-    title: 'B 站高速下载',
-    subtitle: '多线程队列 · 断点续传 · 附件',
-    icon: Zap,
-  },
-  {
-    id: 'douyinhome',
-    group: 'account',
-    title: '抖音主页',
-    subtitle: '作者作品游标分页拉取',
-    icon: LayoutGrid,
-  },
-  {
-    id: 'auth',
-    group: 'account',
-    title: '扫码会话',
-    subtitle: '抖音 · 小红书 · B站 Web 登录',
-    icon: QrCode,
+    view: 'settings',
+    title: '认证与系统设置',
+    shortTitle: '认证与设置',
+    description: '平台扫码会话 · 访问密钥 · 临时 Cookie',
+    icon: ShieldCheck,
+    items: [
+      {
+        view: 'settings',
+        sub: 'sessions',
+        title: '平台扫码登录',
+        shortTitle: '扫码登录',
+        subtitle: 'B站 · 抖音 · 小红书持久化会话',
+        icon: QrCode,
+      },
+      {
+        view: 'settings',
+        sub: 'credentials',
+        title: '访问密钥与 Cookie',
+        shortTitle: '密钥与凭证',
+        subtitle: 'API Key · 会话级平台请求凭证',
+        icon: KeyRound,
+      },
+    ],
   },
 ] as const
+
+export const FLAT_SUB_WORKSPACES: readonly SubWorkspaceDefinition[] =
+  STUDIO_DOMAINS.flatMap((d) => d.items)
+
+export function getDomainDefinition(view: WorkspaceView): DomainDefinition {
+  return (
+    STUDIO_DOMAINS.find((d) => d.view === view) || STUDIO_DOMAINS[0]
+  )
+}
+
+export function getSubWorkspaceDefinition(
+  route: StudioRoute,
+): SubWorkspaceDefinition {
+  const domain = getDomainDefinition(route.view)
+  return (
+    domain.items.find((item) => item.sub === route.sub) || domain.items[0]
+  )
+}
 
 export function getHealthPresentation(
   status: ServerHealthStatus,
@@ -114,39 +217,48 @@ export function AppSidebar({
   const {
     theme,
     toggleTheme,
-    activeTab,
-    switchTab,
+    route,
+    navigate,
     hasCredentials,
-    openCredentialsModal,
+    authRequired,
     healthStatus,
     platformCount,
     anyAuthLoggedIn,
+    loggedInCount,
+    biliHandoff,
     activeDownloadsCount,
+    pausedDownloadsCount,
+    failedDownloadsCount,
+    completedDownloadsCount,
   } = useApp()
 
-  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const navButtonRefs = useRef<Array<HTMLButtonElement | null>>([])
   const health = getHealthPresentation(healthStatus, platformCount)
   const isSheet = mode === 'sheet'
 
-  const handleSelectTab = (tab: StudioTab, focusIndex?: number) => {
-    switchTab(tab)
+  const handleSelectSubWorkspace = (
+    view: WorkspaceView,
+    sub: WorkspaceSubView,
+    focusIndex?: number,
+  ) => {
+    navigate(view, sub)
     if (typeof focusIndex === 'number') {
-      tabButtonRefs.current[focusIndex]?.focus({ preventScroll: true })
+      navButtonRefs.current[focusIndex]?.focus({ preventScroll: true })
     }
     onNavigate?.()
   }
 
-  const handleTabKeyDown = (
+  const handleNavKeyDown = (
     e: KeyboardEvent<HTMLButtonElement>,
     index: number,
   ) => {
-    const total = STUDIO_NAV_TABS.length
+    const total = FLAT_SUB_WORKSPACES.length
     if (total === 0) return
 
     let nextIndex = -1
-    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+    if (e.key === 'ArrowDown') {
       nextIndex = (index + 1) % total
-    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+    } else if (e.key === 'ArrowUp') {
       nextIndex = (index - 1 + total) % total
     } else if (e.key === 'Home') {
       nextIndex = 0
@@ -156,91 +268,126 @@ export function AppSidebar({
 
     if (nextIndex >= 0) {
       e.preventDefault()
-      const nextTab = STUDIO_NAV_TABS[nextIndex]
-      if (nextTab) {
-        handleSelectTab(nextTab.id, nextIndex)
+      const target = FLAT_SUB_WORKSPACES[nextIndex]
+      if (target) {
+        handleSelectSubWorkspace(target.view, target.sub, nextIndex)
       }
     }
   }
 
-  const renderTabButton = (item: NavTabDefinition, index: number) => {
-    const Icon = item.icon
-    const isActive = activeTab === item.id
-    const tabId = isSheet ? undefined : `tab-${item.id}`
+  const renderTrailingIndicator = (item: SubWorkspaceDefinition) => {
+    if (item.view === 'bili' && item.sub === 'parser') {
+      if (biliHandoff) {
+        return (
+          <Badge
+            variant="bili"
+            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold"
+          >
+            待选集
+          </Badge>
+        )
+      }
+      return null
+    }
 
-    return (
-      <button
-        key={item.id}
-        ref={(el) => {
-          tabButtonRefs.current[index] = el
-        }}
-        type="button"
-        id={tabId}
-        role="tab"
-        aria-selected={isActive}
-        aria-controls={`panel-${item.id}`}
-        tabIndex={isActive ? 0 : -1}
-        data-tab={item.id}
-        onClick={() => handleSelectTab(item.id)}
-        onKeyDown={(e) => handleTabKeyDown(e, index)}
-        className={cn(
-          'group relative flex w-full cursor-pointer items-center gap-2.75 rounded-[12px] border px-2.5 py-2 text-left text-[0.88rem] transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
-          isActive
-            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-            : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-        )}
-      >
-        {isActive && (
-          <span
-            aria-hidden="true"
-            className="bg-gradient-brand absolute top-3 bottom-3 -left-3.5 w-[3px] rounded-r-[3px]"
-          />
-        )}
-        <span
-          className={cn(
-            'grid size-8 shrink-0 place-items-center rounded-[10px] border transition-all duration-180',
-            isActive
-              ? 'bg-gradient-brand border-transparent text-white shadow-[0_8px_18px_-8px_var(--accent-glow)]'
-              : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]',
-          )}
-        >
-          <Icon className="size-4" />
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate leading-tight font-semibold">
-            {item.title}
-          </span>
-          <span className="truncate text-[0.7rem] text-[var(--text-muted)]">
-            {item.subtitle}
-          </span>
-        </span>
-        {item.id === 'downloads' && activeDownloadsCount > 0 && (
+    if (item.view === 'bili' && item.sub === 'active') {
+      if (activeDownloadsCount > 0) {
+        return (
           <Badge
             variant="accent"
             className="px-1.75 py-0 text-[0.66rem] leading-5 font-bold tabular-nums"
           >
             {activeDownloadsCount}
           </Badge>
-        )}
-        {item.id === 'auth' && anyAuthLoggedIn && (
-          <span
-            title="已有生效登录会话"
-            aria-label="已有生效登录会话"
-            className="size-2 shrink-0 rounded-full bg-[var(--success)] shadow-[0_0_0_3px_var(--success-soft)]"
-          />
-        )}
-      </button>
-    )
-  }
+        )
+      }
+      if (failedDownloadsCount > 0) {
+        return (
+          <Badge
+            variant="danger"
+            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold tabular-nums"
+          >
+            {failedDownloadsCount} 异常
+          </Badge>
+        )
+      }
+      if (pausedDownloadsCount > 0) {
+        return (
+          <Badge
+            variant="warn"
+            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold tabular-nums"
+          >
+            {pausedDownloadsCount} 暂停
+          </Badge>
+        )
+      }
+      return null
+    }
 
-  const workbenchTabs = STUDIO_NAV_TABS.filter((t) => t.group === 'workbench')
-  const accountTabs = STUDIO_NAV_TABS.filter((t) => t.group === 'account')
+    if (item.view === 'bili' && item.sub === 'completed') {
+      if (completedDownloadsCount > 0) {
+        return (
+          <Badge
+            variant="neutral"
+            className="px-1.75 py-0 text-[0.66rem] leading-5 font-semibold tabular-nums"
+          >
+            {completedDownloadsCount}
+          </Badge>
+        )
+      }
+      return null
+    }
+
+    if (item.view === 'settings' && item.sub === 'sessions') {
+      if (anyAuthLoggedIn) {
+        return (
+          <span
+            title={`已有 ${loggedInCount} 个平台登录会话生效`}
+            className="inline-flex items-center gap-1.25 text-[0.68rem] font-semibold text-[var(--success)]"
+          >
+            <span
+              aria-hidden="true"
+              className="size-2 shrink-0 rounded-full bg-[var(--success)] shadow-[0_0_0_3px_var(--success-soft)]"
+            />
+            <span className="tabular-nums">{loggedInCount}</span>
+          </span>
+        )
+      }
+      return null
+    }
+
+    if (item.view === 'settings' && item.sub === 'credentials') {
+      if (authRequired && !hasCredentials) {
+        return (
+          <Badge
+            variant="warn"
+            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold"
+          >
+            需密钥
+          </Badge>
+        )
+      }
+      if (hasCredentials) {
+        return (
+          <Badge
+            variant="success"
+            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold"
+          >
+            已配置
+          </Badge>
+        )
+      }
+      return null
+    }
+
+    return null
+  }
 
   return (
     <aside
-      aria-label="应用导航"
+      aria-label="应用功能域导航"
       className={cn(
-        'flex flex-col gap-5.5 bg-[var(--bg-sidebar)] px-3.5 pt-5 pb-4 backdrop-blur-xl backdrop-saturate-140',
+        'flex flex-col gap-4.5 bg-[var(--bg-sidebar)] px-3.5 pt-4.5 pb-3.5 backdrop-blur-xl backdrop-saturate-140',
         !isSheet &&
           'sticky top-0 z-40 h-screen overflow-y-auto border-r border-[var(--border-subtle)]',
         isSheet && 'h-full overflow-y-auto',
@@ -259,108 +406,136 @@ export function AppSidebar({
           />
           <div className="flex min-w-0 flex-col">
             <div className="flex items-center gap-1.75">
-              <span className="text-[1.06rem] font-extrabold tracking-tight text-[var(--text-primary)]">
+              <span className="text-[1.05rem] font-extrabold tracking-tight text-[var(--text-primary)]">
                 OmniClip
               </span>
-              <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.75 py-px text-[0.66rem] font-bold whitespace-nowrap text-[var(--accent-text)]">
-                v1.0
+              <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.75 py-px text-[0.65rem] font-bold whitespace-nowrap text-[var(--accent-text)]">
+                Studio 2.0
               </span>
             </div>
-            <span className="truncate text-[0.72rem] text-[var(--text-muted)]">
-              聚影 · 13 站聚合去水印解析
+            <span className="truncate text-[0.71rem] text-[var(--text-muted)]">
+              聚影 · 多站解析与 B 站选集下载工作台
             </span>
           </div>
         </div>
       </div>
 
-      {/* Navigation Modules */}
-      <nav aria-label="功能模块导航" className="flex flex-1 flex-col gap-4.5">
-        <div
-          role="tablist"
-          aria-orientation="vertical"
-          aria-label="功能模块切换"
-          className="flex flex-col gap-4.5"
-        >
-          <div role="presentation" className="flex flex-col gap-1">
-            <p
-              role="presentation"
-              className="mb-1 px-2.5 text-[0.68rem] font-bold tracking-[0.08em] text-[var(--text-muted)]"
-            >
-              解析工作台
-            </p>
-            <div role="presentation" className="flex flex-col gap-0.75">
-              {workbenchTabs.map((tab) =>
-                renderTabButton(
-                  tab,
-                  STUDIO_NAV_TABS.findIndex((item) => item.id === tab.id),
-                ),
-              )}
-            </div>
-          </div>
+      {/* 3 Functional Domains & 9 Sub-Workspaces */}
+      <nav
+        aria-label="三大功能域导航"
+        className="flex flex-1 flex-col gap-3.5"
+      >
+        {STUDIO_DOMAINS.map((domain) => {
+          const DomainIcon = domain.icon
+          const isDomainActive = route.view === domain.view
 
-          <div role="presentation" className="flex flex-col gap-1">
-            <p
-              role="presentation"
-              className="mb-1 px-2.5 text-[0.68rem] font-bold tracking-[0.08em] text-[var(--text-muted)]"
-            >
-              账号与主页
-            </p>
-            <div role="presentation" className="flex flex-col gap-0.75">
-              {accountTabs.map((tab) =>
-                renderTabButton(
-                  tab,
-                  STUDIO_NAV_TABS.findIndex((item) => item.id === tab.id),
-                ),
+          return (
+            <div
+              key={domain.view}
+              data-domain={domain.view}
+              className={cn(
+                'flex flex-col gap-1 rounded-[14px] border p-1.5 transition-colors',
+                isDomainActive
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)]'
+                  : 'border-transparent bg-transparent',
               )}
-            </div>
-          </div>
-        </div>
-
-        {/* Settings */}
-        <div className="flex flex-col gap-1">
-          <p className="mb-1 px-2.5 text-[0.68rem] font-bold tracking-[0.08em] text-[var(--text-muted)]">
-            设置
-          </p>
-          <div className="flex flex-col gap-0.75">
-            <button
-              type="button"
-              onClick={() => {
-                onNavigate?.()
-                openCredentialsModal()
-              }}
-              title="配置 API Key 访问密钥与可选平台请求凭证"
-              className="group flex w-full cursor-pointer items-center gap-2.75 rounded-[12px] border border-transparent bg-transparent px-2.5 py-2 text-left text-[0.88rem] text-[var(--text-secondary)] transition-all duration-150 outline-none hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
             >
-              <span className="grid size-8 shrink-0 place-items-center rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition-colors group-hover:text-[var(--text-primary)]">
-                <KeyRound className="size-4" />
-              </span>
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="truncate leading-tight font-semibold">
-                  密钥与凭证
-                </span>
-                <span className="truncate text-[0.7rem] text-[var(--text-muted)]">
-                  API Key · 平台 Cookie
-                </span>
-              </span>
-              {hasCredentials && (
-                <Badge
-                  variant="success"
-                  className="px-1.75 py-0 text-[0.66rem] leading-5 font-bold"
+              <div className="flex items-center gap-1.75 px-2 pt-0.5 pb-1">
+                <DomainIcon
+                  className={cn(
+                    'size-3.5 shrink-0',
+                    isDomainActive
+                      ? domain.view === 'bili'
+                        ? 'text-[#fb7299]'
+                        : 'text-[var(--accent-text)]'
+                      : 'text-[var(--text-muted)]',
+                  )}
+                />
+                <span
+                  className={cn(
+                    'text-[0.71rem] font-bold tracking-[0.06em]',
+                    isDomainActive
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)]',
+                  )}
                 >
-                  已配置
-                </Badge>
-              )}
-            </button>
-          </div>
-        </div>
+                  {domain.title}
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-0.5">
+                {domain.items.map((item) => {
+                  const flatIndex = FLAT_SUB_WORKSPACES.findIndex(
+                    (x) => x.view === item.view && x.sub === item.sub,
+                  )
+                  const Icon = item.icon
+                  const isActive =
+                    route.view === item.view && route.sub === item.sub
+                  const navId = isSheet
+                    ? undefined
+                    : `nav-${item.view}-${item.sub}`
+
+                  return (
+                    <button
+                      key={`${item.view}-${item.sub}`}
+                      ref={(el) => {
+                        navButtonRefs.current[flatIndex] = el
+                      }}
+                      type="button"
+                      id={navId}
+                      data-route={`${item.view}/${item.sub}`}
+                      aria-current={isActive ? 'page' : undefined}
+                      onClick={() =>
+                        handleSelectSubWorkspace(item.view, item.sub)
+                      }
+                      onKeyDown={(e) => handleNavKeyDown(e, flatIndex)}
+                      className={cn(
+                        'group relative flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border px-2 py-1.75 text-left text-[0.84rem] transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                        isActive
+                          ? item.view === 'bili'
+                            ? 'border-[#fb7299]/40 bg-[#fb7299]/12 text-[var(--text-primary)]'
+                            : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
+                          : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'grid size-7.5 shrink-0 place-items-center rounded-[9px] border transition-all duration-150',
+                          isActive
+                            ? item.view === 'bili'
+                              ? 'plat-avatar-bilibili border-transparent text-white shadow-[0_6px_16px_-6px_rgba(251,114,153,0.55)]'
+                              : 'bg-gradient-brand border-transparent text-white shadow-[0_6px_16px_-6px_var(--accent-glow)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]',
+                        )}
+                      >
+                        <Icon className="size-3.75" />
+                      </span>
+
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate leading-tight font-semibold">
+                          {item.title}
+                        </span>
+                        <span className="truncate text-[0.68rem] text-[var(--text-muted)]">
+                          {item.subtitle}
+                        </span>
+                      </span>
+
+                      {renderTrailingIndicator(item)}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )
+        })}
       </nav>
 
       {/* Sidebar Footer: Server Health Pill + Theme Toggle */}
-      <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] pt-3.5">
+      <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] pt-3">
         <div
           title="后端健康状态与已注册平台数量"
           className={cn(
-            'inline-flex min-w-0 flex-1 items-center gap-2 rounded-[12px] border px-3 py-1.75 text-[0.78rem] whitespace-nowrap text-[var(--text-secondary)]',
+            'inline-flex min-w-0 flex-1 items-center gap-2 rounded-[11px] border px-2.75 py-1.5 text-[0.76rem] whitespace-nowrap text-[var(--text-secondary)]',
             health.pillClass,
           )}
         >
@@ -374,7 +549,7 @@ export function AppSidebar({
         <Button
           type="button"
           variant="ghost"
-          size="icon"
+          size="icon-sm"
           onClick={toggleTheme}
           aria-label="切换深浅色主题"
           title="切换深色 / 浅色主题"

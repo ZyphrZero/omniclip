@@ -16,8 +16,9 @@ import { AppFooter } from './AppFooter'
 import {
   AppSidebar,
   getHealthPresentation,
-  STUDIO_NAV_TABS,
+  STUDIO_DOMAINS,
 } from './AppSidebar'
+import { WorkspaceHeader } from './WorkspaceHeader'
 
 export interface AppShellProps {
   children: ReactNode
@@ -29,10 +30,12 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
   const {
     theme,
     toggleTheme,
-    activeTab,
-    switchTab,
+    route,
+    navigate,
     hasCredentials,
-    openCredentialsModal,
+    authRequired,
+    openApiKeyPrompt,
+    openCredentialsSettings,
     healthStatus,
     platformCount,
     anyAuthLoggedIn,
@@ -53,19 +56,19 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
 
       <div
         className={cn(
-          'relative z-1 grid min-h-screen grid-cols-1 lg:grid-cols-[268px_minmax(0,1fr)]',
+          'relative z-1 grid min-h-screen grid-cols-1 lg:grid-cols-[264px_minmax(0,1fr)]',
           className,
         )}
       >
-        {/* Desktop Sidebar */}
+        {/* Desktop Domain Sidebar */}
         <div className="hidden lg:block">
           <AppSidebar mode="desktop" />
         </div>
 
-        {/* Main Column */}
+        {/* Main Workspace Column */}
         <div className="flex min-h-screen min-w-0 flex-col">
-          {/* Responsive Mobile / Tablet Topbar + Sheet Trigger */}
-          <header className="sticky top-0 z-40 flex flex-col gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3.5 pt-2.5 pb-2 backdrop-blur-xl backdrop-saturate-140 lg:hidden">
+          {/* Mobile / Tablet Top Domain Bar (< lg) */}
+          <header className="flex flex-col gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3.5 pt-2.5 pb-2 backdrop-blur-xl backdrop-saturate-140 lg:hidden">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
                 <Button
@@ -73,7 +76,7 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                   variant="ghost"
                   size="icon-sm"
                   onClick={() => setMobileMenuOpen(true)}
-                  aria-label="打开导航菜单"
+                  aria-label="打开全部分类菜单"
                   className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                 >
                   <Menu className="size-4" />
@@ -87,11 +90,11 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                   className="size-7.5 shrink-0 rounded-[9px] shadow-[0_6px_16px_-6px_var(--accent-glow)]"
                 />
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate text-[0.98rem] font-extrabold tracking-tight text-[var(--text-primary)]">
+                  <span className="truncate text-[0.96rem] font-extrabold tracking-tight text-[var(--text-primary)]">
                     OmniClip
                   </span>
-                  <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-px text-[0.64rem] font-bold text-[var(--accent-text)]">
-                    v1.0
+                  <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-px text-[0.63rem] font-bold text-[var(--accent-text)]">
+                    2.0
                   </span>
                 </div>
               </div>
@@ -111,7 +114,7 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                       health.dotClass,
                     )}
                   />
-                  <span className="hidden max-w-[160px] truncate sm:inline">
+                  <span className="hidden max-w-[150px] truncate sm:inline">
                     {health.label}
                   </span>
                 </div>
@@ -120,18 +123,29 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                   type="button"
                   variant="ghost"
                   size="icon-sm"
-                  onClick={openCredentialsModal}
-                  aria-label="密钥与凭证"
-                  title="配置 API Key 访问密钥与可选平台请求凭证"
+                  onClick={() => {
+                    if (authRequired && !hasCredentials) {
+                      openApiKeyPrompt()
+                    } else {
+                      openCredentialsSettings()
+                    }
+                  }}
+                  aria-label="访问密钥与凭证"
+                  title="配置 API Key 访问密钥与平台请求凭证"
                   className="relative border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
                 >
                   <KeyRound className="size-4" />
-                  {hasCredentials && (
+                  {authRequired && !hasCredentials ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-[var(--warning)] ring-2 ring-[var(--bg-surface-solid)]"
+                    />
+                  ) : hasCredentials ? (
                     <span
                       aria-hidden="true"
                       className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-[var(--success)] ring-2 ring-[var(--bg-surface-solid)]"
                     />
-                  )}
+                  ) : null}
                 </Button>
 
                 <Button
@@ -152,51 +166,44 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
               </div>
             </div>
 
-            {/* Quick Mobile Horizontal Tab Strip */}
+            {/* Mobile 3-Domain Switcher Strip */}
             <div
               role="navigation"
-              aria-label="快捷功能切换"
-              className="-mx-3.5 flex items-center gap-1.5 overflow-x-auto px-3.5 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              aria-label="三大功能域快捷切换"
+              className="grid grid-cols-3 gap-1.5"
             >
-              {STUDIO_NAV_TABS.map((item) => {
-                const Icon = item.icon
-                const isActive = activeTab === item.id
+              {STUDIO_DOMAINS.map((domain) => {
+                const Icon = domain.icon
+                const isDomainActive = route.view === domain.view
                 return (
                   <button
-                    key={item.id}
+                    key={domain.view}
                     type="button"
-                    onClick={() => switchTab(item.id)}
-                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => navigate(domain.view)}
+                    aria-current={isDomainActive ? 'true' : undefined}
                     className={cn(
-                      'inline-flex shrink-0 cursor-pointer items-center gap-1.75 rounded-full border py-1 pr-3 pl-1.5 text-xs font-semibold transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
-                      isActive
-                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                        : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                      'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2 py-1.5 text-xs font-semibold transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                      isDomainActive
+                        ? domain.view === 'bili'
+                          ? 'plat-badge-bilibili'
+                          : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                     )}
                   >
-                    <span
-                      className={cn(
-                        'grid size-6 place-items-center rounded-full border transition-all',
-                        isActive
-                          ? 'bg-gradient-brand border-transparent text-white'
-                          : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
-                      )}
-                    >
-                      <Icon className="size-3.5" />
-                    </span>
-                    <span>{item.title}</span>
-                    {item.id === 'downloads' && activeDownloadsCount > 0 && (
+                    <Icon className="size-3.5 shrink-0" />
+                    <span className="truncate">{domain.shortTitle}</span>
+                    {domain.view === 'bili' && activeDownloadsCount > 0 && (
                       <Badge
                         variant="accent"
-                        className="px-1.5 py-0 text-[0.65rem] leading-4 font-bold tabular-nums"
+                        className="px-1.25 py-0 text-[0.62rem] leading-4 font-bold tabular-nums"
                       >
                         {activeDownloadsCount}
                       </Badge>
                     )}
-                    {item.id === 'auth' && anyAuthLoggedIn && (
+                    {domain.view === 'settings' && anyAuthLoggedIn && (
                       <span
                         aria-hidden="true"
-                        className="size-1.75 rounded-full bg-[var(--success)]"
+                        className="size-1.75 shrink-0 rounded-full bg-[var(--success)]"
                       />
                     )}
                   </button>
@@ -205,12 +212,15 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
             </div>
           </header>
 
-          {/* Mobile Navigation Sheet */}
+          {/* Sticky Two-Tier Contextual Sub-Workspace Header */}
+          <WorkspaceHeader />
+
+          {/* Mobile Navigation Drawer Sheet */}
           <Dialog open={mobileMenuOpen} onOpenChange={setMobileMenuOpen}>
             <DialogContent className="top-0 left-0 h-full max-h-screen w-[280px] max-w-[85vw] translate-x-0 translate-y-0 gap-0 rounded-none border-y-0 border-r border-l-0 border-[var(--border-strong)] p-0 sm:max-w-[280px]">
-              <DialogTitle className="sr-only">应用导航菜单</DialogTitle>
+              <DialogTitle className="sr-only">应用功能域导航菜单</DialogTitle>
               <DialogDescription className="sr-only">
-                切换解析工作台、账号主页与系统凭证设置
+                在媒体解析中心、B 站下载工作站、认证与系统设置三大功能域之间切换
               </DialogDescription>
               <AppSidebar
                 mode="sheet"
@@ -219,8 +229,8 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
             </DialogContent>
           </Dialog>
 
-          {/* Workspace */}
-          <main className="mx-auto w-full max-w-[1180px] flex-1 px-3.5 pt-5 pb-7 sm:px-6 sm:pt-7 sm:pb-9 xl:px-9 xl:pt-8.5 xl:pb-10">
+          {/* Workspace Stage */}
+          <main className="mx-auto w-full max-w-[1220px] flex-1 px-3.5 pt-5 pb-7 sm:px-6 sm:pt-6.5 sm:pb-9 xl:px-9 xl:pt-7.5 xl:pb-10">
             {headerBanner}
             {children}
           </main>

@@ -4497,7 +4497,7 @@ components:
           default: "original"
         filename_template:
           type: string
-          description: "自定义 Bili23 风格文件名模板"
+          description: "自定义输出文件名模板"
         threads:
           type: integer
           minimum: 0

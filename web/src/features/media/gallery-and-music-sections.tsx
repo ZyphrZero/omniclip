@@ -882,12 +882,14 @@ export interface BgmAudioStripProps {
   music: MediaMusic
   platform: string
   workTitle?: string
+  hideDownload?: boolean
 }
 
 export function BgmAudioStrip({
   music,
   platform,
   workTitle,
+  hideDownload = false,
 }: BgmAudioStripProps) {
   const barRef = useRef<HTMLDivElement | null>(null)
 
@@ -905,15 +907,17 @@ export function BgmAudioStrip({
     mediaType: 'audio',
   })
 
-  const dlHref = buildProxyUrl(music.url, {
-    platform,
-    mediaType: 'audio',
-    filename: buildSanitizedFilename(
-      [music.title || workTitle, 'audio'],
-      'audio',
-    ),
-    download: true,
-  })
+  const dlHref = hideDownload
+    ? ''
+    : buildProxyUrl(music.url, {
+        platform,
+        mediaType: 'audio',
+        filename: buildSanitizedFilename(
+          [music.title || workTitle, 'audio'],
+          'audio',
+        ),
+        download: true,
+      })
 
   const displayName =
     [music.title, music.author].filter(Boolean).join(' - ') || '作品背景音频'
@@ -940,12 +944,14 @@ export function BgmAudioStrip({
           src={audioProxySrc}
           className="h-8.5 max-w-[260px]"
         />
-        <Button asChild variant="subtle" size="xs">
-          <a href={dlHref} download="">
-            <Download className="size-3" />
-            <span>下载配乐</span>
-          </a>
-        </Button>
+        {!hideDownload && dlHref && (
+          <Button asChild variant="subtle" size="xs">
+            <a href={dlHref} download="">
+              <Download className="size-3" />
+              <span>下载配乐</span>
+            </a>
+          </Button>
+        )}
       </div>
     </div>
   )

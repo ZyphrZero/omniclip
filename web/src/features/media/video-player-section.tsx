@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import {
-  ArrowUpRight,
+  ArrowRight,
   AudioLines,
   Copy,
+  Cpu,
   Download,
   Film,
   ImageDown,
   Lock,
   Sparkles,
-  Zap,
 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
@@ -22,40 +22,61 @@ import {
   showToast,
 } from '@/lib/platforms'
 import type {
-  CreateBilibiliDownloadPayload,
   MediaData,
   MediaExtra,
+  StudioRoute,
   StudioTab,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
-  buildBilibiliAudioFilename,
-  buildBilibiliDownloadFilename,
-  DISABLED_ENGINE_HINT,
-  normalizeAvailableQualityTiers,
+  buildUnifiedBilibiliQualityTiers,
+  formatBilibiliQualityDisplay,
+  formatBitrateLabel,
+  formatVideoCodecLabel,
+  inferBilibiliQN,
+  isBilibiliVipAudioTrack,
+  isBilibiliVipQuality,
   resolveCanonicalBilibiliUrl,
   type NormalizedAudioTrack,
   type NormalizedVideoStream,
+  type UnifiedBilibiliQualityTier,
 } from './media-helpers'
+
+function formatCompactBiliAudioTitle(track: NormalizedAudioTrack): string {
+  switch (track.id) {
+    case 30280:
+      return '192K AAC'
+    case 30232:
+      return '132K AAC'
+    case 30216:
+      return '64K AAC'
+    case 30250:
+    case 30255:
+      return '杜比全景声'
+    case 30251:
+      return 'Hi-Res 无损'
+    default:
+      return track.label
+  }
+}
 
 export interface VideoPlayerSectionProps {
   media: MediaData
   extra: MediaExtra
   platform: string
   isBili: boolean
+  rawResponse?: unknown
   sourceUrl?: string
+  returnRoute?: StudioRoute
   returnTab?: StudioTab
   compact?: boolean
+  previewOnly?: boolean
   selectedVideo: NormalizedVideoStream | null
   selectedAudio: NormalizedAudioTrack | null
   videoStreams: NormalizedVideoStream[]
   audioTracks: NormalizedAudioTrack[]
   onSelectVideo: (stream: NormalizedVideoStream) => void
   onSelectAudio: (track: NormalizedAudioTrack) => void
-  getBiliEngineOptions?: () => Omit<
-    CreateBilibiliDownloadPayload,
-    'url' | 'urls'
-  >
   onTriggerReparse?: (options: {
     targetUrl?: string
     page?: number
@@ -70,25 +91,21 @@ export function VideoPlayerSection({
   extra,
   platform,
   isBili,
+  rawResponse,
   sourceUrl,
+  returnRoute,
   returnTab,
   compact = false,
+  previewOnly = false,
   selectedVideo,
   selectedAudio,
   videoStreams,
   audioTracks,
   onSelectVideo,
   onSelectAudio,
-  getBiliEngineOptions,
   onTriggerReparse,
 }: VideoPlayerSectionProps) {
-  const {
-    activeTab,
-    biliDownloadEnabled,
-    enqueueBilibiliDownload,
-    openAuthForPlatform,
-    prefillBilibiliDownload,
-  } = useApp()
+  const { openAuthForPlatform, route, stageToBiliDownloader } = useApp()
 
   const stageRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -105,11 +122,10 @@ export function VideoPlayerSection({
   const audioFailedRef = useRef(false)
   const audioErrorToastedRef = useRef(false)
 
-  const [enqueueBusy, setEnqueueBusy] = useState(false)
-
   const effectivePlatform = isBili ? 'bilibili' : platform || 'auto'
 
-  const activeVideoUrl = selectedVideo?.url || (isSafeHttpUrl(media.url) ? media.url : '')
+  const activeVideoUrl =
+    selectedVideo?.url || (isSafeHttpUrl(media.url) ? media.url : '')
 
   const videoProxySrc = useMemo(
     () =>
@@ -287,23 +303,9 @@ export function VideoPlayerSection({
     showToast(`已切换音轨：${track.label}`, 'info')
   }
 
-  // Build download hrefs via /api/v1/proxy
-  const videoDownloadHref = useMemo(() => {
-    if (!activeVideoUrl) return ''
-    if (isBili) {
-      const fname = buildBilibiliDownloadFilename(
-        media,
-        extra,
-        selectedVideo?.label || media.quality,
-      )
-      return buildProxyUrl(activeVideoUrl, {
-        platform: 'bilibili',
-        mediaType: 'video',
-        audioUrl: selectedAudio?.url || undefined,
-        filename: fname,
-        download: true,
-      })
-    }
+  // Non-Bilibili direct proxy download hrefs (Bilibili uses strict staged handoff — zero direct downloads)
+  const nonBiliVideoDownloadHref = useMemo(() => {
+    if (isBili || !activeVideoUrl) return ''
     const fname = buildSanitizedFilename(
       [media.title, selectedVideo?.label || media.quality],
       'media',
@@ -317,45 +319,142 @@ export function VideoPlayerSection({
   }, [
     activeVideoUrl,
     effectivePlatform,
-    extra,
     isBili,
-    media,
-    selectedAudio,
-    selectedVideo,
+    media.quality,
+    media.title,
+    selectedVideo?.label,
   ])
 
-  const coverDownloadHref = useMemo(() => {
-    if (!isSafeHttpUrl(media.cover)) return ''
-    const fname = isBili
-      ? buildSanitizedFilename([media.title, extra.bvid, 'cover'], 'cover')
-      : buildSanitizedFilename([media.title, 'cover'], 'cover')
+  const nonBiliCoverDownloadHref = useMemo(() => {
+    if (isBili || !isSafeHttpUrl(media.cover)) return ''
+    const fname = buildSanitizedFilename([media.title, 'cover'], 'cover')
     return buildProxyUrl(media.cover, {
       platform: effectivePlatform,
       mediaType: 'image',
       filename: fname,
       download: true,
     })
-  }, [effectivePlatform, extra.bvid, isBili, media.cover, media.title])
+  }, [effectivePlatform, isBili, media.cover, media.title])
 
-  const audioOnlyDownloadHref = useMemo(() => {
-    if (!isBili || !selectedAudio || !isSafeHttpUrl(selectedAudio.url)) {
-      return ''
-    }
-    return buildProxyUrl(selectedAudio.url, {
-      platform: 'bilibili',
-      mediaType: 'audio',
-      filename: buildBilibiliAudioFilename(media, extra, selectedAudio),
-      download: true,
-    })
-  }, [extra, isBili, media, selectedAudio])
-
-  const extraQualityTiers = useMemo(
+  const unifiedBiliTiers = useMemo(
     () =>
       isBili
-        ? normalizeAvailableQualityTiers(extra.available_qualities, videoStreams)
+        ? buildUnifiedBilibiliQualityTiers(
+            extra.available_qualities,
+            videoStreams,
+          )
         : [],
     [extra.available_qualities, isBili, videoStreams],
   )
+
+  const activeBiliTier = useMemo<UnifiedBilibiliQualityTier | null>(() => {
+    if (!isBili || unifiedBiliTiers.length === 0) return null
+    if (selectedVideo) {
+      const byUrl = unifiedBiliTiers.find((t) =>
+        t.streams.some((st) => st.url === selectedVideo.url),
+      )
+      if (byUrl) return byUrl
+      const activeQn = inferBilibiliQN(selectedVideo.qn, selectedVideo.label)
+      if (activeQn > 0) {
+        const byQn = unifiedBiliTiers.find((t) => t.qn === activeQn)
+        if (byQn) return byQn
+      }
+    }
+    return (
+      unifiedBiliTiers.find((t) => t.streams.length > 0) ||
+      unifiedBiliTiers[0] ||
+      null
+    )
+  }, [isBili, selectedVideo, unifiedBiliTiers])
+
+  const activeBiliTierStreams = useMemo(
+    () => activeBiliTier?.streams || [],
+    [activeBiliTier],
+  )
+
+  const activeStreamQualityTitle = useMemo(() => {
+    if (isBili) {
+      if (activeBiliTier) return activeBiliTier.label
+      if (selectedVideo) {
+        return formatBilibiliQualityDisplay(
+          selectedVideo.qn,
+          '',
+          selectedVideo.label,
+        )
+      }
+      return media.quality
+        ? formatBilibiliQualityDisplay(0, '', media.quality)
+        : '默认画质'
+    }
+    return selectedVideo?.label || media.quality || '默认画质'
+  }, [activeBiliTier, isBili, media.quality, selectedVideo])
+
+  const activeStreamNeedVip = useMemo(() => {
+    if (!isBili) return false
+    if (activeBiliTier) return activeBiliTier.needVip
+    return isBilibiliVipQuality(
+      selectedVideo?.qn,
+      selectedVideo?.label || media.quality,
+    )
+  }, [activeBiliTier, isBili, media.quality, selectedVideo])
+
+  const activeSpecParts = useMemo(() => {
+    const parts: string[] = []
+    if (selectedVideo) {
+      if (selectedVideo.width > 0 && selectedVideo.height > 0) {
+        parts.push(`${selectedVideo.width}×${selectedVideo.height}`)
+      }
+      if (selectedVideo.frameRate) {
+        parts.push(`${selectedVideo.frameRate}fps`)
+      }
+      const codecText = formatVideoCodecLabel(selectedVideo.codec)
+      if (codecText) parts.push(codecText)
+      const brText = formatBitrateLabel(selectedVideo.bitRate)
+      if (brText) parts.push(brText)
+    }
+    return parts
+  }, [selectedVideo])
+
+  const isPortraitVideo = Boolean(
+    selectedVideo &&
+      selectedVideo.width > 0 &&
+      selectedVideo.height > 0 &&
+      selectedVideo.height > selectedVideo.width,
+  )
+
+  const handleSelectBiliQualityTier = (tier: UnifiedBilibiliQualityTier) => {
+    const qualityArg = tier.qn > 0 ? String(tier.qn) : tier.rawLabel
+
+    if (tier.streams.length > 0) {
+      const currentCodec = (selectedVideo?.codec || '').toLowerCase()
+      const preferred =
+        (currentCodec
+          ? tier.streams.find(
+              (st) => st.codec.toLowerCase() === currentCodec,
+            )
+          : undefined) || tier.streams[0]
+      if (preferred) {
+        handleSwitchVideoStream(preferred)
+      }
+      return
+    }
+
+    if (tier.unlocked) {
+      if (onTriggerReparse) {
+        onTriggerReparse({ quality: qualityArg })
+      }
+      return
+    }
+
+    openAuthForPlatform('bilibili', {
+      autoStartQR: true,
+      returnRoute: effectiveReturnRoute,
+      returnTab,
+      onLoginSuccess: onTriggerReparse
+        ? () => onTriggerReparse({ quality: qualityArg })
+        : undefined,
+    })
+  }
 
   const handleCopyDirectVideo = async () => {
     if (!activeVideoUrl) return
@@ -366,523 +465,611 @@ export function VideoPlayerSection({
     )
   }
 
-  const handleQuickEnqueueBilibili = async () => {
-    if (!biliDownloadEnabled) {
-      showToast(DISABLED_ENGINE_HINT, 'error')
-      return
-    }
-    const targetUrl = resolveCanonicalBilibiliUrl(media, extra, sourceUrl)
-    if (!targetUrl) {
-      showToast('缺少有效的 B 站目标链接，无法提交下载任务', 'error')
-      return
-    }
-    const engineOpts = getBiliEngineOptions ? getBiliEngineOptions() : {}
-    setEnqueueBusy(true)
-    try {
-      await enqueueBilibiliDownload(
-        { url: targetUrl, ...engineOpts },
-        { navigateToTab: false },
-      )
-    } finally {
-      setEnqueueBusy(false)
-    }
-  }
-
-  const handlePrefillToDownloadsTab = () => {
-    const targetUrl = resolveCanonicalBilibiliUrl(media, extra, sourceUrl)
-    if (!targetUrl) {
-      showToast('缺少有效的 B 站目标链接，无法推送至下载台', 'error')
-      return
-    }
-    prefillBilibiliDownload(
-      {
-        urls: [targetUrl],
-        quality: selectedVideo?.label || undefined,
-        codec: selectedVideo?.codec || undefined,
-        qn: selectedVideo && selectedVideo.qn > 0 ? selectedVideo.qn : undefined,
-        audio_id:
-          selectedAudio && selectedAudio.id > 0 ? selectedAudio.id : undefined,
-      },
-      { navigate: true },
-    )
+  const handleStageToBiliWorkstation = () => {
+    const canonicalUrl =
+      sourceUrl?.trim() || resolveCanonicalBilibiliUrl(media, extra)
+    stageToBiliDownloader({
+      seedMedia: media,
+      rawResponse,
+      sourceUrl: canonicalUrl || undefined,
+    })
   }
 
   const durationText = formatDuration(media.duration)
-  const effectiveReturnTab = returnTab || activeTab
+  const effectiveReturnRoute = returnRoute || route
+  const hasSidePanel = isBili
+    ? unifiedBiliTiers.length > 0 || activeBiliTierStreams.length > 0
+    : videoStreams.length > 1
+  const unlockedBiliTierCount = useMemo(
+    () =>
+      unifiedBiliTiers.filter((t) => t.unlocked || t.streams.length > 0).length,
+    [unifiedBiliTiers],
+  )
 
   return (
-    <div
-      ref={stageRef}
-      className={cn(
-        'grid items-start gap-4',
-        compact
-          ? 'grid-cols-1 lg:grid-cols-[minmax(0,1.35fr)_minmax(260px,1fr)]'
-          : 'grid-cols-1 lg:grid-cols-[minmax(0,1.5fr)_minmax(285px,1fr)]',
-      )}
-    >
-      {/* Video Player Box */}
-      <div className="flex max-h-[580px] items-center justify-center overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-black shadow-[var(--shadow-pop)]">
-        {videoProxySrc ? (
-          <video
-            ref={videoRef}
-            controls
-            playsInline
-            preload="metadata"
-            src={videoProxySrc}
-            poster={posterProxySrc || undefined}
-            className="block max-h-[580px] w-full outline-none"
-            onLoadedMetadata={handleVideoLoadedMetadata}
-            onPlay={() => {
-              if (!dashAudioProxySrc) return
-              syncAudioClock(true)
-              tryPlayDashAudio()
-            }}
-            onPause={pauseDashAudio}
-            onEnded={pauseDashAudio}
-            onError={pauseDashAudio}
-            onWaiting={pauseDashAudio}
-            onStalled={() => {
-              if (videoRef.current && videoRef.current.readyState < 3) {
-                pauseDashAudio()
-              }
-            }}
-            onPlaying={() => {
-              if (!dashAudioProxySrc) return
-              syncAudioClock(true)
-              tryPlayDashAudio()
-            }}
-            onCanPlay={() => {
-              const videoEl = videoRef.current
-              const audioEl = dashAudioRef.current
-              if (
-                dashAudioProxySrc &&
-                videoEl &&
-                audioEl &&
-                !videoEl.paused &&
-                audioEl.paused
-              ) {
-                syncAudioClock(true)
-                tryPlayDashAudio()
-              }
-            }}
-            onSeeking={() => {
-              if (!dashAudioProxySrc) return
-              pauseDashAudio()
-              syncAudioClock(true)
-            }}
-            onSeeked={() => {
-              if (!dashAudioProxySrc) return
-              syncAudioClock(true)
-              tryPlayDashAudio()
-            }}
-            onRateChange={() => {
-              const videoEl = videoRef.current
-              const audioEl = dashAudioRef.current
-              if (videoEl && audioEl) {
-                audioEl.playbackRate = videoEl.playbackRate || 1
-              }
-            }}
-            onVolumeChange={() => {
-              const videoEl = videoRef.current
-              const audioEl = dashAudioRef.current
-              if (videoEl && audioEl) {
-                audioEl.volume = videoEl.volume
-                audioEl.muted = videoEl.muted
-              }
-            }}
-            onTimeUpdate={() => {
-              const videoEl = videoRef.current
-              const audioEl = dashAudioRef.current
-              if (
-                !dashAudioProxySrc ||
-                !videoEl ||
-                !audioEl ||
-                videoEl.paused ||
-                videoEl.seeking
-              ) {
-                return
-              }
-              syncAudioClock(false)
-              if (
-                audioEl.paused &&
-                videoEl.readyState >= 3 &&
-                audioEl.readyState >= 2
-              ) {
-                tryPlayDashAudio()
-              }
-            }}
-          />
-        ) : (
-          <div className="flex h-56 items-center justify-center text-sm text-[var(--text-muted)]">
-            暂无可播放视频流
-          </div>
+    <div ref={stageRef} className="flex flex-col gap-3">
+      <div
+        className={cn(
+          'grid items-start gap-4',
+          hasSidePanel
+            ? compact
+              ? 'grid-cols-1 lg:grid-cols-[minmax(0,1.3fr)_minmax(290px,1fr)]'
+              : 'grid-cols-1 lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,1fr)]'
+            : 'grid-cols-1',
         )}
-
-        {/* Companion Hidden Bilibili DASH Audio Element */}
-        {isBili && dashAudioProxySrc && (
-          <audio
-            ref={dashAudioRef}
-            hidden
-            preload="auto"
-            src={dashAudioProxySrc}
-            onLoadedMetadata={handleDashAudioLoadedMetadata}
-            onStalled={() => {
-              if (videoRef.current?.paused) {
-                pauseDashAudio()
-              }
-            }}
-            onCanPlay={() => {
-              audioFailedRef.current = false
-              const videoEl = videoRef.current
-              const audioEl = dashAudioRef.current
-              if (!videoEl || !audioEl) return
-              if (videoEl.paused) {
-                pauseDashAudio()
-              } else {
-                syncAudioClock(true)
-                if (audioEl.paused && videoEl.readyState >= 3) {
+      >
+        {/* Left Column: Video Player Cinema Frame + Integrated Active Spec & Primary Action Bar */}
+        <div className="flex min-w-0 flex-col gap-2.5">
+          <div
+            className={cn(
+              'flex items-center justify-center overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-black shadow-[var(--shadow-pop)]',
+              isPortraitVideo
+                ? 'max-h-[480px] min-h-[320px]'
+                : 'aspect-video max-h-[480px] w-full',
+            )}
+          >
+            {videoProxySrc ? (
+              <video
+                ref={videoRef}
+                controls
+                playsInline
+                preload="metadata"
+                src={videoProxySrc}
+                poster={posterProxySrc || undefined}
+                className={cn(
+                  'block outline-none',
+                  isPortraitVideo
+                    ? 'max-h-[480px] w-full'
+                    : 'size-full object-contain',
+                )}
+                onLoadedMetadata={handleVideoLoadedMetadata}
+                onPlay={() => {
+                  if (!dashAudioProxySrc) return
+                  syncAudioClock(true)
                   tryPlayDashAudio()
-                }
-              }
-            }}
-            onPlaying={() => {
-              audioFailedRef.current = false
-              if (videoRef.current?.paused) {
-                pauseDashAudio()
-              } else {
-                syncAudioClock(false)
-              }
-            }}
-            onError={() => {
-              const audioEl = dashAudioRef.current
-              if (!audioEl || !audioEl.getAttribute('src')) return
-              audioFailedRef.current = true
-              pauseDashAudio()
-              if (!audioErrorToastedRef.current) {
-                audioErrorToastedRef.current = true
-                showToast(
-                  'DASH 独立音轨加载失败，可尝试切换音轨或使用高速下载混流',
-                  'error',
-                )
-              }
-            }}
-          />
-        )}
-      </div>
+                }}
+                onPause={pauseDashAudio}
+                onEnded={pauseDashAudio}
+                onError={pauseDashAudio}
+                onWaiting={pauseDashAudio}
+                onStalled={() => {
+                  if (videoRef.current && videoRef.current.readyState < 3) {
+                    pauseDashAudio()
+                  }
+                }}
+                onPlaying={() => {
+                  if (!dashAudioProxySrc) return
+                  syncAudioClock(true)
+                  tryPlayDashAudio()
+                }}
+                onCanPlay={() => {
+                  const videoEl = videoRef.current
+                  const audioEl = dashAudioRef.current
+                  if (
+                    dashAudioProxySrc &&
+                    videoEl &&
+                    audioEl &&
+                    !videoEl.paused &&
+                    audioEl.paused
+                  ) {
+                    syncAudioClock(true)
+                    tryPlayDashAudio()
+                  }
+                }}
+                onSeeking={() => {
+                  if (!dashAudioProxySrc) return
+                  pauseDashAudio()
+                  syncAudioClock(true)
+                }}
+                onSeeked={() => {
+                  if (!dashAudioProxySrc) return
+                  syncAudioClock(true)
+                  tryPlayDashAudio()
+                }}
+                onRateChange={() => {
+                  const videoEl = videoRef.current
+                  const audioEl = dashAudioRef.current
+                  if (videoEl && audioEl) {
+                    audioEl.playbackRate = videoEl.playbackRate || 1
+                  }
+                }}
+                onVolumeChange={() => {
+                  const videoEl = videoRef.current
+                  const audioEl = dashAudioRef.current
+                  if (videoEl && audioEl) {
+                    audioEl.volume = videoEl.volume
+                    audioEl.muted = videoEl.muted
+                  }
+                }}
+                onTimeUpdate={() => {
+                  const videoEl = videoRef.current
+                  const audioEl = dashAudioRef.current
+                  if (
+                    !dashAudioProxySrc ||
+                    !videoEl ||
+                    !audioEl ||
+                    videoEl.paused ||
+                    videoEl.seeking
+                  ) {
+                    return
+                  }
+                  syncAudioClock(false)
+                  if (
+                    audioEl.paused &&
+                    videoEl.readyState >= 3 &&
+                    audioEl.readyState >= 2
+                  ) {
+                    tryPlayDashAudio()
+                  }
+                }}
+              />
+            ) : (
+              <div className="flex h-56 items-center justify-center text-sm text-[var(--text-muted)]">
+                暂无可播放视频流
+              </div>
+            )}
 
-      {/* Stream & Download Side Panel */}
-      <div className="flex flex-col gap-3">
-        {/* 1. Primary Download Actions Box */}
-        <div className="rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs font-bold text-[var(--text-secondary)]">
-            <span className="inline-flex items-center gap-1.5">
-              <Film className="size-3.5 text-[var(--accent-text)]" />
-              <span>
-                无水印下载
-                {durationText ? ` · 时长 ${durationText}` : ''}
-                {media.size_label ? ` · ${media.size_label}` : ''}
-              </span>
-            </span>
+            {/* Companion Hidden Bilibili DASH Audio Element */}
+            {isBili && dashAudioProxySrc && (
+              <audio
+                ref={dashAudioRef}
+                hidden
+                preload="auto"
+                src={dashAudioProxySrc}
+                onLoadedMetadata={handleDashAudioLoadedMetadata}
+                onStalled={() => {
+                  if (videoRef.current?.paused) {
+                    pauseDashAudio()
+                  }
+                }}
+                onCanPlay={() => {
+                  audioFailedRef.current = false
+                  const videoEl = videoRef.current
+                  const audioEl = dashAudioRef.current
+                  if (!videoEl || !audioEl) return
+                  if (videoEl.paused) {
+                    pauseDashAudio()
+                  } else {
+                    syncAudioClock(true)
+                    if (audioEl.paused && videoEl.readyState >= 3) {
+                      tryPlayDashAudio()
+                    }
+                  }
+                }}
+                onPlaying={() => {
+                  audioFailedRef.current = false
+                  if (videoRef.current?.paused) {
+                    pauseDashAudio()
+                  } else {
+                    syncAudioClock(false)
+                  }
+                }}
+                onError={() => {
+                  const audioEl = dashAudioRef.current
+                  if (!audioEl || !audioEl.getAttribute('src')) return
+                  audioFailedRef.current = true
+                  pauseDashAudio()
+                  if (!audioErrorToastedRef.current) {
+                    audioErrorToastedRef.current = true
+                    showToast(
+                      'DASH 独立音轨加载失败，可尝试切换音轨或送入下载工作站混流',
+                      'error',
+                    )
+                  }
+                }}
+              />
+            )}
           </div>
 
-          <div className="flex flex-col gap-2">
-            {isBili ? (
-              <>
-                <div className="flex flex-wrap items-stretch gap-2">
-                  <Button
-                    type="button"
-                    variant="primary"
-                    className="min-w-[140px] flex-1"
-                    disabled={enqueueBusy || !biliDownloadEnabled}
-                    onClick={handleQuickEnqueueBilibili}
-                    title={
-                      biliDownloadEnabled
-                        ? '使用当前画质/音轨与已保存偏好加入 B 站多线程高速下载队列'
-                        : DISABLED_ENGINE_HINT
-                    }
+          {/* Integrated Active Stream Info & Primary Action Bar directly below video */}
+          <div className="flex flex-col gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.75">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
+                <Film className="size-3.5 shrink-0 text-[var(--accent-text)]" />
+                <span className="shrink-0 font-bold text-[var(--text-primary)]">
+                  {activeStreamQualityTitle}
+                </span>
+                {activeStreamNeedVip && (
+                  <Badge
+                    variant="vip"
+                    className="shrink-0 px-1.5 py-0 text-[0.64rem] leading-4"
                   >
-                    <Zap className="size-4" />
-                    <span>
-                      {enqueueBusy ? '正在加入队列...' : '加入高速下载队列'}
-                    </span>
-                  </Button>
+                    大会员
+                  </Badge>
+                )}
+                {activeSpecParts.length > 0 && (
+                  <span
+                    title={activeSpecParts.join(' · ')}
+                    className="min-w-0 truncate text-[var(--text-muted)] tabular-nums"
+                  >
+                    · {activeSpecParts.join(' · ')}
+                  </span>
+                )}
+                {!isBili && durationText && (
+                  <span className="shrink-0 text-[var(--text-muted)] tabular-nums">
+                    · {durationText}
+                  </span>
+                )}
+              </div>
 
-                  {videoDownloadHref && (
+              {isBili && (
+                <Badge
+                  variant="neutral"
+                  className="shrink-0 px-2 py-0 text-[0.66rem] leading-4.5"
+                >
+                  {dashAudioProxySrc ? 'DASH 音画同步' : 'MP4 单流'}
+                </Badge>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {isBili ? (
+                <>
+                  {!previewOnly && (
                     <Button
-                      asChild
-                      variant="secondary"
-                      className="min-w-[136px] flex-1"
+                      type="button"
+                      variant="bili"
+                      size="sm"
+                      className="flex-1 sm:flex-none"
+                      onClick={handleStageToBiliWorkstation}
+                      title="将当前已解析的 B 站作品送入「B 站下载工作站 · 链接解析与选集」，按需勾选剧集并配置画质/编码/弹幕/字幕后入队"
                     >
-                      <a
-                        href={videoDownloadHref}
-                        download=""
-                        title={
-                          selectedAudio
-                            ? `通过本地代理实时混流直下有声 MP4 (${selectedVideo?.label || '默认'} + ${selectedAudio.label})`
-                            : `通过本地代理流式直下 MP4 (${selectedVideo?.label || '默认'})`
-                        }
-                      >
-                        <Download className="size-4" />
-                        <span>流式直下 MP4 (代理)</span>
-                      </a>
+                      <span>送入 B 站下载工作站选集与配置</span>
+                      <ArrowRight className="size-3.5" />
                     </Button>
                   )}
-                </div>
-
-                {!biliDownloadEnabled && (
-                  <p className="m-0 text-xs text-[var(--warning)]">
-                    {DISABLED_ENGINE_HINT}
-                  </p>
-                )}
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Button
-                    type="button"
-                    variant="bili"
-                    size="xs"
-                    className="flex-1"
-                    onClick={handlePrefillToDownloadsTab}
-                    title="携带当前链接与所选画质/音轨跳转至 B 站高速下载工作台"
-                  >
-                    <ArrowUpRight className="size-3.5" />
-                    <span>推送至 B 站高速下载台</span>
-                  </Button>
                   <Button
                     type="button"
                     variant="subtle"
-                    size="xs"
+                    size="sm"
+                    className={cn(previewOnly && 'flex-1 sm:flex-none')}
                     onClick={handleCopyDirectVideo}
                   >
                     <Copy className="size-3.5" />
-                    <span>复制视频直链</span>
+                    <span>复制当前视频流直链</span>
                   </Button>
-                  {coverDownloadHref && (
-                    <Button asChild variant="subtle" size="xs">
-                      <a href={coverDownloadHref} download="">
-                        <ImageDown className="size-3.5" />
-                        <span>高清封面</span>
+                </>
+              ) : (
+                <>
+                  {nonBiliVideoDownloadHref && (
+                    <Button
+                      asChild
+                      variant="primary"
+                      size="sm"
+                      className="flex-1 sm:flex-none"
+                    >
+                      <a href={nonBiliVideoDownloadHref} download="">
+                        <Download className="size-3.5" />
+                        <span>下载当前画质无水印视频</span>
                       </a>
                     </Button>
                   )}
-                </div>
-              </>
-            ) : (
-              <>
-                {videoDownloadHref && (
-                  <Button asChild variant="primary" className="w-full">
-                    <a href={videoDownloadHref} download="">
-                      <Download className="size-4" />
-                      <span>下载当前画质无水印视频</span>
-                    </a>
-                  </Button>
-                )}
-                <div className="flex flex-wrap items-center gap-2">
                   <Button
                     type="button"
                     variant="secondary"
                     size="sm"
-                    className="flex-1"
                     onClick={handleCopyDirectVideo}
                   >
                     <Copy className="size-3.5" />
                     <span>复制原始视频直链</span>
                   </Button>
-                  {coverDownloadHref && (
+                  {nonBiliCoverDownloadHref && (
                     <Button asChild variant="subtle" size="sm">
-                      <a href={coverDownloadHref} download="">
+                      <a href={nonBiliCoverDownloadHref} download="">
                         <ImageDown className="size-3.5" />
                         <span>下载高清封面</span>
                       </a>
                     </Button>
                   )}
-                </div>
-              </>
-            )}
+                </>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* 2. Video Stream / Bitrate / Codec Switcher */}
-        {videoStreams.length > 0 && (
-          <div className="rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-            <h4 className="m-0 mb-2.5 flex items-center justify-between text-xs font-bold text-[var(--text-secondary)]">
-              <span>视频画质与编码流 ({videoStreams.length})</span>
-            </h4>
-
-            <div className="flex max-h-[290px] flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {videoStreams.map((st, idx) => {
-                const isActive = selectedVideo?.url === st.url
-                const subParts: string[] = []
-                if (st.width > 0 && st.height > 0) {
-                  subParts.push(`${st.width}×${st.height}`)
-                }
-                if (st.frameRate) subParts.push(`${st.frameRate} fps`)
-                if (st.codec) subParts.push(st.codec.toUpperCase())
-                if (st.bitRate > 0) {
-                  subParts.push(`${Math.round(st.bitRate / 1000)} kbps`)
-                }
-                if (st.sizeLabel) subParts.push(st.sizeLabel)
-
-                let badgeLabel = `#${idx}`
-                if (st.isPrimary) {
-                  badgeLabel = '主直链'
-                } else if (isBili && st.qn > 0) {
-                  badgeLabel = `qn=${st.qn}`
-                }
-
-                return (
-                  <button
-                    key={`vstream-${st.url}`}
-                    type="button"
-                    onClick={() => handleSwitchVideoStream(st)}
-                    className={cn(
-                      'flex cursor-pointer items-center justify-between gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-all',
-                      isActive
-                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[inset_3px_0_0_var(--accent)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
-                    )}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-[0.84rem] font-semibold text-[var(--text-primary)]">
-                        {st.label}
-                      </div>
-                      <div className="truncate text-[0.73rem] text-[var(--text-muted)]">
-                        {subParts.join(' · ') || st.format.toUpperCase()}
-                      </div>
+        {/* Right Column: Unified Video Quality Tiers (with 大会员 tags) + Codec Switcher */}
+        {hasSidePanel && (
+          <div className="flex min-w-0 flex-col gap-3">
+            {isBili ? (
+              <div className="flex flex-col gap-3 rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+                {/* 1. Unified Bilibili Video Quality Tiers Grid */}
+                {unifiedBiliTiers.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <h4 className="m-0 flex items-center gap-1.5 text-xs font-bold text-[var(--text-secondary)]">
+                        <span>视频画质等级</span>
+                        <span className="font-normal text-[var(--text-muted)] tabular-nums">
+                          ({unlockedBiliTierCount}/{unifiedBiliTiers.length} 已解锁)
+                        </span>
+                      </h4>
+                      {unlockedBiliTierCount < unifiedBiliTiers.length && (
+                        <span className="text-[0.69rem] text-[var(--text-muted)]">
+                          点击锁定档位扫码解锁
+                        </span>
+                      )}
                     </div>
-                    <Badge variant="neutral" className="px-2 py-0.25 text-[0.7rem]">
-                      {badgeLabel}
-                    </Badge>
-                  </button>
-                )
-              })}
-            </div>
 
-            {/* Bilibili Available Quality Tiers Discovery Strip */}
-            {isBili && extraQualityTiers.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-dashed border-[var(--border-subtle)] pt-2.5">
-                <span className="text-[0.73rem] font-semibold text-[var(--text-muted)]">
-                  其他画质档位:
-                </span>
-                {extraQualityTiers.map((tier) => {
-                  const displayText =
-                    tier.desc || tier.label || `qn=${tier.id}`
-                  const qualityArg = tier.id > 0 ? String(tier.id) : tier.label
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {unifiedBiliTiers.map((tier) => {
+                        const isActive = activeBiliTier === tier
+                        const isLoaded = tier.streams.length > 0
+                        const isLocked = !tier.unlocked && !isLoaded
+                        const primarySample = tier.streams[0]
 
-                  if (tier.unlocked && onTriggerReparse) {
+                        const resHintParts: string[] = []
+                        if (
+                          primarySample &&
+                          primarySample.width > 0 &&
+                          primarySample.height > 0
+                        ) {
+                          resHintParts.push(
+                            `${primarySample.width}×${primarySample.height}`,
+                          )
+                        }
+                        if (primarySample?.frameRate) {
+                          resHintParts.push(`${primarySample.frameRate}fps`)
+                        }
+
+                        let subText = ''
+                        if (isLoaded) {
+                          subText =
+                            resHintParts.join(' · ') ||
+                            (tier.streams.length > 1
+                              ? `${tier.streams.length} 路编码`
+                              : primarySample?.format.toUpperCase() ||
+                                '可即时切换')
+                        } else if (tier.unlocked) {
+                          subText = '点击加载预览'
+                        } else {
+                          subText = tier.needVip
+                            ? '大会员专享 · 去解锁'
+                            : '登录后解锁'
+                        }
+
+                        const tooltip = isLocked
+                          ? tier.needVip
+                            ? `${tier.label} 为 B 站大会员画质，点击前往扫码登录解锁`
+                            : `${tier.label} 需登录 B 站账号解锁，点击前往扫码登录`
+                          : isLoaded
+                            ? `切换在线预览画质至 ${tier.label}${tier.needVip ? '（大会员）' : ''}`
+                            : `重新解析并加载 ${tier.label}${tier.needVip ? '（大会员）' : ''} 画质`
+
+                        return (
+                          <button
+                            key={`bili-tier-${tier.qn}-${tier.label}`}
+                            type="button"
+                            onClick={() => handleSelectBiliQualityTier(tier)}
+                            title={tooltip}
+                            className={cn(
+                              'flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-[10px] border px-2.5 py-1.75 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                              isActive
+                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[inset_3px_0_0_var(--accent)]'
+                                : isLocked
+                                  ? 'border-[var(--border-subtle)] bg-[var(--bg-input)]/65 opacity-80 hover:border-[#fb7299]/45 hover:opacity-100'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
+                            )}
+                          >
+                            <div className="flex w-full items-center justify-between gap-1">
+                              <span className="truncate text-[0.79rem] font-semibold text-[var(--text-primary)]">
+                                {tier.label}
+                              </span>
+
+                              {tier.needVip ? (
+                                <span className="badge-bili-vip inline-flex shrink-0 items-center gap-0.5 rounded-[5px] border px-1.25 py-px text-[0.61rem] leading-tight font-bold">
+                                  {isLocked && <Lock className="size-2.5" />}
+                                  <span>大会员</span>
+                                </span>
+                              ) : tier.needLogin && isLocked ? (
+                                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-1.25 py-px text-[0.61rem] leading-tight font-semibold text-[var(--warning)]">
+                                  <Lock className="size-2.5" />
+                                  <span>需登录</span>
+                                </span>
+                              ) : isActive ? (
+                                <span className="inline-flex shrink-0 items-center rounded-[5px] bg-[var(--accent)] px-1.25 py-px text-[0.61rem] leading-tight font-semibold text-white">
+                                  当前
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div className="flex w-full items-center justify-between gap-1 text-[0.68rem] text-[var(--text-muted)]">
+                              <span className="inline-flex min-w-0 items-center gap-1 truncate tabular-nums">
+                                {!isLoaded && tier.unlocked && (
+                                  <Sparkles className="size-2.75 shrink-0 text-[var(--accent-text)]" />
+                                )}
+                                <span className="truncate">{subText}</span>
+                              </span>
+                              {isActive && tier.needVip && (
+                                <span className="shrink-0 font-semibold text-[var(--accent-text)]">
+                                  当前
+                                </span>
+                              )}
+                            </div>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 2. Active Tier Video Codec / Variant Switcher */}
+                {activeBiliTierStreams.length > 0 && (
+                  <div className="flex flex-col gap-2 border-t border-[var(--border-subtle)] pt-2.75">
+                    <div className="flex items-center justify-between gap-1.5 text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-bold text-[var(--text-secondary)]">
+                        <Cpu className="size-3.5 text-[var(--accent-text)]" />
+                        <span>视频编码流</span>
+                      </span>
+                      <span className="text-[0.7rem] text-[var(--text-muted)] tabular-nums">
+                        当前画质 {activeBiliTierStreams.length} 路
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeBiliTierStreams.map((st, idx) => {
+                        const isActive = selectedVideo?.url === st.url
+                        const codecName =
+                          formatVideoCodecLabel(st.codec) ||
+                          st.format.toUpperCase() ||
+                          `流 #${idx + 1}`
+                        const duplicateCodec =
+                          activeBiliTierStreams.filter(
+                            (other) =>
+                              (formatVideoCodecLabel(other.codec) ||
+                                other.format.toUpperCase()) === codecName,
+                          ).length > 1
+                        const brText = formatBitrateLabel(st.bitRate)
+                        const suffix =
+                          brText ||
+                          (duplicateCodec
+                            ? st.isPrimary
+                              ? '主线'
+                              : `备线 #${idx + 1}`
+                            : st.isPrimary
+                              ? '默认'
+                              : '')
+
+                        return (
+                          <button
+                            key={`bili-codec-${st.url}`}
+                            type="button"
+                            onClick={() => handleSwitchVideoStream(st)}
+                            className={cn(
+                              'inline-flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.25 text-xs transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                              isActive
+                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-input)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            <span className="font-semibold">{codecName}</span>
+                            {suffix && (
+                              <span className="text-[0.69rem] opacity-75 tabular-nums">
+                                {suffix}
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              /* Non-Bilibili Multi-Stream Quality Selector */
+              <div className="rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+                <h4 className="m-0 mb-2.5 flex items-center justify-between text-xs font-bold text-[var(--text-secondary)]">
+                  <span>视频画质与编码流 ({videoStreams.length})</span>
+                </h4>
+
+                <div className="flex max-h-[380px] flex-col gap-1.5 overflow-y-auto pr-0.5">
+                  {videoStreams.map((st, idx) => {
+                    const isActive = selectedVideo?.url === st.url
+                    const subParts: string[] = []
+                    if (st.width > 0 && st.height > 0) {
+                      subParts.push(`${st.width}×${st.height}`)
+                    }
+                    if (st.frameRate) subParts.push(`${st.frameRate} fps`)
+                    const codecText = formatVideoCodecLabel(st.codec)
+                    if (codecText) subParts.push(codecText)
+                    const brText = formatBitrateLabel(st.bitRate)
+                    if (brText) subParts.push(brText)
+                    if (st.sizeLabel) subParts.push(st.sizeLabel)
+
+                    const badgeLabel = st.isPrimary ? '主直链' : `#${idx}`
+
                     return (
                       <button
-                        key={`tier-unlocked-${tier.id}-${displayText}`}
+                        key={`vstream-${st.url}`}
                         type="button"
-                        onClick={() =>
-                          onTriggerReparse({ quality: qualityArg })
-                        }
-                        title={`点击重新解析获取 ${displayText} 画质`}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-0.5 text-[0.72rem] font-semibold text-[var(--accent-text)] transition-all hover:brightness-110"
+                        onClick={() => handleSwitchVideoStream(st)}
+                        className={cn(
+                          'flex cursor-pointer items-center justify-between gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-all',
+                          isActive
+                            ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[inset_3px_0_0_var(--accent)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
+                        )}
                       >
-                        <Sparkles className="size-3" />
-                        <span>{displayText}</span>
+                        <div className="min-w-0">
+                          <div className="truncate text-[0.83rem] font-semibold text-[var(--text-primary)]">
+                            {st.label}
+                          </div>
+                          <div className="truncate text-[0.72rem] text-[var(--text-muted)] tabular-nums">
+                            {subParts.join(' · ') || st.format.toUpperCase()}
+                          </div>
+                        </div>
+                        <Badge
+                          variant={isActive ? 'accent' : 'neutral'}
+                          className="px-2 py-0.25 text-[0.69rem]"
+                        >
+                          {badgeLabel}
+                        </Badge>
                       </button>
                     )
-                  }
-
-                  return (
-                    <button
-                      key={`tier-locked-${tier.id}-${displayText}`}
-                      type="button"
-                      onClick={() =>
-                        openAuthForPlatform('bilibili', {
-                          autoStartQR: true,
-                          returnTab: effectiveReturnTab,
-                          onLoginSuccess: onTriggerReparse
-                            ? () => onTriggerReparse({ quality: qualityArg })
-                            : undefined,
-                        })
-                      }
-                      title="需登录 B 站账号或大会员权限解锁，点击前往扫码登录"
-                      className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.5 py-0.5 text-[0.72rem] font-semibold text-[var(--warning)] opacity-85 transition-opacity hover:opacity-100"
-                    >
-                      <Lock className="size-3" />
-                      <span>{tier.label || displayText}</span>
-                    </button>
-                  )
-                })}
+                  })}
+                </div>
               </div>
             )}
           </div>
         )}
-
-        {/* 3. Bilibili DASH Separate Audio Track Selector */}
-        {isBili && audioTracks.length > 0 && (
-          <div className="rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
-            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5">
-              <h4 className="m-0 inline-flex items-center gap-1.5 text-xs font-bold text-[var(--text-secondary)]">
-                <AudioLines className="size-3.5 text-[var(--accent-text)]" />
-                <span>DASH 音轨选择 ({audioTracks.length})</span>
-              </h4>
-
-              {audioOnlyDownloadHref && (
-                <Button asChild variant="subtle" size="xs">
-                  <a
-                    href={audioOnlyDownloadHref}
-                    download=""
-                    title={
-                      selectedAudio
-                        ? `仅流式直下当前所选音轨 (${selectedAudio.label})`
-                        : '仅流式下载当前音轨'
-                    }
-                  >
-                    <Download className="size-3" />
-                    <span>仅流式下载当前音轨 (.m4a)</span>
-                  </a>
-                </Button>
-              )}
-            </div>
-
-            <div className="flex max-h-[190px] flex-col gap-1.5 overflow-y-auto pr-0.5">
-              {audioTracks.map((tr) => {
-                const isActive = selectedAudio?.url === tr.url
-                const subParts: string[] = []
-                if (tr.codec) subParts.push(tr.codec.toUpperCase())
-                if (tr.bandwidth > 0) {
-                  subParts.push(`${Math.round(tr.bandwidth / 1000)} kbps`)
-                }
-                if (tr.format) subParts.push(tr.format.toUpperCase())
-                const isHiResOrDolby =
-                  tr.id === 30250 || tr.id === 30251 || tr.id === 30255
-
-                return (
-                  <button
-                    key={`atrack-${tr.id}-${tr.url}`}
-                    type="button"
-                    onClick={() => handleSwitchAudioTrack(tr)}
-                    className={cn(
-                      'flex cursor-pointer items-center justify-between gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-all',
-                      isActive
-                        ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[inset_3px_0_0_var(--accent)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
-                    )}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-[0.83rem] font-semibold text-[var(--text-primary)]">
-                        {tr.label}
-                      </div>
-                      <div className="truncate text-[0.72rem] text-[var(--text-muted)]">
-                        {subParts.join(' · ') || 'DASH Audio'}
-                      </div>
-                    </div>
-                    <Badge
-                      variant={isHiResOrDolby ? 'bili' : 'neutral'}
-                      className="px-2 py-0.25 text-[0.7rem]"
-                    >
-                      {tr.id > 0 ? `#${tr.id}` : '默认'}
-                    </Badge>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-        )}
       </div>
+
+      {/* Full-Width Compact Horizontal DASH Audio Track Strip (Bilibili) */}
+      {isBili && audioTracks.length > 0 && (
+        <div className="flex flex-col gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.75">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="m-0 inline-flex items-center gap-1.5 text-xs font-bold text-[var(--text-secondary)]">
+              <AudioLines className="size-3.5 text-[var(--accent-text)]" />
+              <span>DASH 在线音轨切换 ({audioTracks.length})</span>
+            </h4>
+            {selectedAudio && (
+              <span className="text-[0.71rem] text-[var(--text-muted)]">
+                当前音轨：{formatCompactBiliAudioTitle(selectedAudio)}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            {audioTracks.map((tr) => {
+              const isActive = selectedAudio?.url === tr.url
+              const isVipAudio = isBilibiliVipAudioTrack(tr.id)
+              const title = formatCompactBiliAudioTitle(tr)
+              const metaParts: string[] = []
+              if (tr.bandwidth > 0) {
+                metaParts.push(formatBitrateLabel(tr.bandwidth))
+              }
+              if (tr.codec) metaParts.push(tr.codec.toUpperCase())
+
+              return (
+                <button
+                  key={`atrack-${tr.id}-${tr.url}`}
+                  type="button"
+                  onClick={() => handleSwitchAudioTrack(tr)}
+                  title={`${tr.label}${isVipAudio ? '（大会员）' : ''}`}
+                  className={cn(
+                    'flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-[9px] border px-2.5 py-1.75 text-left transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                    isActive
+                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] shadow-[inset_3px_0_0_var(--accent)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
+                  )}
+                >
+                  <div className="flex w-full items-center justify-between gap-1">
+                    <span className="truncate text-[0.78rem] font-semibold text-[var(--text-primary)]">
+                      {title}
+                    </span>
+                    {isVipAudio && (
+                      <span className="badge-bili-vip inline-flex shrink-0 items-center rounded-[5px] border px-1 py-px text-[0.6rem] leading-tight font-bold">
+                        大会员
+                      </span>
+                    )}
+                  </div>
+                  <span className="truncate text-[0.68rem] text-[var(--text-muted)] tabular-nums">
+                    {metaParts.join(' · ') || 'DASH Audio'}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -1164,7 +1164,7 @@ func (m *DownloadManager) executeTask(ctx context.Context, taskID string) error 
 		return contract.ErrInternal("未能解析哔哩哔哩视频信息")
 	}
 
-	// Render safe output filename stem via Bili23 template engine.
+	// Render safe output filename stem via template engine.
 	renderedStem := assets.RenderFilename(snapshot.filenameTemplate, buildTemplateVars(resolved))
 	videoMeta := buildAssetsVideoMetadata(resolved)
 

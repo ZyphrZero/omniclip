@@ -306,6 +306,21 @@
   box-shadow: var(--shadow-card);
 }
 
+.studio-sticky-bar {
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pop);
+}
+
+.bili-table-row-selected {
+  background: rgba(251, 114, 153, 0.08);
+}
+
+[data-theme="light"] .bili-table-row-selected,
+.light .bili-table-row-selected {
+  background: rgba(251, 114, 153, 0.06);
+}
+
 .bg-gradient-brand {
   background: var(--gradient-brand);
 }
@@ -377,6 +392,17 @@
   background: linear-gradient(135deg, rgba(251, 114, 153, 0.12), rgba(0, 174, 236, 0.12));
   color: #db2777;
   border-color: rgba(219, 39, 119, 0.28);
+}
+.badge-bili-vip {
+  background: linear-gradient(135deg, rgba(251, 114, 153, 0.22), rgba(244, 63, 94, 0.18));
+  color: #ff85a8;
+  border-color: rgba(251, 114, 153, 0.45);
+}
+[data-theme="light"] .badge-bili-vip,
+.light .badge-bili-vip {
+  background: linear-gradient(135deg, rgba(251, 114, 153, 0.16), rgba(244, 63, 94, 0.12));
+  color: #e11d62;
+  border-color: rgba(225, 29, 98, 0.34);
 }
 .plat-avatar-bilibili,
 .plat-bilibili {

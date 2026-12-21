@@ -67,7 +67,7 @@ type Config struct {
 	BilibiliDownloadMergeConcurrency int
 	// BilibiliDownloadSpeedLimitKB sets default per-task speed limit in KB/s; 0 means unlimited (env: BILIBILI_DOWNLOAD_SPEED_LIMIT_KB, default 0).
 	BilibiliDownloadSpeedLimitKB int64
-	// BilibiliDownloadFilenameTemplate overrides the Bili23-style output filename template; empty delegates to assets.DefaultFilenameTemplate (env: BILIBILI_DOWNLOAD_FILENAME_TEMPLATE).
+	// BilibiliDownloadFilenameTemplate overrides the default output filename template; empty delegates to assets.DefaultFilenameTemplate (env: BILIBILI_DOWNLOAD_FILENAME_TEMPLATE).
 	BilibiliDownloadFilenameTemplate string
 	// BilibiliDownloadCDNMirrorFallback enables Layer 2 official UPOS CDN mirror fallback; nil defaults to true (env: BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK, default true).
 	BilibiliDownloadCDNMirrorFallback *bool

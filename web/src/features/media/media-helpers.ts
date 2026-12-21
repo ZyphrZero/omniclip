@@ -1,25 +1,18 @@
 import { isSafeHttpUrl } from '@/lib/api'
 import {
-  buildSanitizedFilename,
   detectPlatformHint,
   formatDuration,
   isBareBilibiliId,
-  loadBiliDownloadPrefs,
 } from '@/lib/platforms'
 import type {
   BilibiliAvailableQuality,
   BilibiliContentType,
-  BilibiliDownloadConfig,
-  BilibiliDownloadPrefs,
-  CreateBilibiliDownloadPayload,
   MediaData,
   MediaExtra,
   NormalizedBilibiliEpisode,
   PlatformId,
 } from '@/lib/types'
 
-export const DISABLED_ENGINE_HINT = '服务端已禁用本地落盘下载，请使用右侧流式直下'
-export const DISABLED_BATCH_HINT = '服务端已禁用本地落盘下载，请切换单集后使用流式直下'
 export const MAX_LOAD_ALL_PAGES = 15
 export const MAX_LOAD_ALL_ITEMS = 400
 
@@ -152,6 +145,132 @@ export interface NormalizedAvailableQualityTier {
   label: string
   desc: string
   unlocked: boolean
+  needVip: boolean
+  needLogin: boolean
+}
+
+export interface UnifiedBilibiliQualityTier {
+  qn: number
+  label: string
+  rawLabel: string
+  desc: string
+  unlocked: boolean
+  needVip: boolean
+  needLogin: boolean
+  codecs: string[]
+  streams: NormalizedVideoStream[]
+}
+
+const BILIBILI_QUALITY_LABELS: Readonly<Record<number, string>> = {
+  127: '8K 超高清',
+  126: '杜比视界',
+  125: 'HDR 真彩',
+  122: '4K SDR',
+  120: '4K 超清',
+  116: '1080P 60帧',
+  112: '1080P+ 高码率',
+  100: 'AI 智能修复',
+  80: '1080P 高清',
+  74: '720P 60帧',
+  64: '720P 高清',
+  32: '480P 清晰',
+  16: '360P 流畅',
+  6: '240P 极速',
+}
+
+export function inferBilibiliQN(qn?: number, rawLabel?: string): number {
+  const numQn = Number(qn || 0)
+  if (Number.isFinite(numQn) && numQn > 0) return numQn
+  const s = String(rawLabel || '')
+    .trim()
+    .toLowerCase()
+  if (!s) return 0
+  if (/^\d+$/.test(s)) {
+    const parsed = Number.parseInt(s, 10)
+    return parsed > 0 ? parsed : 0
+  }
+  if (s.includes('8k')) return 127
+  if (s.includes('dolby') || s.includes('杜比')) return 126
+  if (s.includes('hdr')) return 125
+  if (s.includes('4k sdr') || s.includes('4ksdr') || s.includes('4k_sdr')) {
+    return 122
+  }
+  if (s.includes('4k') || s.includes('2160p')) return 120
+  if (s.includes('1080p60') || s.includes('1080p 60')) return 116
+  if (s.includes('1080p+') || s.includes('高码率')) return 112
+  if (s === 'ai' || s.includes('智能修复')) return 100
+  if (s.includes('1080p')) return 80
+  if (s.includes('720p60') || s.includes('720p 60')) return 74
+  if (s.includes('720p')) return 64
+  if (s.includes('480p')) return 32
+  if (s.includes('360p')) return 16
+  if (s.includes('240p')) return 6
+  return 0
+}
+
+export function isBilibiliVipQuality(
+  qn?: number,
+  rawLabel?: string,
+  explicitNeedVip?: boolean,
+): boolean {
+  if (explicitNeedVip === true) return true
+  const resolved = inferBilibiliQN(qn, rawLabel)
+  return resolved === 100 || resolved >= 112
+}
+
+export function isBilibiliLoginQuality(
+  qn?: number,
+  rawLabel?: string,
+  explicitNeedLogin?: boolean,
+  explicitNeedVip?: boolean,
+): boolean {
+  if (isBilibiliVipQuality(qn, rawLabel, explicitNeedVip)) return false
+  if (explicitNeedLogin === true) return true
+  const resolved = inferBilibiliQN(qn, rawLabel)
+  return resolved === 74 || resolved === 80
+}
+
+export function isBilibiliVipAudioTrack(id?: number): boolean {
+  const numId = Number(id || 0)
+  return numId === 30250 || numId === 30251 || numId === 30255
+}
+
+export function formatBilibiliQualityDisplay(
+  qn?: number,
+  desc?: string,
+  rawLabel?: string,
+): string {
+  const resolved = inferBilibiliQN(qn, rawLabel || desc)
+  if (resolved > 0 && BILIBILI_QUALITY_LABELS[resolved]) {
+    return BILIBILI_QUALITY_LABELS[resolved]
+  }
+  const cleanDesc = String(desc || '').trim()
+  if (cleanDesc) return cleanDesc
+  const cleanLabel = String(rawLabel || '').trim()
+  if (cleanLabel) return cleanLabel
+  return resolved > 0 ? `QN ${resolved}` : '默认画质'
+}
+
+export function formatVideoCodecLabel(codec?: string): string {
+  const c = String(codec || '')
+    .trim()
+    .toLowerCase()
+  if (!c) return ''
+  if (c === 'h264' || c.startsWith('avc')) return 'H.264'
+  if (c === 'h265' || c.startsWith('hev') || c.startsWith('hvc')) {
+    return 'H.265'
+  }
+  if (c === 'av1' || c.startsWith('av01')) return 'AV1'
+  return c.toUpperCase()
+}
+
+export function formatBitrateLabel(bps?: number): string {
+  const n = Number(bps || 0)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(1)} Mbps`
+  }
+  return `${Math.round(n / 1000)} kbps`
 }
 
 export function formatBilibiliAudioTrackLabel(track: {
@@ -272,6 +391,7 @@ export function normalizeBilibiliVideoStreams(
       height?: number
       frame_rate?: string
       codec?: string
+      codecs?: string
       format?: string
       bit_rate?: number
       bandwidth?: number
@@ -283,14 +403,17 @@ export function normalizeBilibiliVideoStreams(
     seenUrls.add(item.url)
     const dv = dashVideoByUrl.get(item.url)
     const fallbackLabel = isPrimary ? media.quality || '默认最高画质' : '备选流'
+    const rawLabel = item.label || item.quality || dv?.label || fallbackLabel
+    const rawQn = Number(item.id || item.qn || dv?.id || dv?.qn || 0)
+    const resolvedQn = inferBilibiliQN(rawQn, rawLabel)
     streams.push({
       url: item.url,
-      qn: Number(item.id || item.qn || dv?.id || dv?.qn || 0),
-      label: item.label || item.quality || dv?.label || fallbackLabel,
+      qn: resolvedQn,
+      label: rawLabel,
       width: Number(item.width || dv?.width || 0),
       height: Number(item.height || dv?.height || 0),
       frameRate: item.frame_rate || dv?.frame_rate || '',
-      codec: item.codec || dv?.codec || '',
+      codec: item.codec || item.codecs || dv?.codec || dv?.codecs || '',
       format: item.format || dv?.format || 'mp4',
       bitRate: Number(item.bit_rate || item.bandwidth || dv?.bandwidth || 0),
       sizeLabel: item.size_label || (isPrimary ? media.size_label : ''),
@@ -353,7 +476,7 @@ export function normalizeBilibiliAudioTracks(
         rawLabel: tr.label || '',
         url: tr.url,
         bandwidth: Number(tr.bandwidth || 0),
-        codec: tr.codec || '',
+        codec: tr.codec || tr.codecs || '',
         format: tr.format || 'm4s',
       })
     }
@@ -384,30 +507,132 @@ export function normalizeAvailableQualityTiers(
 ): NormalizedAvailableQualityTier[] {
   if (!Array.isArray(rawList) || rawList.length === 0) return []
   const loadedQNs = new Set(
-    loadedStreams.map((s) => s.qn).filter((qn) => qn > 0),
+    loadedStreams
+      .map((s) => inferBilibiliQN(s.qn, s.label))
+      .filter((qn) => qn > 0),
   )
 
   const result: NormalizedAvailableQualityTier[] = []
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue
     const rec = item as unknown as Record<string, unknown>
-    const id = Number(rec.id ?? item.qn ?? 0)
+    const rawId = Number(item.id ?? item.qn ?? rec.id ?? 0)
     const label = typeof item.label === 'string' ? item.label : ''
-    const desc = typeof rec.desc === 'string' ? rec.desc : ''
+    const desc = typeof item.desc === 'string' ? item.desc : ''
+    const id = inferBilibiliQN(rawId, label || desc)
     const unlocked = Boolean(item.unlocked)
+    const needVip = isBilibiliVipQuality(id, label || desc, item.need_vip)
+    const needLogin = isBilibiliLoginQuality(
+      id,
+      label || desc,
+      item.need_login,
+      item.need_vip,
+    )
     if (!unlocked || (id > 0 && !loadedQNs.has(id))) {
       result.push({
         id,
-        label,
+        label: formatBilibiliQualityDisplay(id, desc, label),
         desc,
         unlocked,
+        needVip,
+        needLogin,
       })
     }
   }
   return result
 }
 
-// ==================== Bilibili URLs, Filenames & Episodes ====================
+export function buildUnifiedBilibiliQualityTiers(
+  availableQualities?: BilibiliAvailableQuality[],
+  loadedStreams: NormalizedVideoStream[] = [],
+): UnifiedBilibiliQualityTier[] {
+  const byQn = new Map<number, UnifiedBilibiliQualityTier>()
+
+  if (Array.isArray(availableQualities)) {
+    for (const item of availableQualities) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as unknown as Record<string, unknown>
+      const rawId = Number(item.id ?? item.qn ?? rec.id ?? 0)
+      const rawLabel = typeof item.label === 'string' ? item.label : ''
+      const desc = typeof item.desc === 'string' ? item.desc : ''
+      const qn = inferBilibiliQN(rawId, rawLabel || desc)
+      if (qn <= 0) continue
+
+      const codecs = Array.isArray(item.codecs)
+        ? item.codecs.filter((c): c is string => Boolean(c))
+        : []
+      const needVip = isBilibiliVipQuality(
+        qn,
+        rawLabel || desc,
+        item.need_vip,
+      )
+      const needLogin = isBilibiliLoginQuality(
+        qn,
+        rawLabel || desc,
+        item.need_login,
+        item.need_vip,
+      )
+      const existing = byQn.get(qn)
+      if (!existing) {
+        byQn.set(qn, {
+          qn,
+          label: formatBilibiliQualityDisplay(qn, desc, rawLabel),
+          rawLabel: rawLabel || String(qn),
+          desc,
+          unlocked: Boolean(item.unlocked),
+          needVip,
+          needLogin,
+          codecs: [...codecs],
+          streams: [],
+        })
+      } else {
+        existing.unlocked = existing.unlocked || Boolean(item.unlocked)
+        existing.needVip = existing.needVip || needVip
+        existing.needLogin = !existing.needVip && (existing.needLogin || needLogin)
+        if (!existing.desc && desc) existing.desc = desc
+        for (const c of codecs) {
+          if (!existing.codecs.includes(c)) existing.codecs.push(c)
+        }
+      }
+    }
+  }
+
+  let fallbackSyntheticKey = -1
+  for (const st of loadedStreams) {
+    const inferredQn = inferBilibiliQN(st.qn, st.label)
+    const key = inferredQn > 0 ? inferredQn : fallbackSyntheticKey--
+    let tier = byQn.get(key)
+    if (!tier) {
+      const needVip = isBilibiliVipQuality(inferredQn, st.label)
+      const needLogin = isBilibiliLoginQuality(inferredQn, st.label)
+      tier = {
+        qn: inferredQn,
+        label:
+          inferredQn > 0
+            ? formatBilibiliQualityDisplay(inferredQn, '', st.label)
+            : st.label || '默认画质',
+        rawLabel: st.label || (inferredQn > 0 ? String(inferredQn) : ''),
+        desc: '',
+        unlocked: true,
+        needVip,
+        needLogin,
+        codecs: [],
+        streams: [],
+      }
+      byQn.set(key, tier)
+    } else {
+      tier.unlocked = true
+    }
+    tier.streams.push(st)
+    if (st.codec && !tier.codecs.includes(st.codec)) {
+      tier.codecs.push(st.codec)
+    }
+  }
+
+  return [...byQn.values()].toSorted((a, b) => b.qn - a.qn)
+}
+
+// ==================== Bilibili URLs & Episodes ====================
 
 export function resolveCanonicalBilibiliUrl(
   _media: MediaData,
@@ -442,44 +667,6 @@ export function resolveCanonicalBilibiliUrl(
     return sourceUrl.trim()
   }
   return ''
-}
-
-export function buildBilibiliDownloadFilename(
-  media: MediaData,
-  extra: MediaExtra,
-  qualityLabel = '',
-): string {
-  const pageNum = Number(extra.page || 1)
-  const epOrBv = extra.bvid || (extra.ep_id ? `ep${extra.ep_id}` : '')
-  return buildSanitizedFilename(
-    [
-      media.title,
-      extra.part && extra.part !== media.title ? extra.part : '',
-      pageNum > 1 ? `P${pageNum}` : '',
-      epOrBv,
-      qualityLabel || media.quality,
-    ],
-    'bilibili_video',
-  )
-}
-
-export function buildBilibiliAudioFilename(
-  media: MediaData,
-  extra: MediaExtra,
-  audioTrack?: NormalizedAudioTrack | null,
-): string {
-  const pageNum = Number(extra.page || 1)
-  const epOrBv = extra.bvid || (extra.ep_id ? `ep${extra.ep_id}` : '')
-  return buildSanitizedFilename(
-    [
-      media.title,
-      extra.part && extra.part !== media.title ? extra.part : '',
-      pageNum > 1 ? `P${pageNum}` : '',
-      epOrBv,
-      audioTrack?.rawLabel || 'audio',
-    ],
-    'bilibili_audio',
-  )
 }
 
 function buildEpisodeFallbackUrl(
@@ -531,12 +718,15 @@ export function normalizeBilibiliEpisodes(
         aid: ep.aid || '',
         cid: ep.cid || '',
         epId: ep.ep_id || '',
+        seasonId: ep.season_id,
         page: pageNum,
+        duration: ep.duration,
         durationFormat: ep.duration_format || formatDuration(ep.duration),
         cover: ep.cover || '',
         url: ep.url || fallbackUrl,
         badge: ep.badge || '',
         author: ep.author || '',
+        pubTime: ep.pub_time,
       }
     })
   }
@@ -556,6 +746,7 @@ export function normalizeBilibiliEpisodes(
         cid: pg.cid || '',
         epId: '',
         page: pNum,
+        duration: pg.duration,
         durationFormat: pg.duration_format || formatDuration(pg.duration),
         cover: '',
         url: bvid ? `https://www.bilibili.com/video/${bvid}?p=${pNum}` : '',
@@ -581,6 +772,7 @@ export function normalizeBilibiliEpisodes(
       cid: ep.cid || '',
       epId: '',
       page: 1,
+      duration: ep.duration,
       durationFormat: ep.duration_format || formatDuration(ep.duration),
       cover: '',
       url: ep.bvid ? `https://www.bilibili.com/video/${ep.bvid}` : '',
@@ -638,71 +830,6 @@ export function resolveCollectionPaginationTarget(
     return { url: raw, id: raw }
   }
   return { url: raw }
-}
-
-export function buildBilibiliEnginePayloadOptions(
-  prefs: BilibiliDownloadPrefs | null,
-  cfg: BilibiliDownloadConfig,
-  selectedVideo: NormalizedVideoStream | null,
-  selectedAudio: NormalizedAudioTrack | null,
-): Omit<CreateBilibiliDownloadPayload, 'url' | 'urls'> {
-  const effectivePrefs = prefs || loadBiliDownloadPrefs()
-  const maxThreads = Number(cfg.max_threads) || 10
-  const defaultThreads = Number(cfg.default_threads) || 4
-
-  const opts: Omit<CreateBilibiliDownloadPayload, 'url' | 'urls'> = {
-    mode: effectivePrefs.mode || 'video_audio',
-    container: effectivePrefs.container || 'mp4',
-    audio_format: effectivePrefs.audio_format || 'original',
-    cdn_mirror_fallback:
-      typeof effectivePrefs.cdn_mirror_fallback === 'boolean'
-        ? effectivePrefs.cdn_mirror_fallback
-        : cfg.cdn_mirror_fallback !== false,
-    extras: {
-      cover: Boolean(effectivePrefs.extras?.cover),
-      embed_cover: Boolean(effectivePrefs.extras?.embed_cover),
-      subtitles: Boolean(effectivePrefs.extras?.subtitles),
-      subtitle_format: effectivePrefs.extras?.subtitle_format || 'srt',
-      danmaku: Boolean(effectivePrefs.extras?.danmaku),
-      danmaku_format: effectivePrefs.extras?.danmaku_format || 'xml',
-      chapters: Boolean(effectivePrefs.extras?.chapters),
-      metadata: Boolean(effectivePrefs.extras?.metadata),
-      metadata_format: effectivePrefs.extras?.metadata_format || 'nfo',
-    },
-  }
-
-  if (selectedVideo && selectedVideo.qn > 0) {
-    opts.qn = selectedVideo.qn
-  }
-  if (selectedVideo?.label) {
-    opts.quality = selectedVideo.label
-  }
-  if (selectedVideo?.codec) {
-    opts.codec = selectedVideo.codec
-  }
-  if (selectedAudio && selectedAudio.id > 0) {
-    opts.audio_id = selectedAudio.id
-  }
-
-  const rawThreads =
-    Number(effectivePrefs.threads) > 0
-      ? Number(effectivePrefs.threads)
-      : defaultThreads
-  if (Number.isFinite(rawThreads) && rawThreads >= 1) {
-    opts.threads = Math.min(maxThreads, Math.max(1, Math.round(rawThreads)))
-  }
-
-  const speedVal = Number(effectivePrefs.speed_limit_kb)
-  if (Number.isFinite(speedVal) && speedVal >= 0) {
-    opts.speed_limit_kb = Math.round(speedVal)
-  }
-
-  const tmpl = String(effectivePrefs.filename_template || '').trim()
-  if (tmpl) {
-    opts.filename_template = tmpl
-  }
-
-  return opts
 }
 
 // ==================== NetEase Bilingual LRC Parser ====================

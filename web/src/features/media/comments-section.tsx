@@ -7,6 +7,7 @@ import {
   Video,
 } from 'lucide-react'
 
+import { QRPlatformLogo } from '@/components/icons/qr-platform-logos'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -18,6 +19,7 @@ import type {
   CommentItem,
   CommentMediaItem,
   MediaExtra,
+  StudioRoute,
   StudioTab,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -262,6 +264,7 @@ function CommentCardNode({
 export interface CommentsSectionProps {
   extra: MediaExtra
   platform: string
+  returnRoute?: StudioRoute
   returnTab?: StudioTab
   onReparseAfterAuth?: () => void
 }
@@ -269,10 +272,11 @@ export interface CommentsSectionProps {
 export function CommentsSection({
   extra,
   platform,
+  returnRoute,
   returnTab,
   onReparseAfterAuth,
 }: CommentsSectionProps) {
-  const { activeTab, openAuthForPlatform, switchTab } = useApp()
+  const { navigate, openAuthForPlatform, route } = useApp()
   const [onlyWithMedia, setOnlyWithMedia] = useState(false)
 
   const status = extra.comment_status
@@ -328,11 +332,12 @@ export function CommentsSection({
     if (isQRAuthPlatform(platform)) {
       openAuthForPlatform(platform, {
         autoStartQR: true,
-        returnTab: returnTab || activeTab,
+        returnRoute: returnRoute || route,
+        returnTab,
         onLoginSuccess: onReparseAfterAuth,
       })
     } else {
-      switchTab('auth')
+      navigate('settings', 'sessions')
     }
   }
 
@@ -377,7 +382,15 @@ export function CommentsSection({
             size="xs"
             onClick={handleGoAuth}
           >
-            <QrCode className="size-3.5" />
+            {isQRAuthPlatform(platform) ? (
+              <QRPlatformLogo
+                platform={platform}
+                size="xs"
+                className="size-4 rounded-[4.5px]"
+              />
+            ) : (
+              <QrCode className="size-3.5" />
+            )}
             <span>前往扫码登录</span>
           </Button>
         </Alert>

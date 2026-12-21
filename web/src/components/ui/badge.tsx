@@ -47,6 +47,7 @@ const badgeVariants = cva(
         outline:
           'border-[var(--border-strong)] text-[var(--text-primary)] bg-transparent',
         bili: 'plat-badge-bilibili',
+        vip: 'badge-bili-vip',
       },
     },
     defaultVariants: {

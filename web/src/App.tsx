@@ -3,13 +3,13 @@ import { useEffect, useRef } from 'react'
 import { AppShell } from '@/components/layout'
 import { Toaster } from '@/components/ui/toast'
 import {
+  ApiKeyPromptDialog,
   AuthAlertBanner,
-  CredentialsDialog,
-  WebQRAuthPanel,
+  SettingsWorkspace,
 } from '@/features/auth'
 import { BatchParsePanel } from '@/features/batch'
+import { BilibiliWorkspace } from '@/features/bilibili'
 import { DouyinHomePanel } from '@/features/douyin-home'
-import { BilibiliDownloadsPanel } from '@/features/downloads'
 import {
   LightboxModal,
   MediaResultCard,
@@ -21,11 +21,34 @@ import {
 } from '@/features/single'
 import { disposeMediaWithin } from '@/lib/api'
 import { AppProvider, useApp } from '@/lib/app-context'
-import type { StudioTab } from '@/lib/types'
+import type { StudioRoute } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
-function createTabMediaRenderer(returnTab: StudioTab): RenderMediaCardFn {
-  return function renderTabMediaCard(props) {
+interface WorkspacePanelRefs {
+  parseSingle: HTMLDivElement | null
+  parseBatch: HTMLDivElement | null
+  parseAuthor: HTMLDivElement | null
+  bili: HTMLDivElement | null
+  settings: HTMLDivElement | null
+}
+
+function getPanelElementForRoute(
+  refs: WorkspacePanelRefs,
+  route: StudioRoute,
+): HTMLDivElement | null {
+  if (route.view === 'parse') {
+    if (route.sub === 'batch') return refs.parseBatch
+    if (route.sub === 'author') return refs.parseAuthor
+    return refs.parseSingle
+  }
+  if (route.view === 'bili') {
+    return refs.bili
+  }
+  return refs.settings
+}
+
+function createParseMediaRenderer(returnRoute: StudioRoute): RenderMediaCardFn {
+  return function renderParseMediaCard(props) {
     const { onReparseEpisode } = props
     const bridgedReparseWithParams = onReparseEpisode
       ? (params: Record<string, string>) => {
@@ -55,108 +78,129 @@ function createTabMediaRenderer(returnTab: StudioTab): RenderMediaCardFn {
     return (
       <MediaResultCard
         {...props}
-        returnTab={returnTab}
+        returnRoute={returnRoute}
         onReparseWithParams={bridgedReparseWithParams}
       />
     )
   }
 }
 
-const renderSingleMediaCard: RenderMediaCardFn = createTabMediaRenderer('single')
-const renderBatchMediaCard: RenderMediaCardFn = createTabMediaRenderer('batch')
+const renderSingleMediaCard: RenderMediaCardFn = createParseMediaRenderer({
+  view: 'parse',
+  sub: 'single',
+})
+
+const renderBatchMediaCard: RenderMediaCardFn = createParseMediaRenderer({
+  view: 'parse',
+  sub: 'batch',
+})
 
 function StudioWorkspace() {
-  const { activeTab } = useApp()
-  const prevTabRef = useRef<StudioTab>(activeTab)
-  const panelRefs = useRef<Record<StudioTab, HTMLDivElement | null>>({
-    single: null,
-    batch: null,
-    downloads: null,
-    douyinhome: null,
-    auth: null,
+  const { route } = useApp()
+  const prevRouteRef = useRef<StudioRoute>(route)
+  const panelRefs = useRef<WorkspacePanelRefs>({
+    parseSingle: null,
+    parseBatch: null,
+    parseAuthor: null,
+    bili: null,
+    settings: null,
   })
 
-  // Pause & release active <video>/<audio> proxy streams when leaving a tab
+  // Pause & release active <video>/<audio> `/api/v1/proxy` streams when leaving a domain or sub-workspace
   useEffect(() => {
-    const prevTab = prevTabRef.current
-    if (prevTab !== activeTab) {
-      disposeMediaWithin(panelRefs.current[prevTab])
-      prevTabRef.current = activeTab
+    const prevRoute = prevRouteRef.current
+    if (prevRoute.view !== route.view || prevRoute.sub !== route.sub) {
+      disposeMediaWithin(getPanelElementForRoute(panelRefs.current, prevRoute))
+      prevRouteRef.current = route
     }
-  }, [activeTab])
+  }, [route])
+
+  const isParseDomain = route.view === 'parse'
+  const isParseSingle = isParseDomain && route.sub === 'single'
+  const isParseBatch = isParseDomain && route.sub === 'batch'
+  const isParseAuthor = isParseDomain && route.sub === 'author'
+  const isBiliDomain = route.view === 'bili'
+  const isSettingsDomain = route.view === 'settings'
 
   return (
     <>
       <AppShell headerBanner={<AuthAlertBanner />}>
-        {/* 1. Single Work Parse (`SingleParsePanel` carries `id="panel-single"`) */}
+        {/* Domain 1: 媒体解析中心 (`parse/single`, `parse/batch`, `parse/author`) */}
         <div
-          ref={(el) => {
-            panelRefs.current.single = el
-          }}
-          role="tabpanel"
-          aria-labelledby="tab-single"
-          data-tab-panel="single"
-          hidden={activeTab !== 'single'}
-          className={cn(activeTab !== 'single' && 'hidden')}
+          id="domain-parse"
+          data-domain="parse"
+          hidden={!isParseDomain}
+          className={cn(!isParseDomain && 'hidden')}
         >
-          <SingleParsePanel renderMediaCard={renderSingleMediaCard} />
+          <div
+            ref={(el) => {
+              panelRefs.current.parseSingle = el
+            }}
+            role="tabpanel"
+            aria-label="单作品解析"
+            data-subview-panel="parse:single"
+            hidden={!isParseSingle}
+            className={cn(!isParseSingle && 'hidden')}
+          >
+            <SingleParsePanel renderMediaCard={renderSingleMediaCard} />
+          </div>
+
+          <div
+            ref={(el) => {
+              panelRefs.current.parseBatch = el
+            }}
+            role="tabpanel"
+            aria-label="批量提取解析"
+            data-subview-panel="parse:batch"
+            hidden={!isParseBatch}
+            className={cn(!isParseBatch && 'hidden')}
+          >
+            <BatchParsePanel renderMediaCard={renderBatchMediaCard} />
+          </div>
+
+          <div
+            ref={(el) => {
+              panelRefs.current.parseAuthor = el
+            }}
+            role="tabpanel"
+            aria-label="抖音作者主页"
+            data-subview-panel="parse:author"
+            hidden={!isParseAuthor}
+            className={cn(!isParseAuthor && 'hidden')}
+          >
+            <DouyinHomePanel />
+          </div>
         </div>
 
-        {/* 2. Batch Multi-Link Parse (`BatchParsePanel` carries `id="panel-batch"`) */}
+        {/* Domain 2: B 站下载工作站 (`bili/parser`, `bili/active`, `bili/completed`, `bili/defaults`) */}
         <div
           ref={(el) => {
-            panelRefs.current.batch = el
+            panelRefs.current.bili = el
           }}
-          role="tabpanel"
-          aria-labelledby="tab-batch"
-          data-tab-panel="batch"
-          hidden={activeTab !== 'batch'}
-          className={cn(activeTab !== 'batch' && 'hidden')}
+          id="domain-bili"
+          data-domain="bili"
+          hidden={!isBiliDomain}
+          className={cn(!isBiliDomain && 'hidden')}
         >
-          <BatchParsePanel renderMediaCard={renderBatchMediaCard} />
+          <BilibiliWorkspace />
         </div>
 
-        {/* 3. Bilibili High-Speed Downloads (`BilibiliDownloadsPanel` carries `id="panel-downloads"` & `role="tabpanel"`) */}
+        {/* Domain 3: 认证与系统设置 (`settings/sessions`, `settings/credentials`) */}
         <div
           ref={(el) => {
-            panelRefs.current.downloads = el
+            panelRefs.current.settings = el
           }}
-          data-tab-panel="downloads"
-          hidden={activeTab !== 'downloads'}
-          className={cn(activeTab !== 'downloads' && 'hidden')}
+          id="domain-settings"
+          data-domain="settings"
+          hidden={!isSettingsDomain}
+          className={cn(!isSettingsDomain && 'hidden')}
         >
-          <BilibiliDownloadsPanel />
-        </div>
-
-        {/* 4. Douyin Homepage Cursor Pagination (`DouyinHomePanel` carries `id="panel-douyinhome"`) */}
-        <div
-          ref={(el) => {
-            panelRefs.current.douyinhome = el
-          }}
-          role="tabpanel"
-          aria-labelledby="tab-douyinhome"
-          data-tab-panel="douyinhome"
-          hidden={activeTab !== 'douyinhome'}
-          className={cn(activeTab !== 'douyinhome' && 'hidden')}
-        >
-          <DouyinHomePanel />
-        </div>
-
-        {/* 5. Web QR Login & Session Manager (`WebQRAuthPanel` carries `id="panel-auth"` & `role="tabpanel"`) */}
-        <div
-          ref={(el) => {
-            panelRefs.current.auth = el
-          }}
-          data-tab-panel="auth"
-          hidden={activeTab !== 'auth'}
-          className={cn(activeTab !== 'auth' && 'hidden')}
-        >
-          <WebQRAuthPanel />
+          <SettingsWorkspace />
         </div>
       </AppShell>
 
       {/* Global Overlays & Dialogs */}
-      <CredentialsDialog />
+      <ApiKeyPromptDialog />
       <WorkDetailDialog />
       <LightboxModal />
       <Toaster />

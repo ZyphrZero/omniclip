@@ -12,8 +12,8 @@ export function AppFooter({ className }: AppFooterProps) {
         className,
       )}
     >
-      <p className="mx-auto max-w-[1108px] border-t border-[var(--border-subtle)] pt-4.5 leading-relaxed">
-        OmniClip 聚影 · 统一 JSON 格式 3.0 · 零第三方依赖单二进制架构 · 仅供技术学习交流，解析内容权益归原作者与平台所有
+      <p className="mx-auto max-w-[1140px] border-t border-[var(--border-subtle)] pt-4.5 leading-relaxed">
+        OmniClip 聚影 · 媒体解析中心 &amp; B 站选集下载工作站 · 统一 JSON 格式 3.0 · 零第三方 Go 依赖单二进制架构
       </p>
     </footer>
   )

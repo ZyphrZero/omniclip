@@ -32,112 +32,34 @@ import {
 } from '@/lib/platforms'
 import type {
   BilibiliDownloadAssetFile,
-  BilibiliDownloadMuxer,
-  BilibiliDownloadStage,
-  BilibiliDownloadStatus,
   BilibiliDownloadTask,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
-export const ACTIVE_DOWNLOAD_STATUSES = new Set<string>([
-  'queued',
-  'resolving',
-  'downloading',
-  'merging',
-  'assets',
-])
+import {
+  DOWNLOAD_MODE_LABELS,
+  formatTaskStatus,
+  getAssetKindLabel,
+  getMuxerLabel,
+} from './bili-helpers'
 
-export function isActiveDownloadStatus(status?: string | null): boolean {
-  return ACTIVE_DOWNLOAD_STATUSES.has(String(status || '').toLowerCase())
-}
-
-const ASSET_KIND_LABELS: Record<string, string> = {
-  cover: '封面',
-  subtitle: '字幕',
-  subtitles: '字幕',
-  danmaku: '弹幕',
-  chapter: '章节',
-  chapters: '章节',
-  metadata: '元数据',
-  nfo: 'NFO',
-  json: 'JSON',
-}
-
-const MODE_LABELS: Record<string, string> = {
-  video_audio: '音视频合并',
-  video_only: '仅视频',
-  audio_only: '仅音频',
-}
-
-export interface TaskStatusPresentation {
-  text: string
-  variant: 'neutral' | 'accent' | 'warn' | 'success' | 'danger'
-  active: boolean
-}
-
-export function formatTaskStatus(
-  status?: BilibiliDownloadStatus | string | null,
-  stage?: BilibiliDownloadStage | string | null,
-): TaskStatusPresentation {
-  const st = String(status || '').toLowerCase()
-  const sg = String(stage || '').toLowerCase()
-
-  switch (st) {
-    case 'queued':
-      return { text: '排队中', variant: 'neutral', active: true }
-    case 'resolving':
-      return { text: '解析流地址', variant: 'accent', active: true }
-    case 'downloading':
-      if (sg === 'audio') {
-        return { text: '下载音频轨', variant: 'accent', active: true }
-      }
-      if (sg === 'video') {
-        return { text: '下载视频轨', variant: 'accent', active: true }
-      }
-      return { text: '多线程下载中', variant: 'accent', active: true }
-    case 'merging':
-      return { text: '混流封装中', variant: 'accent', active: true }
-    case 'assets':
-      return { text: '处理附加资源', variant: 'accent', active: true }
-    case 'paused':
-      return { text: '已暂停', variant: 'warn', active: false }
-    case 'completed':
-      return { text: '已完成', variant: 'success', active: false }
-    case 'failed':
-      return { text: '失败', variant: 'danger', active: false }
-    default:
-      return { text: st || '未知', variant: 'neutral', active: false }
-  }
-}
-
-export function getAssetKindLabel(kind?: string | null): string {
-  const key = String(kind || '').toLowerCase()
-  return ASSET_KIND_LABELS[key] || (kind ? String(kind) : '附加文件')
-}
-
-export function getMuxerLabel(muxer?: BilibiliDownloadMuxer | string | null): string {
-  const m = String(muxer || '').toLowerCase()
-  if (m === 'ffmpeg') return 'FFmpeg'
-  if (m === 'fmp4') return '纯 Go fMP4'
-  if (m === 'direct') return '原流直出'
-  return muxer ? String(muxer) : ''
-}
-
-export interface BilibiliTaskCardProps {
+export interface BiliTaskCardProps {
   task: BilibiliDownloadTask
+  variant?: 'active' | 'completed'
   isBusy: boolean
   isConfirmingDelete: boolean
   warningsExpanded: boolean
   onToggleWarnings: (taskId: string, open: boolean) => void
-  onPause: (taskId: string) => void
-  onResumeOrRetry: (taskId: string) => void
+  onPause?: (taskId: string) => void
+  onResumeOrRetry?: (taskId: string) => void
   onRequestDeleteConfirm: (taskId: string) => void
   onCancelDeleteConfirm: (taskId: string) => void
   onConfirmDelete: (taskId: string, deleteFiles: boolean) => void
 }
 
-export function BilibiliTaskCard({
+export function BiliTaskCard({
   task,
+  variant = 'active',
   isBusy,
   isConfirmingDelete,
   warningsExpanded,
@@ -147,7 +69,7 @@ export function BilibiliTaskCard({
   onRequestDeleteConfirm,
   onCancelDeleteConfirm,
   onConfirmDelete,
-}: BilibiliTaskCardProps) {
+}: BiliTaskCardProps) {
   const [failedCoverUrl, setFailedCoverUrl] = useState('')
   const delRecordBtnRef = useRef<HTMLButtonElement | null>(null)
   const deleteTriggerBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -165,6 +87,7 @@ export function BilibiliTaskCard({
   const isCompleted = statusLower === 'completed'
   const isPaused = statusLower === 'paused'
   const isFailed = statusLower === 'failed'
+  const isArchiveLayout = variant === 'completed' && isCompleted
 
   const proxyCoverSrc = isSafeHttpUrl(task.cover_url)
     ? buildProxyUrl(task.cover_url, {
@@ -197,7 +120,7 @@ export function BilibiliTaskCard({
   const specBadges: Array<{
     key: string
     text: string
-    variant: 'accent' | 'neutral'
+    variant: 'accent' | 'neutral' | 'success'
   }> = []
   if (task.quality) {
     specBadges.push({
@@ -221,7 +144,7 @@ export function BilibiliTaskCard({
     })
   }
 
-  const modeLabel = MODE_LABELS[task.mode] || task.mode || ''
+  const modeLabel = DOWNLOAD_MODE_LABELS[task.mode] || task.mode || ''
   const fmtLabel =
     task.mode === 'audio_only'
       ? task.audio_format === 'mp3'
@@ -243,21 +166,28 @@ export function BilibiliTaskCard({
       variant: 'neutral',
     })
   }
-  if (task.threads > 0) {
+  if (isCompleted && task.output_size > 0) {
+    specBadges.push({
+      key: `osize:${task.output_size}`,
+      text: formatBytes(task.output_size),
+      variant: 'success',
+    })
+  }
+  if (!isCompleted && task.threads > 0) {
     specBadges.push({
       key: `th:${task.threads}`,
       text: `${task.threads} 线程`,
       variant: 'neutral',
     })
   }
-  if (task.speed_limit_kb > 0) {
+  if (!isCompleted && task.speed_limit_kb > 0) {
     specBadges.push({
       key: `spd:${task.speed_limit_kb}`,
       text: `限速 ${task.speed_limit_kb} KB/s`,
       variant: 'neutral',
     })
   }
-  if (task.cdn_host) {
+  if (!isCompleted && task.cdn_host) {
     specBadges.push({
       key: `cdn:${task.cdn_host}`,
       text: `CDN: ${task.cdn_host}`,
@@ -294,15 +224,13 @@ export function BilibiliTaskCard({
 
   const showSpeed = statusInfo.active && Number(task.speed_bytes_per_sec) > 0
   const showEta = statusInfo.active && Number(task.eta_seconds) > 0
-  const showFile = Boolean(task.output_file && isCompleted)
   const timestamp = task.completed_at || task.updated_at || task.created_at
-  const showTime = Boolean(timestamp && !statusInfo.active)
 
   const warnings = Array.isArray(task.warnings)
     ? task.warnings.filter(Boolean)
     : []
 
-  // Deduplicate assets by `kind:name`
+  // Deduplicate companion sidecar assets by `kind:name`
   const uniqueAssets: Array<{ key: string; asset: BilibiliDownloadAssetFile }> =
     []
   const seenAssetKeys = new Set<string>()
@@ -323,13 +251,13 @@ export function BilibiliTaskCard({
     <Card
       data-task-id={task.id}
       className={cn(
-        'grid grid-cols-1 gap-4 p-4 transition-colors md:grid-cols-[164px_minmax(0,1fr)]',
+        'grid grid-cols-1 gap-4 p-4 transition-colors md:grid-cols-[156px_minmax(0,1fr)]',
         isFailed && 'border-[var(--danger-border)]',
-        isCompleted && 'border-[var(--success-border)]',
+        isCompleted && 'border-[var(--success-border)]/70',
       )}
     >
       {/* 1. Proxied Cover Column */}
-      <div className="relative aspect-[16/10] w-full self-start overflow-hidden rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] sm:max-w-[240px] md:max-w-none">
+      <div className="relative aspect-[16/10] w-full self-start overflow-hidden rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] sm:max-w-[232px] md:max-w-none">
         {showCoverImg ? (
           <img
             src={proxyCoverSrc}
@@ -339,13 +267,13 @@ export function BilibiliTaskCard({
             className="block size-full object-cover"
           />
         ) : (
-          <div className="plat-avatar-bilibili flex size-full items-center justify-center text-[1.8rem] font-extrabold text-white">
+          <div className="plat-avatar-bilibili flex size-full items-center justify-center text-[1.7rem] font-extrabold text-white">
             B
           </div>
         )}
 
         {contentTypeLabel && (
-          <span className="absolute top-1.75 left-1.75 rounded-full border border-white/18 bg-slate-900/72 px-1.75 py-0.5 text-[0.67rem] font-bold text-white">
+          <span className="absolute top-1.75 left-1.75 rounded-full border border-white/18 bg-slate-900/75 px-1.75 py-0.5 text-[0.66rem] font-bold text-white">
             {contentTypeLabel}
           </span>
         )}
@@ -358,7 +286,7 @@ export function BilibiliTaskCard({
           <div className="min-w-0 flex-1">
             <h3
               title={title}
-              className="m-0 line-clamp-2 text-[0.96rem] leading-snug font-bold text-[var(--text-primary)]"
+              className="m-0 line-clamp-2 text-[0.95rem] leading-snug font-bold text-[var(--text-primary)]"
             >
               {title}
             </h3>
@@ -384,7 +312,7 @@ export function BilibiliTaskCard({
               <Badge
                 key={b.key}
                 variant={b.variant}
-                className="px-2 py-0.5 text-[0.71rem]"
+                className="px-2 py-0.5 text-[0.7rem]"
               >
                 {b.text}
               </Badge>
@@ -392,43 +320,51 @@ export function BilibiliTaskCard({
           </div>
         )}
 
-        {/* Striped Progress & Live Telemetry */}
-        <div className="flex flex-col gap-1.5">
-          <Progress
-            value={pct}
-            striped={statusInfo.active}
-            status={progressStatus}
-            aria-label={`${title} 下载进度`}
-            className="h-2.25"
-          />
+        {/* Progress Bar (Active Queue) vs Output File Summary (Completed Archive) */}
+        {!isArchiveLayout ? (
+          <div className="flex flex-col gap-1.5">
+            <Progress
+              value={pct}
+              striped={statusInfo.active}
+              status={progressStatus}
+              aria-label={`${title} 下载进度`}
+              className="h-2.25"
+            />
 
-          <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1 text-[0.77rem] text-[var(--text-secondary)] tabular-nums">
-            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-              <strong className="font-bold text-[var(--text-primary)]">
-                {pctFixed}%
-              </strong>
-              <span>{sizeText}</span>
-            </div>
+            <div className="flex flex-wrap items-center justify-between gap-x-3.5 gap-y-1 text-[0.77rem] text-[var(--text-secondary)] tabular-nums">
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                <strong className="font-bold text-[var(--text-primary)]">
+                  {pctFixed}%
+                </strong>
+                <span>{sizeText}</span>
+              </div>
 
-            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-              {showSpeed && (
-                <span className="font-semibold text-[var(--accent-text)]">
-                  {formatSpeed(task.speed_bytes_per_sec)}
-                </span>
-              )}
-              {showEta && <span>剩余 {formatEta(task.eta_seconds)}</span>}
-              {showFile && (
-                <span
-                  title={task.output_file}
-                  className="max-w-full truncate text-[var(--text-muted)] sm:max-w-[340px]"
-                >
-                  {task.output_file}
-                </span>
-              )}
-              {showTime && <span>{timestamp}</span>}
+              <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                {showSpeed && (
+                  <span className="font-semibold text-[var(--accent-text)]">
+                    {formatSpeed(task.speed_bytes_per_sec)}
+                  </span>
+                )}
+                {showEta && <span>剩余 {formatEta(task.eta_seconds)}</span>}
+                {!statusInfo.active && timestamp && <span>{timestamp}</span>}
+              </div>
             </div>
           </div>
-        </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1.75 text-xs text-[var(--text-secondary)]">
+            <span
+              title={task.output_file || title}
+              className="min-w-0 flex-1 truncate font-mono text-[0.76rem] text-[var(--text-primary)]"
+            >
+              {task.output_file || '服务端已完成封装落盘'}
+            </span>
+            {timestamp && (
+              <span className="shrink-0 text-[var(--text-muted)] tabular-nums">
+                完成于 {timestamp}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Error Callout */}
         {task.error && (
@@ -446,9 +382,7 @@ export function BilibiliTaskCard({
             className="rounded-[9px] border border-[var(--warning-border)] bg-[var(--warning-soft)] px-2.75 py-1.75 text-[0.78rem] text-[var(--text-primary)]"
           >
             <CollapsibleTrigger className="flex w-full cursor-pointer items-center justify-between gap-2 text-left font-semibold text-[var(--warning)] outline-none">
-              <span>
-                ⚠ 查看 {warnings.length} 条运行提示 / 降级警告
-              </span>
+              <span>⚠ 查看 {warnings.length} 条运行提示 / 降级警告</span>
               <ChevronDown
                 className={cn(
                   'size-3.5 shrink-0 transition-transform duration-150',
@@ -468,11 +402,11 @@ export function BilibiliTaskCard({
           </Collapsible>
         )}
 
-        {/* Extra Asset Download Links */}
+        {/* Companion Sidecar Asset Download Chips (`?asset=...`) */}
         {uniqueAssets.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-semibold text-[var(--text-muted)]">
-              附加资源:
+              附属文件:
             </span>
             {uniqueAssets.map(({ key, asset }) => {
               const href = buildBilibiliDownloadFileUrl(task.id, asset.name)
@@ -496,8 +430,8 @@ export function BilibiliTaskCard({
         )}
 
         {/* Action Buttons Row */}
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          {statusInfo.active && (
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          {statusInfo.active && onPause && (
             <Button
               type="button"
               variant="secondary"
@@ -510,7 +444,7 @@ export function BilibiliTaskCard({
             </Button>
           )}
 
-          {canResumeOrRetry && (
+          {canResumeOrRetry && onResumeOrRetry && (
             <Button
               type="button"
               variant="primary"
@@ -531,7 +465,7 @@ export function BilibiliTaskCard({
             <Button asChild variant="primary" size="sm">
               <a href={buildBilibiliDownloadFileUrl(task.id)} download="">
                 <Download className="size-3.5" />
-                <span>下载成品</span>
+                <span>保存成品文件</span>
               </a>
             </Button>
           )}
@@ -546,7 +480,7 @@ export function BilibiliTaskCard({
               onClick={() => onRequestDeleteConfirm(task.id)}
             >
               <Trash2 className="size-3.5" />
-              <span>删除</span>
+              <span>{statusInfo.active ? '取消并删除' : '删除记录'}</span>
             </Button>
           ) : (
             <div className="inline-flex flex-wrap items-center gap-1.5 rounded-[9px] border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2 py-1">

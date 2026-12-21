@@ -17,7 +17,7 @@ import { JsonViewer } from './json-viewer'
 import { MediaResultCard } from './media-result-card'
 
 export function WorkDetailDialog() {
-  const { activeTab, closeWorkDetail, detailModal } = useApp()
+  const { closeWorkDetail, detailModal, route } = useApp()
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const [tabState, setTabState] = useState<{
     forMedia: typeof detailModal.media
@@ -34,8 +34,18 @@ export function WorkDetailDialog() {
     }
   }, [detailModal.open])
 
-  const { media, platform, rawResponse, returnTab, sourceUrl, onReparseWithParams } =
-    detailModal
+  const {
+    media,
+    platform,
+    previewOnly,
+    rawResponse,
+    returnRoute,
+    returnTab,
+    sourceUrl,
+    onReparseWithParams,
+  } = detailModal
+
+  const isPreviewOnly = Boolean(previewOnly)
 
   const viewTab: 'preview' | 'json' =
     tabState.forMedia === media ? tabState.tab : 'preview'
@@ -44,16 +54,17 @@ export function WorkDetailDialog() {
     setTabState({ forMedia: media, tab: nextTab })
   }
 
-  const dialogTitle = media?.title
-    ? media.title.slice(0, 56)
-    : '作品详情与无水印下载'
+  let dialogTitle = isPreviewOnly ? '作品在线预览与 JSON 检视' : '作品详情预览'
+  if (media?.title) {
+    dialogTitle = media.title.slice(0, 56)
+  }
 
-  const effectiveJsonPayload =
-    rawResponse !== undefined
-      ? rawResponse
-      : media
-        ? { code: 200, msg: '解析成功', data: media }
-        : null
+  let effectiveJsonPayload: unknown = null
+  if (rawResponse !== undefined) {
+    effectiveJsonPayload = rawResponse
+  } else if (media) {
+    effectiveJsonPayload = { code: 200, msg: '解析成功', data: media }
+  }
 
   return (
     <Dialog
@@ -75,6 +86,7 @@ export function WorkDetailDialog() {
                     {getPlatformLabel(platform)}
                   </Badge>
                 )}
+                {isPreviewOnly && <Badge variant="bili">在线预览模式</Badge>}
                 <DialogTitle className="truncate text-base sm:text-lg">
                   {dialogTitle}
                 </DialogTitle>
@@ -82,7 +94,9 @@ export function WorkDetailDialog() {
               <DialogDescription className="mt-1 truncate">
                 {sourceUrl
                   ? `来源链接：${sourceUrl}`
-                  : '无水印媒体预览、多流切换与统一 JSON 3.0 载荷检视'}
+                  : isPreviewOnly
+                    ? '分集在线音画同步预览与统一 JSON 3.0 载荷检视'
+                    : '媒体在线预览、多流切换与统一 JSON 3.0 载荷检视'}
               </DialogDescription>
             </div>
 
@@ -94,7 +108,7 @@ export function WorkDetailDialog() {
                 <TabsList className="h-8">
                   <TabsTrigger value="preview" className="px-2.5 text-xs">
                     <Eye className="size-3.5" />
-                    <span>详情预览</span>
+                    <span>{isPreviewOnly ? '在线预览' : '详情预览'}</span>
                   </TabsTrigger>
                   <TabsTrigger value="json" className="px-2.5 text-xs">
                     <FileJson className="size-3.5" />
@@ -106,10 +120,7 @@ export function WorkDetailDialog() {
           </div>
         </DialogHeader>
 
-        <div
-          ref={bodyRef}
-          className="flex-1 overflow-y-auto px-5 py-4.5"
-        >
+        <div ref={bodyRef} className="flex-1 overflow-y-auto px-5 py-4.5">
           {media ? (
             <Tabs
               value={viewTab}
@@ -121,7 +132,9 @@ export function WorkDetailDialog() {
                   platformHint={platform}
                   rawResponse={effectiveJsonPayload}
                   sourceUrl={sourceUrl}
-                  returnTab={returnTab || activeTab}
+                  returnRoute={returnRoute || route}
+                  returnTab={returnTab}
+                  previewOnly={isPreviewOnly}
                   onReparseWithParams={onReparseWithParams}
                   compact={true}
                 />

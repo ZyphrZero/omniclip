@@ -125,11 +125,13 @@ type DashVideoMeta struct {
 
 // QualityOption describes an advertised or unlocked quality tier in `extra.available_qualities`.
 type QualityOption struct {
-	ID       int      `json:"id"`
-	Label    string   `json:"label"`
-	Desc     string   `json:"desc,omitempty"`
-	Codecs   []string `json:"codecs,omitempty"`
-	Unlocked bool     `json:"unlocked"`
+	ID        int      `json:"id"`
+	Label     string   `json:"label"`
+	Desc      string   `json:"desc,omitempty"`
+	Codecs    []string `json:"codecs,omitempty"`
+	Unlocked  bool     `json:"unlocked"`
+	NeedLogin bool     `json:"need_login,omitempty"`
+	NeedVIP   bool     `json:"need_vip,omitempty"`
 }
 
 // UnifiedEpisode describes a selectable episode across multi-P, ugc_season, bangumi, cheese, space, favlist, and collections.
@@ -847,6 +849,14 @@ func mergeSupplementPlayData(base, sup *biliPlayData) {
 	}
 }
 
+func isBilibiliVIPQuality(qn int) bool {
+	return qn == 100 || qn >= 112
+}
+
+func isBilibiliLoginQuality(qn int) bool {
+	return qn == 74 || qn == 80
+}
+
 func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool, hasAuthCookie bool) (qualities []QualityOption, codecs []string, isVIPRequired bool) {
 	if pd == nil {
 		return nil, nil, false
@@ -881,11 +891,15 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool, h
 			// Progressive `fnval=1` caps `pd.Quality` at 64/80 by format limitation, not account entitlement.
 			unlocked = true
 		}
+		needVIP := sf.NeedVip || isBilibiliVIPQuality(sf.Quality)
+		needLogin := sf.NeedLogin || (!needVIP && isBilibiliLoginQuality(sf.Quality))
 		opt := &QualityOption{
-			ID:       sf.Quality,
-			Label:    qnToLabel(sf.Quality),
-			Desc:     strings.TrimSpace(firstNonEmpty(sf.NewDescription, sf.DisplayDesc)),
-			Unlocked: unlocked,
+			ID:        sf.Quality,
+			Label:     qnToLabel(sf.Quality),
+			Desc:      strings.TrimSpace(firstNonEmpty(sf.NewDescription, sf.DisplayDesc)),
+			Unlocked:  unlocked,
+			NeedLogin: needLogin,
+			NeedVIP:   needVIP,
 		}
 		for _, rawC := range sf.Codecs {
 			addCodec(&opt.Codecs, rawC, 0)
@@ -906,11 +920,15 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool, h
 			if !hasDASH && hasAuthCookie && pd.IsPreview != 1 && !hasExplicitLockedHighTier {
 				unlocked = true
 			}
+			needVIP := isBilibiliVIPQuality(aq)
+			needLogin := !needVIP && isBilibiliLoginQuality(aq)
 			qMap[aq] = &QualityOption{
-				ID:       aq,
-				Label:    qnToLabel(aq),
-				Desc:     desc,
-				Unlocked: unlocked,
+				ID:        aq,
+				Label:     qnToLabel(aq),
+				Desc:      desc,
+				Unlocked:  unlocked,
+				NeedLogin: needLogin,
+				NeedVIP:   needVIP,
 			}
 		}
 	}
@@ -922,10 +940,14 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool, h
 			}
 			opt, exists := qMap[v.ID]
 			if !exists {
+				needVIP := isBilibiliVIPQuality(v.ID)
+				needLogin := !needVIP && isBilibiliLoginQuality(v.ID)
 				opt = &QualityOption{
-					ID:       v.ID,
-					Label:    qnToLabel(v.ID),
-					Unlocked: true,
+					ID:        v.ID,
+					Label:     qnToLabel(v.ID),
+					Unlocked:  true,
+					NeedLogin: needLogin,
+					NeedVIP:   needVIP,
 				}
 				qMap[v.ID] = opt
 			} else {
@@ -936,10 +958,14 @@ func buildQualityDiscovery(pd *biliPlayData, requestedQN int, explicitQN bool, h
 	}
 
 	if len(qMap) == 0 && pd.Quality > 0 {
+		needVIP := isBilibiliVIPQuality(pd.Quality)
+		needLogin := !needVIP && isBilibiliLoginQuality(pd.Quality)
 		qMap[pd.Quality] = &QualityOption{
-			ID:       pd.Quality,
-			Label:    qnToLabel(pd.Quality),
-			Unlocked: true,
+			ID:        pd.Quality,
+			Label:     qnToLabel(pd.Quality),
+			Unlocked:  true,
+			NeedLogin: needLogin,
+			NeedVIP:   needVIP,
 		}
 	}
 
@@ -1012,7 +1038,7 @@ func codecToID(codec string, rawID int) int {
 }
 
 func normalizeDashAudioID(id int) int {
-	// Bilibili Dolby Atmos sometimes reports 30255; normalize to 30250 (matching Bili23).
+	// Bilibili Dolby Atmos sometimes reports 30255; normalize to canonical 30250.
 	if id == 30255 {
 		return 30250
 	}
@@ -1716,7 +1742,7 @@ func (p *Parser) fetchSeasonOrSeriesCollection(ctx context.Context, target *pars
 	isSeries := target.kind == ContentTypeSeriesList || target.listHint == "series"
 	var preloadedSeriesTitle string
 	if target.listHint == "" && target.listID != "" {
-		// Disambiguate season vs series following Bili23: probe `/x/series/series?series_id=`.
+		// Disambiguate season vs series by probing `/x/series/series?series_id=`.
 		probeURL := p.apiBaseURL + "/x/series/series?series_id=" + url.QueryEscape(target.listID)
 		var probeResp struct {
 			Code int `json:"code"`

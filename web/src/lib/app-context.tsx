@@ -36,7 +36,13 @@ import {
 } from './api'
 import {
   DEFAULT_BILI_DOWNLOAD_CONFIG,
+  isSameStudioRoute,
+  legacyTabToRoute,
+  normalizeStudioRoute,
   QR_AUTH_PLATFORMS,
+  readRouteFromLocation,
+  routeToLegacyTab,
+  serializeRouteToUrl,
 } from './platforms'
 import type {
   AuthReturnContext,
@@ -44,7 +50,8 @@ import type {
   BilibiliDownloadConfig,
   BilibiliDownloadSummary,
   BilibiliDownloadTask,
-  BilibiliEnqueuePrefill,
+  BiliStagedHandoff,
+  BiliStagedHandoffInput,
   CreateBilibiliDownloadPayload,
   LightboxInputItem,
   LightboxMediaItem,
@@ -56,21 +63,15 @@ import type {
   RegisteredPlatformInfo,
   ServerHealthStatus,
   SessionCredentials,
-  StudioTab,
+  StudioRoute,
   ThemeMode,
   WorkDetailModalOptions,
   WorkDetailModalState,
+  WorkspaceSubView,
+  WorkspaceView,
 } from './types'
 
 const THEME_STORAGE_KEY = 'sv_studio_theme'
-
-const VALID_TABS = new Set<StudioTab>([
-  'single',
-  'batch',
-  'downloads',
-  'douyinhome',
-  'auth',
-])
 
 const EMPTY_DOWNLOAD_SUMMARY: BilibiliDownloadSummary = {
   total: 0,
@@ -80,6 +81,8 @@ const EMPTY_DOWNLOAD_SUMMARY: BilibiliDownloadSummary = {
   completed: 0,
   failed: 0,
 }
+
+let handoffSeq = 0
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -108,16 +111,9 @@ function applyThemeToDocument(theme: ThemeMode) {
   root.classList.toggle('light', theme === 'light')
 }
 
-function readTabFromLocation(): StudioTab {
-  if (typeof window === 'undefined') return 'single'
-  const raw = new URLSearchParams(window.location.search).get('tab')
-  if (raw && VALID_TABS.has(raw as StudioTab)) {
-    return raw as StudioTab
-  }
-  return 'single'
-}
-
-function normalizeLightboxItem(item: LightboxInputItem): LightboxMediaItem | null {
+function normalizeLightboxItem(
+  item: LightboxInputItem,
+): LightboxMediaItem | null {
   if (typeof item === 'string') {
     return isSafeHttpUrl(item) ? { image: item, video: '' } : null
   }
@@ -129,12 +125,12 @@ function normalizeLightboxItem(item: LightboxInputItem): LightboxMediaItem | nul
   return null
 }
 
-export interface SwitchTabOptions {
+export interface NavigateOptions {
   updateUrl?: boolean
 }
 
 export interface EnqueueBilibiliOptions {
-  navigateToTab?: boolean
+  navigateToActiveQueue?: boolean
 }
 
 export interface AppContextValue {
@@ -143,17 +139,22 @@ export interface AppContextValue {
   setTheme: (theme: ThemeMode) => void
   toggleTheme: () => void
 
-  // Tab navigation (synced with `?tab=`)
-  activeTab: StudioTab
-  setActiveTab: (tab: StudioTab, options?: SwitchTabOptions) => void
-  switchTab: (tab: StudioTab, options?: SwitchTabOptions) => void
+  // Two-Tier 3-Domain / 9-Sub-Workspace Route Model (`/ui?view=<view>&sub=<sub>`)
+  route: StudioRoute
+  navigate: (
+    view: WorkspaceView,
+    sub?: WorkspaceSubView,
+    options?: NavigateOptions,
+  ) => void
+  navigateRoute: (nextRoute: StudioRoute, options?: NavigateOptions) => void
 
-  // Session credentials (`sessionStorage`-only) & API key auth guard
+  // Session credentials (`sessionStorage`-only) & 401 API Key modal interrupt vs inline credentials view
   credentials: SessionCredentials
   hasCredentials: boolean
-  credentialsModalOpen: boolean
-  openCredentialsModal: () => void
-  closeCredentialsModal: () => void
+  apiKeyPromptOpen: boolean
+  openApiKeyPrompt: () => void
+  closeApiKeyPrompt: () => void
+  openCredentialsSettings: () => void
   updateCredentials: (creds: Partial<SessionCredentials>) => Promise<void>
   resetCredentials: () => void
   authRequired: boolean
@@ -165,48 +166,73 @@ export interface AppContextValue {
   registeredPlatforms: RegisteredPlatformInfo[]
   refreshServerMetadata: () => Promise<void>
 
-  // QR auth session summaries & cross-tab return linkage
+  // QR auth session summaries & route-aware return linkage
   authSessions: Record<QRAuthPlatform, AuthSessionInfo | null>
   anyAuthLoggedIn: boolean
   douyinLoggedIn: boolean
+  bilibiliLoggedIn: boolean
+  xiaohongshuLoggedIn: boolean
+  loggedInCount: number
   authHighlightPlatform: QRAuthPlatform | null
   authAutoStartPlatform: QRAuthPlatform | null
   authPendingReturn: Record<QRAuthPlatform, AuthReturnContext | null>
-  refreshAuthSession: (platform: QRAuthPlatform | string) => Promise<AuthSessionInfo | null>
+  refreshAuthSession: (
+    platform: QRAuthPlatform | string,
+  ) => Promise<AuthSessionInfo | null>
   refreshAllAuthSessions: () => Promise<void>
-  setAuthSessionSnapshot: (platform: QRAuthPlatform | string, info: AuthSessionInfo | null) => void
-  openAuthForPlatform: (platform: QRAuthPlatform | string, options?: OpenAuthOptions) => void
+  setAuthSessionSnapshot: (
+    platform: QRAuthPlatform | string,
+    info: AuthSessionInfo | null,
+  ) => void
+  openAuthForPlatform: (
+    platform: QRAuthPlatform | string,
+    options?: OpenAuthOptions,
+  ) => void
   consumeAuthPendingReturn: (platform: QRAuthPlatform | string) => void
   clearAuthAutoStart: () => void
 
-  // Bilibili high-speed downloads capability, badge count & cross-tab prefill/submission
+  // Bilibili Parse-First Staged Handoff (NEVER auto-submits downloads!) & Queue Telemetry
+  biliHandoff: BiliStagedHandoff | null
+  stageToBiliDownloader: (handoff: BiliStagedHandoffInput) => void
+  stageBilibiliToDownloader: (handoff: BiliStagedHandoffInput) => void
+  clearBiliHandoff: () => void
+
   biliDownloadConfig: BilibiliDownloadConfig
   biliDownloadEnabled: boolean
   biliConfigLoaded: boolean
   biliConfigError: string
   biliDownloadSummary: BilibiliDownloadSummary
+  /** Count of `queued + active` tasks (shown on `正在下载` badge). */
   activeDownloadsCount: number
+  /** Count of all unfinished tasks (`queued + active + paused + failed`) in `bili/active`. */
+  unfinishedDownloadsCount: number
+  /** Count of `completed` tasks (shown on `下载完成` badge). */
+  completedDownloadsCount: number
+  pausedDownloadsCount: number
+  failedDownloadsCount: number
   setBiliDownloadSummary: (summary: BilibiliDownloadSummary) => void
   refreshBilibiliDownloadConfig: () => Promise<BilibiliDownloadConfig>
   refreshBilibiliDownloadSummary: () => Promise<void>
-  biliEnqueuePrefill: BilibiliEnqueuePrefill | null
-  prefillBilibiliDownload: (
-    prefill: Omit<BilibiliEnqueuePrefill, 'timestamp'>,
-    options?: { navigate?: boolean },
-  ) => void
-  clearBilibiliEnqueuePrefill: () => void
-  openBilibiliDownloadsTab: () => void
+  openBilibiliParserView: () => void
+  openBilibiliActiveQueueView: () => void
+  openBilibiliCompletedView: () => void
+  /** Explicit user-confirmed queue submission (used by `BiliDownloadOptionsDialog` after selection & config). */
   enqueueBilibiliDownload: (
     payload: CreateBilibiliDownloadPayload,
     options?: EnqueueBilibiliOptions,
-  ) => Promise<{ ok: boolean; partial?: boolean; msg: string; tasks: BilibiliDownloadTask[] }>
+  ) => Promise<{
+    ok: boolean
+    partial?: boolean
+    msg: string
+    tasks: BilibiliDownloadTask[]
+  }>
 
-  // Cross-tab Douyin Home prefill navigation
+  // Cross-view Douyin Author Home prefill navigation (`parse/author`)
   douyinHomePrefill: string
   navigateToDouyinHome: (rawInput?: string) => void
   clearDouyinHomePrefill: () => void
 
-  // Work Detail modal state
+  // Work Detail modal state (supports `previewOnly` mode for Bilibili episode preview)
   detailModal: WorkDetailModalState
   openWorkDetail: (media: MediaData, options?: WorkDetailModalOptions) => void
   closeWorkDetail: () => void
@@ -225,7 +251,11 @@ export interface AppContextValue {
 
   // Toast notifications
   toasts: ToastItem[]
-  showToast: (message: string, variant?: ToastVariant, options?: ShowToastOptions) => string
+  showToast: (
+    message: string,
+    variant?: ToastVariant,
+    options?: ShowToastOptions,
+  ) => string
   dismissToast: (id: string) => void
   clearToasts: () => void
 }
@@ -256,74 +286,100 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setTheme(theme === 'dark' ? 'light' : 'dark')
   }, [theme, setTheme])
 
-  // 2. Active tab synced with `?tab=`
-  const [activeTab, setActiveTabState] = useState<StudioTab>(() =>
-    readTabFromLocation(),
+  // 2. Two-Tier Route State (`{ view, sub }`) synced with `/ui?view=<view>&sub=<sub>` + legacy `?tab=` migration
+  const [route, setRouteState] = useState<StudioRoute>(() =>
+    readRouteFromLocation(),
   )
+  const routeRef = useRef<StudioRoute>(route)
 
-  const switchTab = useCallback(
-    (tabName: StudioTab, options: SwitchTabOptions = {}) => {
-      if (!VALID_TABS.has(tabName)) return
+  const navigateRoute = useCallback(
+    (targetRoute: StudioRoute, options: NavigateOptions = {}) => {
+      const normalized = normalizeStudioRoute(targetRoute.view, targetRoute.sub)
       const updateUrl = options.updateUrl !== false
+      routeRef.current = normalized
 
-      setActiveTabState((prev) => {
-        const changed = prev !== tabName
+      setRouteState((prev) => {
+        const changed = !isSameStudioRoute(prev, normalized)
         if (changed && typeof window !== 'undefined') {
           window.scrollTo({ top: 0 })
         }
         if (updateUrl && typeof window !== 'undefined') {
           try {
-            const url = new URL(window.location.href)
-            if (tabName === 'single') {
-              url.searchParams.delete('tab')
-            } else {
-              url.searchParams.set('tab', tabName)
-            }
-            const nextUrl = url.pathname + url.search + url.hash
+            const nextUrl = serializeRouteToUrl(normalized, window.location.href)
             const currUrl =
               window.location.pathname +
               window.location.search +
               window.location.hash
             if (nextUrl !== currUrl) {
               if (changed) {
-                window.history.pushState({ tab: tabName }, '', nextUrl)
+                window.history.pushState(normalized, '', nextUrl)
               } else {
-                window.history.replaceState({ tab: tabName }, '', nextUrl)
+                window.history.replaceState(normalized, '', nextUrl)
               }
             }
           } catch {
             // ignore history API failures
           }
         }
-        return tabName
+        return changed ? normalized : prev
       })
     },
     [],
   )
 
+  const navigate = useCallback(
+    (
+      view: WorkspaceView,
+      sub?: WorkspaceSubView,
+      options?: NavigateOptions,
+    ) => {
+      navigateRoute(normalizeStudioRoute(view, sub), options)
+    },
+    [navigateRoute],
+  )
+
+  // Normalize initial legacy `?tab=...` or migrated `?view=settings&sub=defaults` URL in place on mount
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const isLegacyDefaults =
+      params.get('view') === 'settings' && params.get('sub') === 'defaults'
+    if (params.has('tab') || isLegacyDefaults) {
+      try {
+        const normalized = readRouteFromLocation()
+        const canonical = serializeRouteToUrl(normalized, window.location.href)
+        window.history.replaceState(normalized, '', canonical)
+      } catch {
+        // ignore
+      }
+    }
+  }, [])
+
   useEffect(() => {
     const handlePopState = () => {
-      switchTab(readTabFromLocation(), { updateUrl: false })
+      navigateRoute(readRouteFromLocation(), { updateUrl: false })
     }
-    const handleCustomSwitch = (e: Event) => {
-      const detail = (e as CustomEvent<{ tab?: StudioTab }>).detail
-      if (detail?.tab && VALID_TABS.has(detail.tab)) {
-        switchTab(detail.tab)
+    const handleCustomNavigate = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ view?: WorkspaceView; sub?: WorkspaceSubView }>
+      ).detail
+      if (detail?.view) {
+        navigate(detail.view, detail.sub)
       }
     }
     window.addEventListener('popstate', handlePopState)
-    window.addEventListener('studio:switch-tab', handleCustomSwitch)
+    window.addEventListener('studio:navigate', handleCustomNavigate)
     return () => {
       window.removeEventListener('popstate', handlePopState)
-      window.removeEventListener('studio:switch-tab', handleCustomSwitch)
+      window.removeEventListener('studio:navigate', handleCustomNavigate)
     }
-  }, [switchTab])
+  }, [navigate, navigateRoute])
 
-  // 3. Session credentials & authRequired state
+  // 3. Session credentials (`sessionStorage`-only) & 401 API Key modal interrupt
   const [credentials, setCredentials] = useState<SessionCredentials>(() =>
     loadCredentials(),
   )
-  const [credentialsModalOpen, setCredentialsModalOpen] = useState(false)
+  const [apiKeyPromptOpen, setApiKeyPromptOpen] = useState(false)
   const [authRequired, setAuthRequired] = useState(false)
 
   // 4. Server health & platform discovery
@@ -378,7 +434,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // 5. QR Auth sessions & cross-tab return linkage
+  // 5. QR Auth sessions & route-aware pending return linkage
   const [authSessions, setAuthSessions] = useState<
     Record<QRAuthPlatform, AuthSessionInfo | null>
   >({
@@ -433,15 +489,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const openAuthForPlatform = useCallback(
     (platform: QRAuthPlatform | string, options: OpenAuthOptions = {}) => {
       const key = normalizeAuthPlatform(platform)
+      const resolvedReturnRoute: StudioRoute | undefined =
+        options.returnRoute ||
+        (options.returnTab
+          ? legacyTabToRoute(options.returnTab)
+          : typeof options.onLoginSuccess === 'function'
+            ? routeRef.current
+            : undefined)
+
       const hasReturn =
-        Boolean(options.returnTab) ||
+        Boolean(resolvedReturnRoute) ||
         typeof options.onLoginSuccess === 'function'
 
       setAuthPendingReturn((prev) => ({
         ...prev,
         [key]: hasReturn
           ? {
-              returnTab: options.returnTab || 'single',
+              returnRoute: resolvedReturnRoute || {
+                view: 'parse',
+                sub: 'single',
+              },
+              returnTab: resolvedReturnRoute
+                ? routeToLegacyTab(resolvedReturnRoute)
+                : options.returnTab,
               onLoginSuccess: options.onLoginSuccess,
             }
           : null,
@@ -460,9 +530,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         highlightTimerRef.current = null
       }, 3600)
 
-      switchTab('auth')
+      navigate('settings', 'sessions')
     },
-    [switchTab],
+    [navigate],
   )
 
   const consumeAuthPendingReturn = useCallback(
@@ -471,25 +541,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const pending = authPendingReturn[key]
       if (!pending) return
       setAuthPendingReturn((prev) => ({ ...prev, [key]: null }))
-      switchTab(pending.returnTab || 'single')
+      const targetRoute =
+        pending.returnRoute ||
+        (pending.returnTab
+          ? legacyTabToRoute(pending.returnTab)
+          : { view: 'parse' as const, sub: 'single' as const })
+      navigateRoute(targetRoute)
       pending.onLoginSuccess?.()
     },
-    [authPendingReturn, switchTab],
+    [authPendingReturn, navigateRoute],
   )
 
   const clearAuthAutoStart = useCallback(() => {
     setAuthAutoStartPlatform(null)
   }, [])
 
-  // 6. Bilibili High-Speed Downloads config, summary badge & cross-tab prefill
+  // 6. Bilibili Parse-First Staged Handoff & Bilibili Queue Summary
+  // Note: Permanently-mounted `<BilibiliWorkspace />` owns adaptive 1.5s / 4.5s single-flight polling
+  // and updates `setBiliDownloadSummary`. `refreshBilibiliDownloadSummary` remains callable for
+  // immediate refreshes after `enqueueBilibiliDownload` or `updateCredentials`.
+  const [biliHandoff, setBiliHandoff] = useState<BiliStagedHandoff | null>(null)
   const [biliDownloadConfig, setBiliDownloadConfig] =
     useState<BilibiliDownloadConfig>(DEFAULT_BILI_DOWNLOAD_CONFIG)
   const [biliConfigLoaded, setBiliConfigLoaded] = useState(false)
   const [biliConfigError, setBiliConfigError] = useState('')
   const [biliDownloadSummary, setBiliDownloadSummary] =
     useState<BilibiliDownloadSummary>(EMPTY_DOWNLOAD_SUMMARY)
-  const [biliEnqueuePrefill, setBiliEnqueuePrefill] =
-    useState<BilibiliEnqueuePrefill | null>(null)
   const configPromiseRef = useRef<Promise<BilibiliDownloadConfig> | null>(null)
   const biliConfigSnapshotRef = useRef<{
     loaded: boolean
@@ -554,7 +631,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const refreshBilibiliDownloadSummary = useCallback(async () => {
     const snap = biliConfigSnapshotRef.current
-    const cfg = snap.loaded ? snap.config : await refreshBilibiliDownloadConfig()
+    const cfg = snap.loaded
+      ? snap.config
+      : await refreshBilibiliDownloadConfig()
     if (!cfg.enabled) {
       setBiliDownloadSummary(EMPTY_DOWNLOAD_SUMMARY)
       return
@@ -601,7 +680,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         platform: options.platform || 'auto',
         sourceUrl: options.sourceUrl,
         rawResponse: options.rawResponse,
+        returnRoute: options.returnRoute,
         returnTab: options.returnTab,
+        previewOnly: Boolean(options.previewOnly),
         onReparseWithParams: options.onReparseWithParams,
       })
     },
@@ -612,29 +693,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setDetailModal((prev) => (prev.open ? { ...prev, open: false } : prev))
   }, [])
 
-  const openBilibiliDownloadsTab = useCallback(() => {
+  const openBilibiliParserView = useCallback(() => {
     closeWorkDetail()
-    switchTab('downloads')
-  }, [closeWorkDetail, switchTab])
+    navigate('bili', 'parser')
+  }, [closeWorkDetail, navigate])
 
-  const prefillBilibiliDownload = useCallback(
-    (
-      prefill: Omit<BilibiliEnqueuePrefill, 'timestamp'>,
-      options: { navigate?: boolean } = { navigate: true },
-    ) => {
-      setBiliEnqueuePrefill({
-        ...prefill,
-        timestamp: Date.now(),
-      })
-      if (options.navigate !== false) {
-        openBilibiliDownloadsTab()
+  const openBilibiliActiveQueueView = useCallback(() => {
+    closeWorkDetail()
+    navigate('bili', 'active')
+  }, [closeWorkDetail, navigate])
+
+  const openBilibiliCompletedView = useCallback(() => {
+    closeWorkDetail()
+    navigate('bili', 'completed')
+  }, [closeWorkDetail, navigate])
+
+  /**
+   * Stages Bilibili link(s) or pre-parsed `seedMedia` into `bili/parser` (`链接解析与选集`).
+   * NEVER triggers a direct download or enqueues tasks automatically.
+   */
+  const stageToBiliDownloader = useCallback(
+    (handoff: BiliStagedHandoffInput) => {
+      const cleanUrls = Array.isArray(handoff.urls)
+        ? handoff.urls.map((u) => u.trim()).filter(Boolean)
+        : undefined
+      const cleanSourceUrl = handoff.sourceUrl?.trim() || undefined
+      if (
+        !handoff.seedMedia &&
+        !cleanSourceUrl &&
+        (!cleanUrls || cleanUrls.length === 0)
+      ) {
+        openBilibiliParserView()
+        return
       }
+      closeWorkDetail()
+      setBiliHandoff({
+        id: `bili_stage_${Date.now()}_${++handoffSeq}`,
+        timestamp: Date.now(),
+        seedMedia: handoff.seedMedia,
+        rawResponse: handoff.rawResponse,
+        sourceUrl: cleanSourceUrl,
+        urls: cleanUrls,
+      })
+      navigate('bili', 'parser')
     },
-    [openBilibiliDownloadsTab],
+    [closeWorkDetail, navigate, openBilibiliParserView],
   )
 
-  const clearBilibiliEnqueuePrefill = useCallback(() => {
-    setBiliEnqueuePrefill(null)
+  const clearBiliHandoff = useCallback(() => {
+    setBiliHandoff(null)
   }, [])
 
   const enqueueBilibiliDownload = useCallback(
@@ -642,10 +749,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       payload: CreateBilibiliDownloadPayload,
       options: EnqueueBilibiliOptions = {},
     ) => {
-      const navigateToTab = options.navigateToTab === true
+      const shouldNavigate = options.navigateToActiveQueue === true
       if (biliConfigLoaded && !biliDownloadConfig.enabled) {
         const msg =
-          '服务端已禁用 B 站本地落盘高速下载（BILIBILI_DOWNLOAD_DIR=off），请使用流式直下'
+          '服务端已禁用 B 站本地落盘高速下载（BILIBILI_DOWNLOAD_DIR=off），可在单作品解析中在线预览'
         showToast(msg, 'error')
         return { ok: false, msg, tasks: [] }
       }
@@ -657,22 +764,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return outcome
         }
 
-        const toastOpts: ShowToastOptions | undefined = !navigateToTab
+        const toastOpts: ShowToastOptions | undefined = !shouldNavigate
           ? {
-              actionLabel: '查看下载队列 →',
-              onAction: () => openBilibiliDownloadsTab(),
+              actionLabel: '查看正在下载 →',
+              onAction: () => openBilibiliActiveQueueView(),
             }
           : undefined
 
         if (outcome.partial) {
           showToast(
-            `已加入 ${outcome.tasks.length} 个高速下载任务，后续批次失败：${outcome.msg}`,
+            `已加入 ${outcome.tasks.length} 个下载任务，后续批次失败：${outcome.msg}`,
             'error',
             toastOpts,
           )
         } else {
           showToast(
-            `已加入 ${outcome.tasks.length || 1} 个高速下载任务`,
+            `已将 ${outcome.tasks.length || 1} 个选集加入高速下载队列`,
             'success',
             toastOpts,
           )
@@ -680,8 +787,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
         await refreshBilibiliDownloadSummary()
 
-        if (navigateToTab) {
-          openBilibiliDownloadsTab()
+        if (shouldNavigate) {
+          openBilibiliActiveQueueView()
         }
         return outcome
       } catch (err) {
@@ -694,7 +801,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       biliConfigLoaded,
       biliDownloadConfig.enabled,
-      openBilibiliDownloadsTab,
+      openBilibiliActiveQueueView,
       refreshBilibiliDownloadSummary,
     ],
   )
@@ -707,9 +814,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setDouyinHomePrefill(rawInput.trim())
       }
       closeWorkDetail()
-      switchTab('douyinhome')
+      navigate('parse', 'author')
     },
-    [closeWorkDetail, switchTab],
+    [closeWorkDetail, navigate],
   )
 
   const clearDouyinHomePrefill = useCallback(() => {
@@ -773,21 +880,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setLightbox((prev) => ({ ...prev, liveOn: !prev.liveOn }))
   }, [])
 
-  // Credential modal handlers
-  const openCredentialsModal = useCallback(() => {
+  // 401 API Key modal prompt vs inline `settings/credentials` sub-workspace
+  const openApiKeyPrompt = useCallback(() => {
     setCredentials(loadCredentials())
-    setCredentialsModalOpen(true)
+    setApiKeyPromptOpen(true)
   }, [])
 
-  const closeCredentialsModal = useCallback(() => {
-    setCredentialsModalOpen(false)
+  const closeApiKeyPrompt = useCallback(() => {
+    setApiKeyPromptOpen(false)
   }, [])
+
+  const openCredentialsSettings = useCallback(() => {
+    closeWorkDetail()
+    navigate('settings', 'credentials')
+  }, [closeWorkDetail, navigate])
 
   const updateCredentials = useCallback(
     async (next: Partial<SessionCredentials>) => {
       const saved = saveCredentials(next)
       setCredentials(saved)
-      setCredentialsModalOpen(false)
+      setApiKeyPromptOpen(false)
       setAuthRequired(false)
       showToast('访问密钥与请求凭证已在当前会话生效', 'success')
       await Promise.all([
@@ -811,28 +923,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const bootstrappedRef = useRef(false)
 
-  // Initial server bootstrap probe
+  // Initial server bootstrap probe (`BilibiliWorkspace` handles initial Bilibili config + queue fetch on mount)
   useEffect(() => {
     if (bootstrappedRef.current) return
     bootstrappedRef.current = true
     queueMicrotask(() => {
       void refreshServerMetadata()
       void refreshAllAuthSessions()
-      void refreshBilibiliDownloadSummary()
     })
-  }, [
-    refreshAllAuthSessions,
-    refreshBilibiliDownloadSummary,
-    refreshServerMetadata,
-  ])
+  }, [refreshAllAuthSessions, refreshServerMetadata])
 
-  // Refresh auth sessions automatically when switching to `auth` tab
+  // Refresh auth sessions automatically when opening `settings/sessions`
   useEffect(() => {
-    if (activeTab !== 'auth') return
+    if (route.view !== 'settings' || route.sub !== 'sessions') return
     queueMicrotask(() => {
       void refreshAllAuthSessions()
     })
-  }, [activeTab, refreshAllAuthSessions])
+  }, [route.sub, route.view, refreshAllAuthSessions])
 
   useEffect(() => {
     return () => {
@@ -842,18 +949,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  const hasCreds = useMemo(
-    () => hasConfiguredCredentials(credentials),
-    [credentials],
-  )
-
-  const anyAuthLoggedIn = useMemo(
-    () => Object.values(authSessions).some((s) => Boolean(s?.logged_in)),
-    [authSessions],
-  )
-
-  const douyinLoggedIn = Boolean(authSessions.douyin?.logged_in)
-
   const biliDownloadEnabled = biliConfigLoaded
     ? Boolean(biliDownloadConfig.enabled)
     : true
@@ -862,6 +957,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
     ? (Number(biliDownloadSummary.queued) || 0) +
       (Number(biliDownloadSummary.active) || 0)
     : 0
+  const pausedDownloadsCount = biliDownloadEnabled
+    ? Number(biliDownloadSummary.paused) || 0
+    : 0
+  const failedDownloadsCount = biliDownloadEnabled
+    ? Number(biliDownloadSummary.failed) || 0
+    : 0
+  const completedDownloadsCount = biliDownloadEnabled
+    ? Number(biliDownloadSummary.completed) || 0
+    : 0
+  const unfinishedDownloadsCount =
+    activeDownloadsCount + pausedDownloadsCount + failedDownloadsCount
+
+  const hasCreds = useMemo(
+    () => hasConfiguredCredentials(credentials),
+    [credentials],
+  )
+
+  const douyinLoggedIn = Boolean(authSessions.douyin?.logged_in)
+  const bilibiliLoggedIn = Boolean(authSessions.bilibili?.logged_in)
+  const xiaohongshuLoggedIn = Boolean(authSessions.xiaohongshu?.logged_in)
+
+  const loggedInCount = useMemo(
+    () =>
+      [douyinLoggedIn, bilibiliLoggedIn, xiaohongshuLoggedIn].filter(Boolean)
+        .length,
+    [bilibiliLoggedIn, douyinLoggedIn, xiaohongshuLoggedIn],
+  )
+  const anyAuthLoggedIn = loggedInCount > 0
 
   const value = useMemo<AppContextValue>(
     () => ({
@@ -869,15 +992,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setTheme,
       toggleTheme,
 
-      activeTab,
-      setActiveTab: switchTab,
-      switchTab,
+      route,
+      navigate,
+      navigateRoute,
 
       credentials,
       hasCredentials: hasCreds,
-      credentialsModalOpen,
-      openCredentialsModal,
-      closeCredentialsModal,
+      apiKeyPromptOpen,
+      openApiKeyPrompt,
+      closeApiKeyPrompt,
+      openCredentialsSettings,
       updateCredentials,
       resetCredentials,
       authRequired,
@@ -891,6 +1015,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       authSessions,
       anyAuthLoggedIn,
       douyinLoggedIn,
+      bilibiliLoggedIn,
+      xiaohongshuLoggedIn,
+      loggedInCount,
       authHighlightPlatform,
       authAutoStartPlatform,
       authPendingReturn,
@@ -901,19 +1028,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
       consumeAuthPendingReturn,
       clearAuthAutoStart,
 
+      biliHandoff,
+      stageToBiliDownloader,
+      stageBilibiliToDownloader: stageToBiliDownloader,
+      clearBiliHandoff,
+
       biliDownloadConfig,
       biliDownloadEnabled,
       biliConfigLoaded,
       biliConfigError,
       biliDownloadSummary,
       activeDownloadsCount,
+      unfinishedDownloadsCount,
+      completedDownloadsCount,
+      pausedDownloadsCount,
+      failedDownloadsCount,
       setBiliDownloadSummary,
       refreshBilibiliDownloadConfig,
       refreshBilibiliDownloadSummary,
-      biliEnqueuePrefill,
-      prefillBilibiliDownload,
-      clearBilibiliEnqueuePrefill,
-      openBilibiliDownloadsTab,
+      openBilibiliParserView,
+      openBilibiliActiveQueueView,
+      openBilibiliCompletedView,
       enqueueBilibiliDownload,
 
       douyinHomePrefill,
@@ -940,13 +1075,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       theme,
       setTheme,
       toggleTheme,
-      activeTab,
-      switchTab,
+      route,
+      navigate,
+      navigateRoute,
       credentials,
       hasCreds,
-      credentialsModalOpen,
-      openCredentialsModal,
-      closeCredentialsModal,
+      apiKeyPromptOpen,
+      openApiKeyPrompt,
+      closeApiKeyPrompt,
+      openCredentialsSettings,
       updateCredentials,
       resetCredentials,
       authRequired,
@@ -957,6 +1094,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       authSessions,
       anyAuthLoggedIn,
       douyinLoggedIn,
+      bilibiliLoggedIn,
+      xiaohongshuLoggedIn,
+      loggedInCount,
       authHighlightPlatform,
       authAutoStartPlatform,
       authPendingReturn,
@@ -966,18 +1106,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
       openAuthForPlatform,
       consumeAuthPendingReturn,
       clearAuthAutoStart,
+      biliHandoff,
+      stageToBiliDownloader,
+      clearBiliHandoff,
       biliDownloadConfig,
       biliDownloadEnabled,
       biliConfigLoaded,
       biliConfigError,
       biliDownloadSummary,
       activeDownloadsCount,
+      unfinishedDownloadsCount,
+      completedDownloadsCount,
+      pausedDownloadsCount,
+      failedDownloadsCount,
       refreshBilibiliDownloadConfig,
       refreshBilibiliDownloadSummary,
-      biliEnqueuePrefill,
-      prefillBilibiliDownload,
-      clearBilibiliEnqueuePrefill,
-      openBilibiliDownloadsTab,
+      openBilibiliParserView,
+      openBilibiliActiveQueueView,
+      openBilibiliCompletedView,
       enqueueBilibiliDownload,
       douyinHomePrefill,
       navigateToDouyinHome,

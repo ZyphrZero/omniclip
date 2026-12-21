@@ -396,9 +396,9 @@ func TestDownloadStoreJailAndUniqueNames(t *testing.T) {
 	}
 }
 
-// --- 4. FFmpeg Bili23 Command Matrix & Watchdog Subprocess Tests ---
+// --- 4. FFmpeg Command Matrix & Watchdog Subprocess Tests ---
 
-func TestBuildFFmpegArgsBili23Matrix(t *testing.T) {
+func TestBuildFFmpegArgsMatrix(t *testing.T) {
 	// 1. MP4 H.264 + FLAC -> includes -strict unofficial & +faststart & -c:v:0 copy & -c:a copy.
 	args1, err := BuildFFmpegArgs(FFmpegMuxSpec{
 		Mode:           DownloadModeVideoAudio,

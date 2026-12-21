@@ -98,7 +98,7 @@ func parseFFmpegVersionLine(raw string) string {
 	return line
 }
 
-// BuildFFmpegArgs constructs Bili23-compatible FFmpeg CLI arguments for DASH muxing,
+// BuildFFmpegArgs constructs FFmpeg CLI arguments for DASH muxing,
 // audio extraction/transcoding, multi-FLV/MP4 concat, chapter injection, and cover embedding.
 func BuildFFmpegArgs(spec FFmpegMuxSpec) ([]string, error) {
 	if strings.TrimSpace(spec.OutputPath) == "" {
@@ -394,7 +394,7 @@ func BuildFFmpegArgs(spec FFmpegMuxSpec) ([]string, error) {
 	}
 
 	if container == DownloadContainerMP4 {
-		// Bili23 rule: `-strict unofficial` enables muxing FLAC / Dolby E-AC-3 tracks into MP4.
+		// `-strict unofficial` enables muxing FLAC / Dolby E-AC-3 tracks into MP4.
 		if audioFmt != DownloadAudioFormatMP3 && (trackAudioFmt == "flac" || trackAudioFmt == "ec3" || trackAudioFmt == "eac3") {
 			args = append(args, "-strict", "unofficial")
 		}

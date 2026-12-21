@@ -597,20 +597,23 @@ func TestQualityDiscoverySupplementDRMDolbyAndCodecIDs(t *testing.T) {
 	if !rm.IsVIPRequired {
 		t.Fatal("expected IsVIPRequired=true because 8K (127) is advertised but not unlocked")
 	}
-	found127Locked, found122, found100 := false, false, false
+	found127Locked, found122, found100, found80Login := false, false, false, false
 	for _, q := range rm.AvailableQualities {
-		if q.ID == 127 && q.Label == "8K" && !q.Unlocked {
+		if q.ID == 127 && q.Label == "8K" && !q.Unlocked && q.NeedVIP && !q.NeedLogin {
 			found127Locked = true
 		}
-		if q.ID == 122 && q.Label == "4K SDR" && q.Unlocked {
+		if q.ID == 122 && q.Label == "4K SDR" && q.Unlocked && q.NeedVIP && !q.NeedLogin {
 			found122 = true
 		}
-		if q.ID == 100 && q.Label == "AI" && q.Unlocked {
+		if q.ID == 100 && q.Label == "AI" && q.Unlocked && q.NeedVIP && !q.NeedLogin {
 			found100 = true
 		}
+		if q.ID == 80 && q.Label == "1080p" && q.Unlocked && !q.NeedVIP && q.NeedLogin {
+			found80Login = true
+		}
 	}
-	if !found127Locked || !found122 || !found100 {
-		t.Fatalf("expected 127 (8K locked), 122 (4K SDR unlocked) and 100 (AI eligible <= highestID) in AvailableQualities: %+v", rm.AvailableQualities)
+	if !found127Locked || !found122 || !found100 || !found80Login {
+		t.Fatalf("expected 127 (8K locked+VIP), 122 (4K SDR unlocked+VIP), 100 (AI unlocked+VIP), and 80 (1080p unlocked+login) in AvailableQualities: %+v", rm.AvailableQualities)
 	}
 
 	// 2. DRM streams must be rejected cleanly with CodeBadRequest.

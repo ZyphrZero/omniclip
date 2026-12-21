@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	// DefaultFilenameTemplate is the Bili23-style default filename template with an optional multi-P segment.
+	// DefaultFilenameTemplate is the default filename template with an optional multi-P segment.
 	DefaultFilenameTemplate = "{title}<_P{page}_{part}>_{bvid}_{quality}"
 
 	// FallbackFilename is returned when a rendered filename sanitizes to empty.
@@ -68,7 +68,7 @@ type templateNode struct {
 	children []templateNode
 }
 
-// RenderFilename renders tmpl against vars using Bili23-style `{var}` placeholders and
+// RenderFilename renders tmpl against vars using `{var}` placeholders and
 // `<...>` optional segments, then strictly sanitizes every substituted field and the final name.
 //
 // Inside `<...>`, if every `{var}` resolves to blank (empty, `"0"`, or single-part `{page}` /

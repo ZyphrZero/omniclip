@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowRight,
   ArrowUpRight,
   ChevronDown,
   ClipboardPaste,
@@ -12,14 +13,15 @@ import {
   MessageSquare,
   Music2,
   Play,
-  QrCode,
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
+  Tv2,
 } from 'lucide-react'
 
+import { QRPlatformLogo } from '@/components/icons/qr-platform-logos'
 import { Alert } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -65,6 +67,7 @@ import type {
   RegisteredPlatformInfo,
   SessionHistoryEntry,
   SingleRoutePlatform,
+  StudioRoute,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -79,6 +82,7 @@ import {
 } from './types'
 
 const MAX_SESSION_HISTORY = 12
+const SINGLE_PARSE_ROUTE: StudioRoute = { view: 'parse', sub: 'single' }
 
 interface ActiveSingleResult {
   media: MediaData
@@ -92,12 +96,14 @@ function RenderedMediaStage({
   media,
   platformHint,
   rawResponse,
+  sourceUrl,
   onReparseEpisode,
 }: {
   renderMediaCard: SingleParsePanelProps['renderMediaCard']
   media: MediaData
   platformHint: string
   rawResponse: unknown
+  sourceUrl: string
   onReparseEpisode: (
     targetUrl: string,
     options?: {
@@ -114,6 +120,7 @@ function RenderedMediaStage({
         media,
         platformHint,
         rawResponse,
+        sourceUrl,
         onReparseEpisode,
       })}
     </>
@@ -155,11 +162,13 @@ const FEATURE_TILES = [
 
 export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
   const {
-    activeTab,
+    route,
     registeredPlatforms,
     setAuthRequired,
-    openCredentialsModal,
+    openApiKeyPrompt,
+    openCredentialsSettings,
     openAuthForPlatform,
+    stageToBiliDownloader,
     navigateToDouyinHome,
     showToast,
   } = useApp()
@@ -195,12 +204,13 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
   const lastTrackedInputRef = useRef('')
   const latestRetryRef = useRef<() => void>(() => {})
 
-  // Dispose active <video>/<audio> proxy streams when leaving tab or unmounting
+  // Dispose active <video>/<audio> proxy streams when leaving sub-workspace or unmounting
+  const isSingleRouteActive = route.view === 'parse' && route.sub === 'single'
   useEffect(() => {
-    if (activeTab !== 'single') {
+    if (!isSingleRouteActive) {
       disposeMediaWithin(resultStageRef.current)
     }
-  }, [activeTab])
+  }, [isSingleRouteActive])
 
   useEffect(() => {
     const stageEl = resultStageRef.current
@@ -239,6 +249,9 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
     () => hasActiveAdvancedOptions(String(effectivePlat), advOptions),
     [effectivePlat, advOptions],
   )
+
+  const isBilibiliContext =
+    selectedPlatform === 'bilibili' || detectedHint.detected === 'bilibili'
 
   const platformChipList = useMemo<RegisteredPlatformInfo[]>(() => {
     if (registeredPlatforms.length > 0) {
@@ -301,6 +314,25 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
     }
   }, [showToast])
 
+  const handleStageToBiliWorkstation = useCallback(() => {
+    const trimmed = inputText.trim()
+    if (
+      activeResult &&
+      activeResult.platform === 'bilibili' &&
+      (!trimmed || activeResult.input === trimmed)
+    ) {
+      stageToBiliDownloader({
+        seedMedia: activeResult.media,
+        rawResponse: activeResult.raw,
+        sourceUrl: activeResult.input,
+      })
+      return
+    }
+    stageToBiliDownloader({
+      urls: trimmed ? [trimmed] : undefined,
+    })
+  }, [activeResult, inputText, stageToBiliDownloader])
+
   const executeParse = useCallback(
     async (
       customInput?: string,
@@ -329,10 +361,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         if (!check.valid) {
           setAdvOpen(true)
           setOfflineOpen(true)
-          showToast(
-            `initial_state JSON 格式无效：${check.error}`,
-            'error',
-          )
+          showToast(`initial_state JSON 格式无效：${check.error}`, 'error')
           return
         }
       }
@@ -348,10 +377,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         if (!check.valid) {
           setAdvOpen(true)
           setOfflineOpen(true)
-          showToast(
-            `comments_data JSON 格式无效：${check.error}`,
-            'error',
-          )
+          showToast(`comments_data JSON 格式无效：${check.error}`, 'error')
           return
         }
       }
@@ -369,11 +395,11 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         return
       }
 
-      // Smoothly route Douyin user homepage URLs in auto mode to the Douyin Home workspace
+      // Smoothly route Douyin user homepage URLs in auto mode to Author Collection (`parse/author`)
       if (req.isDouyinHomeRedirect) {
         navigateToDouyinHome(req.rawInput)
         showToast(
-          '识别为抖音用户主页链接，已自动切换至「抖音主页」拉取作品',
+          '识别为抖音用户主页链接，已自动切换至「作者主页采集」提取作品',
           'info',
         )
         return
@@ -406,7 +432,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         if (!res.ok) {
           if (res.isServerApiKeyUnauthorized) {
             setAuthRequired(true)
-            openCredentialsModal()
+            openApiKeyPrompt()
           }
           setErrorState({
             code: res.code,
@@ -426,7 +452,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
 
         if (Array.isArray(res.data)) {
           setCollectionNotice(
-            `解析成功，共返回 ${res.data.length} 条集合记录。建议在「抖音主页」工作台进行游标分页浏览与批量下载。`,
+            `解析成功，共返回 ${res.data.length} 条集合记录。建议在「作者主页采集」工作区进行游标分页浏览与批量保存。`,
           )
           return
         }
@@ -479,7 +505,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
       showToast,
       navigateToDouyinHome,
       setAuthRequired,
-      openCredentialsModal,
+      openApiKeyPrompt,
       pushSessionHistory,
     ],
   )
@@ -586,9 +612,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         }
       }
 
-      const maybeLevel = (
-        options as { level?: string } | undefined
-      )?.level
+      const maybeLevel = (options as { level?: string } | undefined)?.level
       if (maybeLevel !== undefined) {
         nextOpts.level = maybeLevel
         if (maybeLevel) {
@@ -609,22 +633,25 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
     <section
       id="panel-single"
       aria-label="单作品解析"
-      className="flex flex-col gap-5"
+      className="flex flex-col gap-4"
     >
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <span className="mb-2 inline-flex items-center gap-1.5 text-xs font-bold tracking-wider text-[var(--accent-text)]">
-            <Sparkles className="size-3.5" />
-            <span>解析工作台</span>
+      {/* Compact Two-Tier Workspace Summary Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2 text-xs text-[var(--text-secondary)]">
+          <Sparkles className="size-3.5 shrink-0 text-[var(--accent-text)]" />
+          <span className="truncate">
+            粘贴分享口令、短链、网页链接或作品 ID，即时在线预览无水印原画、图集、实况、歌词与 JSON 3.0 元数据
           </span>
-          <h1 className="text-2xl font-extrabold tracking-tight text-[var(--text-primary)] sm:text-[1.62rem]">
-            单作品智能去水印解析
-          </h1>
-          <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[var(--text-secondary)]">
-            粘贴任意受支持平台的分享口令、短链、网页链接或作品 ID，获取无水印视频、原图、实况、音乐与评论区媒体。
-          </p>
         </div>
-      </header>
+        <div className="flex items-center gap-1.5">
+          <Badge variant="neutral" className="text-[0.68rem]">
+            13 平台无状态直解
+          </Badge>
+          <Badge variant="accent" className="text-[0.68rem]">
+            JSON 3.0
+          </Badge>
+        </div>
+      </div>
 
       <Card className="gap-0 p-5 sm:px-5.5 sm:py-5">
         {/* Route Selector & Real-Time Platform Detection Pill */}
@@ -677,7 +704,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                   size="xs"
                   onClick={() => navigateToDouyinHome(inputText.trim())}
                 >
-                  <span>前往抖音主页提取</span>
+                  <span>前往作者主页采集</span>
                   <ArrowUpRight className="size-3.5" />
                 </Button>
               )}
@@ -700,7 +727,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                   size="xs"
                   onClick={() => navigateToDouyinHome(inputText.trim())}
                 >
-                  <span>切换至抖音主页</span>
+                  <span>切换至作者主页采集</span>
                   <ArrowUpRight className="size-3.5" />
                 </Button>
               )}
@@ -716,6 +743,27 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
           </Alert>
         )}
 
+        {/* Contextual Bilibili Parse-First Workstation Tip Bar */}
+        {isBilibiliContext && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border border-[#fb7299]/35 bg-[#fb7299]/8 px-3.5 py-2.5 text-xs">
+            <div className="flex min-w-0 flex-1 items-center gap-2 text-[var(--text-primary)]">
+              <Tv2 className="size-4 shrink-0 text-[#fb7299]" />
+              <span>
+                当前工作区支持 B 站在线流预览与 JSON 3.0 解析；如需多 P / 番剧 / 收藏夹 / UP 空间选集表、画质编码选择与弹幕字幕落盘下载，请进入下载工作站。
+              </span>
+            </div>
+            <Button
+              type="button"
+              variant="bili"
+              size="xs"
+              onClick={handleStageToBiliWorkstation}
+            >
+              <span>前往 B 站下载工作站选集配置</span>
+              <ArrowRight className="size-3.5" />
+            </Button>
+          </div>
+        )}
+
         {/* Share Textarea & Collapsible Advanced Options */}
         <Collapsible open={advOpen} onOpenChange={setAdvOpen}>
           <div className="flex flex-col gap-3">
@@ -724,7 +772,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
               id="singleInput"
               rows={4}
               spellCheck={false}
-              className="min-h-[112px] resize-y text-[0.93rem] leading-relaxed"
+              className="min-h-[108px] resize-y text-[0.93rem] leading-relaxed"
               placeholder={
                 '在此粘贴分享文案或链接，例如：\n• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链\n• B站视频 / 番剧(ep/ss/md) / 课堂 / UP空间 / 收藏夹 / 合集 / BV·av 号 (支持 b23.tv / bili2233.cn / bili.im)\n• 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID'
               }
@@ -888,7 +936,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                   <button
                     key={name}
                     type="button"
-                    title="点击切换到抖音主页批量提取工作台"
+                    title="点击切换到「媒体解析中心 · 作者主页采集」批量提取作品"
                     onClick={() =>
                       navigateToDouyinHome(
                         detectedHint.detected === 'douyinhome'
@@ -898,7 +946,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                     }
                     className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs text-[var(--text-secondary)] transition-all hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
                   >
-                    <span>{plat.label || '抖音主页'}</span>
+                    <span>作者主页采集</span>
                     <ArrowUpRight className="size-3" />
                   </button>
                 )
@@ -992,9 +1040,19 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
 
             <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
               {errorState.code === 401 ? (
-                <>
-                  {!errorState.isServerApiKeyUnauthorized &&
-                    isQRAuthPlatform(errorState.platform) && (
+                errorState.isServerApiKeyUnauthorized ? (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    onClick={openApiKeyPrompt}
+                  >
+                    <KeyRound className="size-4" />
+                    <span>输入服务端 API Key</span>
+                  </Button>
+                ) : (
+                  <>
+                    {isQRAuthPlatform(errorState.platform) && (
                       <Button
                         type="button"
                         variant="primary"
@@ -1002,33 +1060,37 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                         onClick={() =>
                           openAuthForPlatform(errorState.platform, {
                             autoStartQR: true,
-                            returnTab: 'single',
+                            returnRoute: SINGLE_PARSE_ROUTE,
                             onLoginSuccess: () => latestRetryRef.current(),
                           })
                         }
                       >
-                        <QrCode className="size-4" />
+                        <QRPlatformLogo
+                          platform={errorState.platform}
+                          size="xs"
+                          className="size-4 rounded-[4.5px]"
+                        />
                         <span>
                           前往{getPlatformLabel(errorState.platform)}扫码登录
                         </span>
                       </Button>
                     )}
 
-                  <Button
-                    type="button"
-                    variant={
-                      !errorState.isServerApiKeyUnauthorized &&
-                      isQRAuthPlatform(errorState.platform)
-                        ? 'secondary'
-                        : 'primary'
-                    }
-                    size="sm"
-                    onClick={openCredentialsModal}
-                  >
-                    <KeyRound className="size-4" />
-                    <span>配置 API Key 或平台登录凭证</span>
-                  </Button>
-                </>
+                    <Button
+                      type="button"
+                      variant={
+                        isQRAuthPlatform(errorState.platform)
+                          ? 'secondary'
+                          : 'primary'
+                      }
+                      size="sm"
+                      onClick={openCredentialsSettings}
+                    >
+                      <KeyRound className="size-4" />
+                      <span>配置访问密钥或平台 Cookie</span>
+                    </Button>
+                  </>
+                )
               ) : (
                 <Button
                   type="button"
@@ -1055,7 +1117,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
               size="sm"
               onClick={() => navigateToDouyinHome(inputText.trim())}
             >
-              <span>前往抖音主页工作台</span>
+              <span>前往作者主页采集</span>
               <ArrowUpRight className="size-4" />
             </Button>
           </Card>
@@ -1067,6 +1129,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
             media={activeResult.media}
             platformHint={String(activeResult.platform)}
             rawResponse={activeResult.raw}
+            sourceUrl={activeResult.input}
             onReparseEpisode={handleReparseEpisode}
           />
         )}
@@ -1074,15 +1137,15 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
 
       {/* 5-Tile Feature Empty State */}
       {showEmptyState && (
-        <div className="rounded-[20px] border border-dashed border-[var(--border-strong)] px-6 py-8 text-center">
-          <p className="text-base font-bold text-[var(--text-primary)]">
+        <div className="rounded-[20px] border border-dashed border-[var(--border-strong)] px-6 py-7 text-center">
+          <p className="text-sm font-bold text-[var(--text-primary)] sm:text-base">
             解析结果将展示在这里
           </p>
           <p className="mt-1 text-xs text-[var(--text-muted)]">
             一次解析即可获得以下全部可用内容
           </p>
 
-          <div className="mt-4.5 grid grid-cols-1 gap-2.5 text-left sm:grid-cols-2 lg:grid-cols-5">
+          <div className="mt-4 grid grid-cols-1 gap-2.5 text-left sm:grid-cols-2 lg:grid-cols-5">
             {FEATURE_TILES.map((tile) => {
               const Icon = tile.icon
               return (

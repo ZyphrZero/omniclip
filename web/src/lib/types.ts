@@ -1,5 +1,6 @@
-// Unified Video Parsing JSON Format 3.0 contracts, platform types, advanced options,
-// Bilibili high-speed download DTOs, and QR authentication session types.
+// Unified Video Parsing JSON Format 3.0 contracts, 3-Domain / 9-Sub-Workspace Studio routing types,
+// staged handoff & filename template types, Bilibili high-speed download DTOs,
+// and Web QR authentication session types.
 
 export type PlatformId =
   | 'douyin'
@@ -20,11 +21,44 @@ export type SingleRoutePlatform = 'auto' | Exclude<PlatformId, 'douyinhome'>
 
 export type QRAuthPlatform = 'douyin' | 'xiaohongshu' | 'bilibili'
 
-export type StudioTab = 'single' | 'batch' | 'downloads' | 'douyinhome' | 'auth'
+// ==================== Two-Tier 3-Domain / 9-Sub-Workspace Routing ====================
+
+export type WorkspaceView = 'parse' | 'bili' | 'settings'
+
+export type ParseSubView = 'single' | 'batch' | 'author'
+
+export type BiliSubView = 'parser' | 'active' | 'completed' | 'defaults'
+
+export type SettingsSubView = 'sessions' | 'credentials'
+
+export type WorkspaceSubView = ParseSubView | BiliSubView | SettingsSubView
+
+export interface WorkspaceSubViewMap {
+  parse: ParseSubView
+  bili: BiliSubView
+  settings: SettingsSubView
+}
+
+export type StudioRoute =
+  | { view: 'parse'; sub: ParseSubView }
+  | { view: 'bili'; sub: BiliSubView }
+  | { view: 'settings'; sub: SettingsSubView }
+
+/** Legacy flat tab union retained as a compatibility alias during feature migration. */
+export type StudioTab =
+  | 'single'
+  | 'batch'
+  | 'downloads'
+  | 'douyinhome'
+  | 'auth'
 
 export type ThemeMode = 'dark' | 'light'
 
-export type ServerHealthStatus = 'connecting' | 'online' | 'auth_required' | 'offline'
+export type ServerHealthStatus =
+  | 'connecting'
+  | 'online'
+  | 'auth_required'
+  | 'offline'
 
 // ==================== Unified JSON Format 3.0 Envelope ====================
 
@@ -146,7 +180,7 @@ export interface CommentStatus {
   error_reason?: string
 }
 
-// ==================== Bilibili Extra & Episode Types ====================
+// ==================== Bilibili Extra, Streams & Unified Episode Types ====================
 
 export type BilibiliContentType =
   | 'ugc'
@@ -170,6 +204,8 @@ export interface BilibiliDashVideoStream {
   height?: number
   frame_rate?: string
   codec?: string
+  codecs?: string
+  codecid?: number
   format?: string
   size?: number
   size_label?: string
@@ -181,15 +217,23 @@ export interface BilibiliDashAudioStream {
   url: string
   bandwidth?: number
   codec?: string
+  codecs?: string
   format?: string
 }
 
+/**
+ * Matches Go `AvailableQuality` (`{ id, label, desc, codecs, unlocked }`) returned in
+ * `POST /api/v1/parse/bilibili` `data.extra.available_qualities`, with optional `qn` alias.
+ */
 export interface BilibiliAvailableQuality {
-  qn: number
+  id: number
+  qn?: number
   label: string
+  desc?: string
+  codecs?: string[]
+  unlocked: boolean
   need_login?: boolean
   need_vip?: boolean
-  unlocked?: boolean
 }
 
 export interface BilibiliPageItem {
@@ -202,6 +246,31 @@ export interface BilibiliPageItem {
   duration_format?: string
 }
 
+/**
+ * Matches Go `UnifiedEpisode` returned in `data.extra.episodes` across all 7 Bilibili content types
+ * (`ugc`, `bangumi`, `cheese`, `favlist`, `season`, `series`, `space`).
+ */
+export interface UnifiedBilibiliEpisode {
+  index: number
+  content_type?: BilibiliContentType
+  section?: string
+  title: string
+  part?: string
+  bvid?: string
+  aid?: string | number
+  cid?: string | number
+  ep_id?: string | number
+  season_id?: string | number
+  page?: number
+  duration?: number
+  duration_format?: string
+  cover?: string
+  url: string
+  badge?: string
+  author?: string
+  pub_time?: string
+}
+
 export interface BilibiliEpisodeItem {
   index?: number
   content_type?: BilibiliContentType
@@ -212,6 +281,7 @@ export interface BilibiliEpisodeItem {
   aid?: number | string
   cid?: number | string
   ep_id?: number | string
+  season_id?: number | string
   page?: number
   duration?: number
   duration_format?: string
@@ -219,6 +289,7 @@ export interface BilibiliEpisodeItem {
   url?: string
   badge?: string
   author?: string
+  pub_time?: string
 }
 
 export interface NormalizedBilibiliEpisode {
@@ -231,12 +302,15 @@ export interface NormalizedBilibiliEpisode {
   aid: number | string
   cid: number | string
   epId: number | string
+  seasonId?: number | string
   page: number
+  duration?: number
   durationFormat: string
   cover: string
   url: string
   badge: string
   author: string
+  pubTime?: string
 }
 
 export interface BilibiliCollectionInfo {
@@ -244,6 +318,9 @@ export interface BilibiliCollectionInfo {
   id?: number | string
   mid?: number | string
   title?: string
+  cover?: string
+  author?: string
+  author_id?: number | string
   total?: number
   page?: number
   page_size?: number
@@ -268,6 +345,7 @@ export interface MediaExtra {
   media_items?: CommentMediaItem[]
 
   // NetEase Cloud Music extensions
+  song_id?: string
   album?: string
   br?: number
   encode_type?: string
@@ -277,21 +355,23 @@ export interface MediaExtra {
   tlyric?: string
   is_trial?: boolean
 
-  // Bilibili extensions
+  // Bilibili extensions (IDs may serialize as strings or numbers in Go)
   content_type?: BilibiliContentType
   bvid?: string
-  aid?: number
-  cid?: number
-  ep_id?: number
-  season_id?: number
-  media_id?: number
+  aid?: number | string
+  cid?: number | string
+  ep_id?: number | string
+  season_id?: number | string
+  media_id?: number | string
   page?: number
   total_pages?: number
+  total_episodes?: number
   part?: string
   stream_mode?: 'dash' | 'mp4' | string
   is_vip_required?: boolean
   webpage_url?: string
   series_title?: string
+  available_codecs?: string[]
   dash_video?: BilibiliDashVideoStream[]
   dash_audio?: BilibiliDashAudioStream[]
   available_qualities?: BilibiliAvailableQuality[]
@@ -325,6 +405,54 @@ export interface MediaData {
   video_backup?: VideoBackupItem[]
   music: MediaMusic
   extra: MediaExtra
+}
+
+// ==================== Bilibili Staged Parse-First Handoff & Filename Templates ====================
+
+/**
+ * Payload passed to `stageToBiliDownloader(...)` when handing Bilibili items from `parse/single`
+ * or `parse/batch` into `bili/parser` (`链接解析与选集`).
+ * NEVER triggers `POST /api/v1/bilibili/downloads` automatically.
+ */
+export interface BiliStagedHandoffInput {
+  /** Pre-parsed 3.0 MediaData from `parse/single` for zero-refetch hydration into Episode Selection. */
+  seedMedia?: MediaData
+  /** Optional raw 3.0 response envelope accompanying `seedMedia`. */
+  rawResponse?: unknown
+  /** Original share text / URL / bare ID associated with `seedMedia` or single link handoff. */
+  sourceUrl?: string
+  /** Multi-link list (e.g. from `parse/batch`) to populate and parse into episode tables in `bili/parser`. */
+  urls?: string[]
+}
+
+export interface BiliStagedHandoff extends BiliStagedHandoffInput {
+  id: string
+  timestamp: number
+}
+
+export interface BiliFilenameTemplateVars {
+  title?: string
+  part?: string
+  bvid?: string
+  aid?: string | number
+  cid?: string | number
+  ep_id?: string | number
+  season_id?: string | number
+  page?: number
+  total_pages?: number
+  quality?: string
+  codec?: string
+  author?: string
+  series_title?: string
+  publish_date?: string
+  index?: number
+}
+
+export interface BiliFilenameTokenDef {
+  token: string
+  label: string
+  description: string
+  example: string
 }
 
 // ==================== Single Parse Advanced Options & Session History ====================
@@ -511,6 +639,7 @@ export interface QRCodeStatusData {
 }
 
 export interface AuthReturnContext {
+  returnRoute?: StudioRoute
   returnTab?: StudioTab
   onLoginSuccess?: () => void
 }
@@ -556,7 +685,12 @@ export type BilibiliDownloadStage =
   | 'paused'
   | 'failed'
 
-export type BilibiliDownloadFilter = 'all' | 'active' | 'paused' | 'completed' | 'failed'
+export type BilibiliDownloadFilter =
+  | 'all'
+  | 'active'
+  | 'paused'
+  | 'completed'
+  | 'failed'
 
 export interface BilibiliDownloadExtras {
   cover: boolean
@@ -690,16 +824,6 @@ export interface BilibiliDownloadDeleteData {
   files_removed: boolean
 }
 
-export interface BilibiliEnqueuePrefill {
-  urls: string[]
-  quality?: string
-  codec?: string
-  qn?: number
-  audio_id?: number
-  autoSubmit?: boolean
-  timestamp: number
-}
-
 // ==================== Credentials, Modals & Lightbox ====================
 
 export interface SessionCredentials {
@@ -721,7 +845,10 @@ export interface WorkDetailModalOptions {
   platform?: PlatformId | 'auto' | string
   sourceUrl?: string
   rawResponse?: unknown
+  returnRoute?: StudioRoute
   returnTab?: StudioTab
+  /** When `true` (e.g. from `bili/parser` episode preview), hides download/handoff actions for pure online playback. */
+  previewOnly?: boolean
   onReparseWithParams?: (params: Record<string, string>) => void
 }
 
@@ -735,7 +862,9 @@ export interface LightboxMediaItem {
   video: string
 }
 
-export type LightboxInputItem = string | { image?: string | null; video?: string | null }
+export type LightboxInputItem =
+  | string
+  | { image?: string | null; video?: string | null }
 
 export interface LightboxModalState {
   open: boolean

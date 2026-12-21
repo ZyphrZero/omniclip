@@ -256,6 +256,161 @@ export function BiliDefaultsPanel() {
       aria-label="默认偏好与引擎诊断"
       className="flex flex-col gap-4.5"
     >
+      {/* Read-Only Download Engine Diagnostics Card (`/api/v1/bilibili/downloads/config`) */}
+      <Card className="flex flex-col gap-4 p-5.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.75">
+            <span className="grid size-10 shrink-0 place-items-center rounded-[12px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
+              <Cpu className="size-4.5" />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="m-0 text-[1rem] leading-snug font-bold">
+                  服务端 B 站下载引擎能力诊断
+                </h2>
+                <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.7rem] text-[var(--text-muted)]">
+                  GET /api/v1/bilibili/downloads/config
+                </code>
+              </div>
+              <p className="mt-0.5 mb-0 text-xs text-[var(--text-muted)]">
+                只读探针：实时反映后端环境变量与宿主环境混流器能力
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Badge
+              variant={
+                !biliConfigLoaded
+                  ? 'neutral'
+                  : !biliDownloadEnabled
+                    ? 'warn'
+                    : biliDownloadConfig.ffmpeg_available
+                      ? 'success'
+                      : 'accent'
+              }
+            >
+              {!biliConfigLoaded ? (
+                <span>探测中...</span>
+              ) : !biliDownloadEnabled ? (
+                <>
+                  <AlertTriangle className="size-3" />
+                  <span>落盘引擎已关闭</span>
+                </>
+              ) : biliDownloadConfig.ffmpeg_available ? (
+                <>
+                  <CheckCircle2 className="size-3" />
+                  <span>FFmpeg 完整混流就绪</span>
+                </>
+              ) : (
+                <>
+                  <Cpu className="size-3" />
+                  <span>纯 Go fMP4 零依赖模式</span>
+                </>
+              )}
+            </Badge>
+
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void handleRefreshEngine()}
+              disabled={refreshingEngine}
+            >
+              <RefreshCw
+                className={cn('size-3.75', refreshingEngine && 'animate-spin')}
+              />
+              <span>刷新诊断</span>
+            </Button>
+          </div>
+        </div>
+
+        {biliConfigError && (
+          <Alert variant="warning">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="size-4 shrink-0 text-[var(--warning)]" />
+              <div>
+                <AlertTitle>下载引擎配置探测异常</AlertTitle>
+                <AlertDescription>{biliConfigError}</AlertDescription>
+              </div>
+            </div>
+          </Alert>
+        )}
+
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
+            <span className="text-[0.7rem] text-[var(--text-muted)]">
+              落盘引擎 (enabled)
+            </span>
+            <strong
+              className={cn(
+                'text-[0.86rem] font-bold',
+                biliDownloadConfig.enabled
+                  ? 'text-[var(--success)]'
+                  : 'text-[var(--warning)]',
+              )}
+            >
+              {biliDownloadConfig.enabled ? '已启用' : '已禁用 (off)'}
+            </strong>
+          </div>
+
+          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
+            <span className="text-[0.7rem] text-[var(--text-muted)]">
+              FFmpeg 状态与版本
+            </span>
+            <strong
+              title={
+                biliDownloadConfig.ffmpeg_version ||
+                (biliDownloadConfig.ffmpeg_available ? '已安装' : '未检测到')
+              }
+              className="truncate text-[0.86rem] font-bold text-[var(--text-primary)]"
+            >
+              {biliDownloadConfig.ffmpeg_available
+                ? biliDownloadConfig.ffmpeg_version || '可用 (已检测)'
+                : '未安装 (降级 fMP4)'}
+            </strong>
+          </div>
+
+          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
+            <span className="text-[0.7rem] text-[var(--text-muted)]">
+              混流模式 (mux_mode)
+            </span>
+            <strong className="font-mono text-[0.86rem] font-bold uppercase text-[var(--text-primary)]">
+              {biliDownloadConfig.mux_mode || 'fmp4'}
+            </strong>
+          </div>
+
+          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
+            <span className="text-[0.7rem] text-[var(--text-muted)]">
+              队列 / 混流并发上限
+            </span>
+            <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
+              {biliDownloadConfig.max_concurrency} 下载 /{' '}
+              {biliDownloadConfig.merge_concurrency} 混流
+            </strong>
+          </div>
+
+          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
+            <span className="text-[0.7rem] text-[var(--text-muted)]">
+              单任务线程 (默认 / 上限)
+            </span>
+            <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
+              {biliDownloadConfig.default_threads} /{' '}
+              {biliDownloadConfig.max_threads} 线程
+            </strong>
+          </div>
+
+          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
+            <span className="text-[0.7rem] text-[var(--text-muted)]">
+              分片块大小 (chunk_size)
+            </span>
+            <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
+              {biliDownloadConfig.chunk_size_mb} MiB
+            </strong>
+          </div>
+        </div>
+      </Card>
+
       {/* Compact Workspace Intro & Quick Actions Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.25">
         <div className="flex min-w-0 flex-1 basis-[380px] flex-col gap-1.5">
@@ -957,161 +1112,6 @@ export function BiliDefaultsPanel() {
           </Card>
         </div>
       </div>
-
-      {/* Read-Only Download Engine Diagnostics Card (`/api/v1/bilibili/downloads/config`) */}
-      <Card className="flex flex-col gap-4 p-5.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.75">
-            <span className="grid size-10 shrink-0 place-items-center rounded-[12px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
-              <Cpu className="size-4.5" />
-            </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="m-0 text-[1rem] leading-snug font-bold">
-                  服务端 B 站下载引擎能力诊断
-                </h2>
-                <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.7rem] text-[var(--text-muted)]">
-                  GET /api/v1/bilibili/downloads/config
-                </code>
-              </div>
-              <p className="mt-0.5 mb-0 text-xs text-[var(--text-muted)]">
-                只读探针：实时反映后端环境变量与宿主环境混流器能力
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Badge
-              variant={
-                !biliConfigLoaded
-                  ? 'neutral'
-                  : !biliDownloadEnabled
-                    ? 'warn'
-                    : biliDownloadConfig.ffmpeg_available
-                      ? 'success'
-                      : 'accent'
-              }
-            >
-              {!biliConfigLoaded ? (
-                <span>探测中...</span>
-              ) : !biliDownloadEnabled ? (
-                <>
-                  <AlertTriangle className="size-3" />
-                  <span>落盘引擎已关闭</span>
-                </>
-              ) : biliDownloadConfig.ffmpeg_available ? (
-                <>
-                  <CheckCircle2 className="size-3" />
-                  <span>FFmpeg 完整混流就绪</span>
-                </>
-              ) : (
-                <>
-                  <Cpu className="size-3" />
-                  <span>纯 Go fMP4 零依赖模式</span>
-                </>
-              )}
-            </Badge>
-
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => void handleRefreshEngine()}
-              disabled={refreshingEngine}
-            >
-              <RefreshCw
-                className={cn('size-3.75', refreshingEngine && 'animate-spin')}
-              />
-              <span>刷新诊断</span>
-            </Button>
-          </div>
-        </div>
-
-        {biliConfigError && (
-          <Alert variant="warning">
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="size-4 shrink-0 text-[var(--warning)]" />
-              <div>
-                <AlertTitle>下载引擎配置探测异常</AlertTitle>
-                <AlertDescription>{biliConfigError}</AlertDescription>
-              </div>
-            </div>
-          </Alert>
-        )}
-
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
-            <span className="text-[0.7rem] text-[var(--text-muted)]">
-              落盘引擎 (enabled)
-            </span>
-            <strong
-              className={cn(
-                'text-[0.86rem] font-bold',
-                biliDownloadConfig.enabled
-                  ? 'text-[var(--success)]'
-                  : 'text-[var(--warning)]',
-              )}
-            >
-              {biliDownloadConfig.enabled ? '已启用' : '已禁用 (off)'}
-            </strong>
-          </div>
-
-          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
-            <span className="text-[0.7rem] text-[var(--text-muted)]">
-              FFmpeg 状态与版本
-            </span>
-            <strong
-              title={
-                biliDownloadConfig.ffmpeg_version ||
-                (biliDownloadConfig.ffmpeg_available ? '已安装' : '未检测到')
-              }
-              className="truncate text-[0.86rem] font-bold text-[var(--text-primary)]"
-            >
-              {biliDownloadConfig.ffmpeg_available
-                ? biliDownloadConfig.ffmpeg_version || '可用 (已检测)'
-                : '未安装 (降级 fMP4)'}
-            </strong>
-          </div>
-
-          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
-            <span className="text-[0.7rem] text-[var(--text-muted)]">
-              混流模式 (mux_mode)
-            </span>
-            <strong className="font-mono text-[0.86rem] font-bold uppercase text-[var(--text-primary)]">
-              {biliDownloadConfig.mux_mode || 'fmp4'}
-            </strong>
-          </div>
-
-          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
-            <span className="text-[0.7rem] text-[var(--text-muted)]">
-              队列 / 混流并发上限
-            </span>
-            <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
-              {biliDownloadConfig.max_concurrency} 下载 /{' '}
-              {biliDownloadConfig.merge_concurrency} 混流
-            </strong>
-          </div>
-
-          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
-            <span className="text-[0.7rem] text-[var(--text-muted)]">
-              单任务线程 (默认 / 上限)
-            </span>
-            <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
-              {biliDownloadConfig.default_threads} /{' '}
-              {biliDownloadConfig.max_threads} 线程
-            </strong>
-          </div>
-
-          <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
-            <span className="text-[0.7rem] text-[var(--text-muted)]">
-              分片块大小 (chunk_size)
-            </span>
-            <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
-              {biliDownloadConfig.chunk_size_mb} MiB
-            </strong>
-          </div>
-        </div>
-      </Card>
     </section>
   )
 }

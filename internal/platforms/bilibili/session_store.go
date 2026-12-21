@@ -229,6 +229,42 @@ func (s *SessionStore) CookieHeader() string {
 	return s.CookieHeaderForURL("https://api.bilibili.com/")
 }
 
+// passportExitCredentials extracts the active authenticated Cookie header and `bili_jct` CSRF token
+// strictly for best-effort server-side session invalidation during explicit Logout().
+func (s *SessionStore) passportExitCredentials() (cookieHeader, csrfToken string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.RLock()
+	list := s.record.Cookies[scopeBilibili]
+	s.mu.RUnlock()
+
+	active := filterNonExpiredBiliCookies(list)
+	if !IsAuthenticatedBilibiliCookies(active) {
+		return "", ""
+	}
+
+	seen := make(map[string]struct{}, len(active))
+	parts := make([]string, 0, len(active))
+	for _, c := range active {
+		if !isValidBiliCookieToken(c.Name, c.Value) {
+			continue
+		}
+		if strings.EqualFold(c.Name, "bili_jct") && csrfToken == "" {
+			csrfToken = c.Value
+		}
+		if _, dup := seen[c.Name]; dup {
+			continue
+		}
+		seen[c.Name] = struct{}{}
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	if len(parts) == 0 || csrfToken == "" {
+		return "", ""
+	}
+	return strings.Join(parts, "; "), csrfToken
+}
+
 // Info builds a non-sensitive summary of the current session (never exposing raw cookie values or refresh_token).
 func (s *SessionStore) Info() AuthSessionInfo {
 	info := AuthSessionInfo{

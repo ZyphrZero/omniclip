@@ -16,11 +16,20 @@ export const PLATFORM_META = {
   zuiyou: { label: "最右", badge: "最右", proxyType: "auto" },
 };
 
+const BARE_BILIBILI_ID_RE = /^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$/i;
+
+export function isBareBilibiliId(text) {
+  return BARE_BILIBILI_ID_RE.test(String(text || "").trim());
+}
+
 const HOST_HINTS = [
   { pattern: /douyin\.com\/user\//i, platform: "douyinhome" },
   { pattern: /(?:v\.douyin\.com|www\.douyin\.com|iesdouyin\.com)/i, platform: "douyin" },
   { pattern: /(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|rednote\.com)/i, platform: "xiaohongshu" },
-  { pattern: /(?:bilibili\.com|b23\.tv|^BV[0-9A-Za-z]{10}$)/i, platform: "bilibili" },
+  {
+    pattern: /(?:(?:space\.|www\.|m\.)?bilibili\.com|b23\.tv|bili2233\.cn|bili\.im|^(?:BV[0-9A-Za-z]{10}|(?:av|ep|ss|md|ml)[1-9]\d*)$)/i,
+    platform: "bilibili",
+  },
   { pattern: /(?:kuaishou\.com|kwai\.com)/i, platform: "kuaishou" },
   { pattern: /(?:weibo\.com|weibo\.cn|t\.cn)/i, platform: "weibo" },
   { pattern: /doubao\.com/i, platform: "doubao" },
@@ -31,6 +40,85 @@ const HOST_HINTS = [
   { pattern: /(?:ippzone\.com|pipigx\.com)/i, platform: "pipigx" },
   { pattern: /(?:izuiyou\.com|xiaochuankeji\.cn)/i, platform: "zuiyou" },
 ];
+
+export const BILIBILI_CONTENT_TYPE_LABELS = {
+  ugc: "UGC",
+  bangumi: "番剧",
+  cheese: "课堂",
+  space: "UP空间",
+  favlist: "收藏夹",
+  season: "合集",
+  series: "合集",
+};
+
+export function getBilibiliContentTypeLabel(contentType) {
+  if (!contentType) return "";
+  return BILIBILI_CONTENT_TYPE_LABELS[String(contentType).toLowerCase()] || String(contentType).toUpperCase();
+}
+
+export function sanitizeFilename(raw, fallback = "media") {
+  const s = String(raw || "")
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "")
+    .replace(/[\\/:*?"<>|;]+/g, "_")
+    .replace(/\.\.+/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/_+/g, "_")
+    .replace(/^[\s._-]+|[\s._-]+$/g, "")
+    .slice(0, 96)
+    .replace(/[\s._-]+$/g, "");
+  return s || fallback;
+}
+
+export function buildSanitizedFilename(parts, fallback = "media") {
+  const seen = new Set();
+  const cleanParts = [];
+  for (const raw of parts || []) {
+    const val = String(raw || "").trim();
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cleanParts.push(val);
+  }
+  return sanitizeFilename(cleanParts.join("_"), fallback);
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "--";
+  if (n === 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let val = n;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  const digits = idx === 0 ? 0 : val >= 100 ? 1 : 2;
+  return `${val.toFixed(digits)} ${units[idx]}`;
+}
+
+export function formatSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec);
+  if (!Number.isFinite(n) || n <= 0) return "0 KB/s";
+  if (n >= 1024 * 1024) {
+    return `${(n / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
+  return `${Math.max(0.1, n / 1024).toFixed(1)} KB/s`;
+}
+
+export function formatEta(seconds) {
+  const n = Math.round(Number(seconds));
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  if (n < 60) return `${n}s`;
+  const hrs = Math.floor(n / 3600);
+  const mins = Math.floor((n % 3600) / 60);
+  const secs = n % 60;
+  if (hrs > 0) {
+    return `${hrs}h ${String(mins).padStart(2, "0")}m`;
+  }
+  return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
 
 export function detectPlatformHint(text) {
   const s = (text || "").trim();

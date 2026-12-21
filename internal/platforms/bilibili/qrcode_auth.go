@@ -172,16 +172,42 @@ func (m *qrAuthCoordinator) Close() error {
 	return nil
 }
 
-// Logout terminates any active QR sessions and wipes both in-memory and disk persisted sessions.
+// Logout terminates any active QR sessions, best-effort notifies Bilibili Passport `/login/exit/v2`
+// to revoke the server-side cookie, and always wipes both in-memory and disk persisted sessions.
 func (m *qrAuthCoordinator) Logout() error {
 	if m == nil {
 		return nil
+	}
+	if m.store != nil && m.client != nil {
+		if cookieHdr, csrf := m.store.passportExitCredentials(); cookieHdr != "" && csrf != "" {
+			m.bestEffortPassportExit(cookieHdr, csrf)
+		}
 	}
 	m.closeActiveFlows(false)
 	if m.store != nil {
 		return m.store.Clear()
 	}
 	return nil
+}
+
+func (m *qrAuthCoordinator) bestEffortPassportExit(cookieHdr, csrf string) {
+	if m == nil || m.client == nil || cookieHdr == "" || csrf == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	endpoint := m.passportBaseURL + "/login/exit/v2"
+	form := url.Values{}
+	form.Set("biliCSRF", csrf)
+	headers := map[string]string{
+		"User-Agent": httpx.DesktopUA,
+		"Accept":     "application/json, text/plain, */*",
+		"Referer":    "https://www.bilibili.com/",
+		"Origin":     "https://www.bilibili.com",
+		"Cookie":     cookieHdr,
+	}
+	_, _, _, _ = m.client.PostForm(ctx, endpoint, form, headers, 64<<10)
 }
 
 type biliQRGenerateResponse struct {

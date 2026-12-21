@@ -120,6 +120,18 @@
     <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
       <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
     </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>
+    </symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+    </symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>
+    </symbol>
+    <symbol id="i-file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>
+    </symbol>
   </svg>
 
   <!-- Ambient Background Accents -->
@@ -162,6 +174,14 @@
                 <span class="nav-tab-title">批量解析</span>
                 <span class="nav-tab-sub">混排文本提取 · 分批并发</span>
               </span>
+            </button>
+            <button type="button" class="nav-tab" role="tab" aria-selected="false" aria-controls="panel-downloads" data-tab="downloads">
+              <span class="nav-tab-icon"><svg class="icon"><use href="#i-zap"></use></svg></span>
+              <span class="nav-tab-text">
+                <span class="nav-tab-title">B 站高速下载</span>
+                <span class="nav-tab-sub">多线程队列 · 断点续传 · 附件</span>
+              </span>
+              <span id="navDownloadsBadge" class="mini-badge" hidden>0</span>
             </button>
           </div>
         </div>
@@ -267,7 +287,7 @@
                 class="share-textarea"
                 rows="4"
                 spellcheck="false"
-                placeholder="在此粘贴分享文案或链接，例如：&#10;• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链&#10;• B站链接或 BV 号（支持分P） · 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID"
+                placeholder="在此粘贴分享文案或链接，例如：&#10;• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链&#10;• B站视频 / 番剧(ep/ss/md) / 课堂 / UP空间 / 收藏夹 / 合集 / BV·av 号 (支持 b23.tv / bili2233.cn / bili.im)&#10;• 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID"
               ></textarea>
               <div class="input-toolbar">
                 <div class="input-toolbar-left">
@@ -329,26 +349,40 @@
                     <div class="form-field">
                       <label for="optQuality">期望画质 <code>quality</code></label>
                       <select id="optQuality" class="select-input">
-                        <option value="">默认最高无水印画质</option>
-                        <option value="original">original · 原画最高</option>
-                        <option value="4k">4k / qn=120</option>
-                        <option value="1080p60">1080p60 / qn=116</option>
-                        <option value="1080p+">1080p+ / qn=112</option>
-                        <option value="1080p">1080p / qn=80</option>
-                        <option value="720p">720p / qn=64</option>
+                        <option value="auto" selected>auto · 默认最高可用画质</option>
+                        <option value="8k">8K 超高清 (qn=127)</option>
+                        <option value="dolby">杜比视界 (qn=126)</option>
+                        <option value="hdr">HDR 真彩 (qn=125)</option>
+                        <option value="4k">4K 超清 (qn=120)</option>
+                        <option value="1080p60">1080P 60帧 (qn=116)</option>
+                        <option value="1080p+">1080P+ 高码率 (qn=112)</option>
+                        <option value="1080p">1080P 高清 (qn=80)</option>
+                        <option value="720p">720P 高清 (qn=64)</option>
+                        <option value="480p">480P 清晰 (qn=32)</option>
+                        <option value="360p">360P 流畅 (qn=16)</option>
+                        <option value="original">original · 原画最高解锁</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label for="optCodec">视频编码 <code>codec</code></label>
+                      <select id="optCodec" class="select-input" title="B站 / 小红书等平台视频编码偏好">
+                        <option value="">编码: 自动</option>
+                        <option value="h264">H.264 / AVC (兼容性佳)</option>
+                        <option value="h265">H.265 / HEVC</option>
+                        <option value="av1">AV1 (新一代高画质)</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label for="optStreamFormat">流格式 <code>format</code></label>
+                      <select id="optStreamFormat" class="select-input" title="B站视频流格式偏好">
+                        <option value="auto" selected>流格式: 自动 (登录优先 DASH)</option>
+                        <option value="dash">DASH (高画质音视频分离)</option>
+                        <option value="mp4">MP4 (单流直链)</option>
                       </select>
                     </div>
                     <div class="form-field">
                       <label for="optBiliPage">B站分 P <code>p</code></label>
                       <input type="number" id="optBiliPage" class="text-input" min="1" placeholder="分P (p=1)" />
-                    </div>
-                    <div class="form-field">
-                      <label for="optCodec">视频编码 <code>codec</code></label>
-                      <select id="optCodec" class="select-input" title="小红书等平台视频编码偏好">
-                        <option value="">编码: 自动</option>
-                        <option value="h264">H.264 (兼容性佳)</option>
-                        <option value="h265">H.265 / HEVC</option>
-                      </select>
                     </div>
                     <div class="form-field">
                       <label for="optImageFormat">图片格式 <code>image_format</code></label>
@@ -563,6 +597,228 @@
                 <div><strong>分批解析与导出</strong><span>逐条预览下载，支持导出 JSON / 复制直链</span></div>
               </li>
             </ol>
+          </div>
+        </section>
+
+        <!-- ==================== PANEL: BILIBILI HIGH-SPEED DOWNLOADS ==================== -->
+        <section id="panel-downloads" class="tab-panel" role="tabpanel" aria-label="B 站高速下载队列" hidden>
+          <header class="page-head">
+            <div class="page-head-text">
+              <span class="page-eyebrow"><svg class="icon icon-xs"><use href="#i-zap"></use></svg>高速下载引擎</span>
+              <h1 class="page-title">B 站多线程高速下载队列</h1>
+              <p class="page-desc">服务端分片并发拉取、断点续传、智能 CDN 镜像回退、FFmpeg / 纯 Go fMP4 封装混流，并支持封面、字幕、弹幕、章节与元数据打包保存。</p>
+            </div>
+            <div class="page-head-actions">
+              <span id="biliDlPollStatus" class="badge badge-neutral">空闲 · 无活动任务</span>
+              <button type="button" id="btnBiliDlRefresh" class="btn btn-secondary btn-sm">
+                <svg class="icon"><use href="#i-refresh"></use></svg>
+                <span>手动刷新</span>
+              </button>
+            </div>
+          </header>
+
+          <!-- Server Capability Strip -->
+          <div id="biliDlCapabilityBar" class="bili-cap-bar"></div>
+
+          <!-- Quick Enqueue Card -->
+          <div class="card composer-card bili-dl-quick-card">
+            <div class="bili-quick-head">
+              <strong>快速提交下载任务</strong>
+              <span class="field-help">支持 UGC 视频、多 P、番剧 (ep/ss/md)、课堂、UP 空间、收藏夹与合集，每行一条可批量入队</span>
+            </div>
+
+            <textarea
+              id="biliDlQuickUrl"
+              class="share-textarea bili-quick-textarea"
+              rows="2"
+              spellcheck="false"
+              placeholder="粘贴 B 站链接或 BV/av/ep/ss/md 号（支持 b23.tv / bili2233.cn / bili.im / space.bilibili.com，多行自动批量入队）..."
+            ></textarea>
+
+            <div class="bili-quick-controls">
+              <div class="form-field">
+                <label for="biliDlQuickQuality">画质</label>
+                <select id="biliDlQuickQuality" class="select-input select-sm">
+                  <option value="auto" selected>自动最高画质</option>
+                  <option value="8k">8K (127)</option>
+                  <option value="dolby">杜比视界 (126)</option>
+                  <option value="hdr">HDR (125)</option>
+                  <option value="4k">4K (120)</option>
+                  <option value="1080p60">1080P 60帧 (116)</option>
+                  <option value="1080p+">1080P+ (112)</option>
+                  <option value="1080p">1080P (80)</option>
+                  <option value="720p">720P (64)</option>
+                  <option value="480p">480P (32)</option>
+                  <option value="360p">360P (16)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="biliDlQuickCodec">编码</label>
+                <select id="biliDlQuickCodec" class="select-input select-sm">
+                  <option value="">自动</option>
+                  <option value="h264">H.264 / AVC</option>
+                  <option value="h265">H.265 / HEVC</option>
+                  <option value="av1">AV1</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="biliDlQuickMode">模式</label>
+                <select id="biliDlQuickMode" class="select-input select-sm">
+                  <option value="video_audio" selected>音视频合并</option>
+                  <option value="video_only">仅视频</option>
+                  <option value="audio_only">仅音频</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="biliDlQuickContainer">容器</label>
+                <select id="biliDlQuickContainer" class="select-input select-sm">
+                  <option value="mp4" selected>MP4</option>
+                  <option value="mkv">MKV</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label for="biliDlQuickAudioFormat">音频格式</label>
+                <select id="biliDlQuickAudioFormat" class="select-input select-sm">
+                  <option value="original" selected>原音轨</option>
+                  <option value="mp3">MP3</option>
+                </select>
+              </div>
+            </div>
+
+            <details class="offline-json-details bili-quick-more">
+              <summary>
+                <svg class="icon icon-xs disclosure-caret"><use href="#i-chevron-down"></use></svg>
+                <span>高级下载参数与附加资源</span>
+                <span class="summary-hint">线程数 · 限速 · 文件名模板 · CDN 镜像回退 · 封面 / 字幕 / 弹幕 / 章节 / 元数据</span>
+              </summary>
+              <div class="bili-quick-more-body">
+                <div class="bili-dl-grid">
+                  <div class="form-field">
+                    <label for="biliDlQuickThreads">并发线程数 (1-10)</label>
+                    <input type="number" id="biliDlQuickThreads" class="text-input" min="1" max="10" value="4" />
+                  </div>
+                  <div class="form-field">
+                    <label for="biliDlQuickSpeedLimit">单任务限速 (KB/s, 0不限)</label>
+                    <input type="number" id="biliDlQuickSpeedLimit" class="text-input" min="0" step="100" value="0" />
+                  </div>
+                  <div class="form-field bili-field-wide">
+                    <label for="biliDlQuickTemplate">文件名模板</label>
+                    <input type="text" id="biliDlQuickTemplate" class="text-input" placeholder="{title}&lt;_P{page}_{part}&gt;_{bvid}_{quality}" />
+                  </div>
+                </div>
+                <label class="switch-field bili-cdn-switch" for="biliDlQuickCdnMirror">
+                  <input type="checkbox" id="biliDlQuickCdnMirror" class="switch" checked />
+                  <span class="switch-text">
+                    <span class="switch-title">开启 CDN 镜像自动回退</span>
+                    <span class="switch-desc">主 CDN 限速或异常时自动切换备用健康镜像源</span>
+                  </span>
+                </label>
+                <div class="bili-dl-extras-grid">
+                  <div class="bili-extra-item">
+                    <label class="checkbox-pill bili-extra-pill" for="biliDlQuickExtraCover">
+                      <input type="checkbox" id="biliDlQuickExtraCover" />
+                      <span>封面图</span>
+                    </label>
+                  </div>
+                  <div class="bili-extra-item">
+                    <label class="checkbox-pill bili-extra-pill" for="biliDlQuickExtraEmbedCover">
+                      <input type="checkbox" id="biliDlQuickExtraEmbedCover" />
+                      <span>内嵌封面</span>
+                    </label>
+                  </div>
+                  <div class="bili-extra-item">
+                    <label class="checkbox-pill bili-extra-pill" for="biliDlQuickExtraSubtitles">
+                      <input type="checkbox" id="biliDlQuickExtraSubtitles" />
+                      <span>字幕</span>
+                    </label>
+                    <select id="biliDlQuickExtraSubFmt" class="select-input select-sm bili-extra-fmt" aria-label="字幕格式">
+                      <option value="srt" selected>SRT</option>
+                      <option value="ass">ASS</option>
+                      <option value="json">JSON</option>
+                    </select>
+                  </div>
+                  <div class="bili-extra-item">
+                    <label class="checkbox-pill bili-extra-pill" for="biliDlQuickExtraDanmaku">
+                      <input type="checkbox" id="biliDlQuickExtraDanmaku" />
+                      <span>弹幕</span>
+                    </label>
+                    <select id="biliDlQuickExtraDanmakuFmt" class="select-input select-sm bili-extra-fmt" aria-label="弹幕格式">
+                      <option value="ass" selected>ASS</option>
+                      <option value="xml">XML</option>
+                    </select>
+                  </div>
+                  <div class="bili-extra-item">
+                    <label class="checkbox-pill bili-extra-pill" for="biliDlQuickExtraChapters">
+                      <input type="checkbox" id="biliDlQuickExtraChapters" />
+                      <span>章节</span>
+                    </label>
+                  </div>
+                  <div class="bili-extra-item">
+                    <label class="checkbox-pill bili-extra-pill" for="biliDlQuickExtraMetadata">
+                      <input type="checkbox" id="biliDlQuickExtraMetadata" />
+                      <span>元数据</span>
+                    </label>
+                    <select id="biliDlQuickExtraMetaFmt" class="select-input select-sm bili-extra-fmt" aria-label="元数据格式">
+                      <option value="nfo" selected>NFO</option>
+                      <option value="json">JSON</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </details>
+
+            <div class="input-toolbar">
+              <div class="input-toolbar-left">
+                <button type="button" id="btnBiliDlQuickPaste" class="btn btn-subtle btn-sm">
+                  <svg class="icon"><use href="#i-clipboard"></use></svg>
+                  <span>粘贴</span>
+                </button>
+                <button type="button" id="btnBiliDlQuickClear" class="btn btn-subtle btn-sm">
+                  <svg class="icon"><use href="#i-trash"></use></svg>
+                  <span>清空</span>
+                </button>
+              </div>
+              <div class="input-toolbar-right">
+                <span class="kbd-hint hide-sm"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span>
+                <button type="button" id="btnBiliDlQuickSubmit" class="btn btn-primary btn-lg">
+                  <svg class="icon"><use href="#i-zap"></use></svg>
+                  <span>加入高速下载队列</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Status Filter Tabs -->
+          <div class="bili-dl-filter-bar" role="tablist" aria-label="任务状态筛选">
+            <button type="button" class="bili-dl-filter-btn is-active" role="tab" aria-selected="true" data-status="all">
+              <span>全部</span>
+              <span class="filter-count">0</span>
+            </button>
+            <button type="button" class="bili-dl-filter-btn" role="tab" aria-selected="false" data-status="active">
+              <span>进行中</span>
+              <span class="filter-count">0</span>
+            </button>
+            <button type="button" class="bili-dl-filter-btn" role="tab" aria-selected="false" data-status="paused">
+              <span>已暂停</span>
+              <span class="filter-count">0</span>
+            </button>
+            <button type="button" class="bili-dl-filter-btn" role="tab" aria-selected="false" data-status="completed">
+              <span>已完成</span>
+              <span class="filter-count">0</span>
+            </button>
+            <button type="button" class="bili-dl-filter-btn" role="tab" aria-selected="false" data-status="failed">
+              <span>失败</span>
+              <span class="filter-count">0</span>
+            </button>
+          </div>
+
+          <!-- Task Cards Container -->
+          <div id="biliDlTaskList" class="bili-task-list"></div>
+
+          <!-- Empty State -->
+          <div id="biliDlEmptyState" class="empty-state">
+            <p class="empty-state-title">当前筛选条件下暂无下载任务</p>
+            <p class="empty-state-desc">可在上方快速粘贴任意 B 站链接入队，或在「单作品解析」中选定画质、音轨与分集后一键提交高速下载。</p>
           </div>
         </section>
 

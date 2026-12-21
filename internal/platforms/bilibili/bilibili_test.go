@@ -435,7 +435,7 @@ func TestSecurityHardeningAndErrorBoundaries(t *testing.T) {
 		"http://127.0.0.1/video/BV1111111111",
 		"http://localhost/video/BV1111111111",
 		"https://www.bilibili.com/space/1",
-		"https://www.bilibili.com/bangumi/play/ep1",
+		"https://www.bilibili.com/read/cv12345",
 		"https://www.bilibili.com/opus/1",
 		"https://www.bilibili.com/prefix/video/BV1111111111",
 		"https://www.bilibili.com/video/BV1111111111/extra",
@@ -496,5 +496,86 @@ func TestSecurityHardeningAndErrorBoundaries(t *testing.T) {
 				t.Fatalf("expected data:[] on failure, got %s", string(wire))
 			}
 		})
+	}
+}
+
+func TestHasAuthenticatedSessDataRequiresRealSESSDATA(t *testing.T) {
+	// Non-SESSDATA cookies (e.g. foo=bar, buvid3=..., SESSDATA=) must NOT be treated as logged in.
+	for _, guestCookie := range []string{
+		"",
+		"buvid3=ABC-123infoc",
+		"foo=bar; baz=qux",
+		"SESSDATA=; buvid3=ABC",
+		"SESSDATA=   ; DedeUserID=123",
+		"MY_SESSDATA=fake_prefix",
+	} {
+		if hasAuthenticatedSessData(guestCookie) {
+			t.Errorf("hasAuthenticatedSessData(%q) = true, want false", guestCookie)
+		}
+	}
+	for _, authCookie := range []string{
+		"SESSDATA=real_token",
+		"buvid3=abc; SESSDATA=real_token%2C123; bili_jct=csrf",
+		"sessdata=case_insensitive_token",
+	} {
+		if !hasAuthenticatedSessData(authCookie) {
+			t.Errorf("hasAuthenticatedSessData(%q) = false, want true", authCookie)
+		}
+	}
+
+	var (
+		wbiHits    atomic.Int32
+		legacyHits atomic.Int32
+		lastQN     string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) != "api.bilibili.com" {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.URL.Path {
+		case "/x/web-interface/view":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"bvid":  "BV1xx411c7mD",
+					"aid":   100,
+					"title": "游客Cookie回归测试",
+					"pages": []map[string]any{{"cid": 1001, "page": 1, "part": "P1", "duration": 30}},
+				},
+			})
+		case "/x/player/wbi/playurl":
+			wbiHits.Add(1)
+			http.Error(w, "should not call WBI DASH without SESSDATA", http.StatusInternalServerError)
+		case "/x/player/playurl":
+			legacyHits.Add(1)
+			lastQN = r.URL.Query().Get("qn")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality": 80,
+					"format":  "mp4",
+					"durl":    []map[string]any{{"url": "https://upos-sz-mirrorhw.bilivideo.com/guest.mp4", "length": 30000, "size": 4096}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := New(httpxtest.NewHostRewriteClient(srv))
+	res, err := p.Parse(context.Background(), &registry.ParseRequest{
+		URL:    "https://www.bilibili.com/video/BV1xx411c7mD",
+		Cookie: "foo=bar; theme=dark",
+	})
+	if err != nil {
+		t.Fatalf("Parse with arbitrary non-SESSDATA cookie failed: %v", err)
+	}
+	if wbiHits.Load() != 0 || legacyHits.Load() != 1 || lastQN != "80" {
+		t.Fatalf("expected guest progressive qn=80 (0 WBI calls), got wbi=%d legacy=%d qn=%q", wbiHits.Load(), legacyHits.Load(), lastQN)
+	}
+	if res.Media.Extra["stream_mode"] != "progressive" {
+		t.Fatalf("expected progressive stream mode for non-SESSDATA cookie, got %v", res.Media.Extra["stream_mode"])
 	}
 }

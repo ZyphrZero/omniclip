@@ -75,11 +75,17 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
+		var biliMuxMode string
+		if dm := srv.BilibiliDownloadManager(); dm != nil {
+			biliMuxMode = dm.ConfigInfo().MuxMode
+		}
 		logger.Info("OmniClip server listening",
 			slog.String("addr", cfg.Addr),
 			slog.Int("platforms", len(reg.List())),
 			slog.Bool("api_key_enabled", cfg.APIKey != ""),
 			slog.Float64("rate_limit_rps", cfg.RateLimitRPS),
+			slog.String("bilibili_download_dir", cfg.BilibiliDownloadDir),
+			slog.String("bilibili_mux_mode", biliMuxMode),
 		)
 		if listenErr := httpServer.ListenAndServe(); listenErr != nil && !errors.Is(listenErr, http.ErrServerClosed) {
 			errCh <- listenErr
@@ -103,6 +109,9 @@ func run() error {
 			_ = httpServer.Close()
 			logger.Error("graceful shutdown failed", slog.Any("error", shutdownErr))
 			return shutdownErr
+		}
+		if closeErr := srv.Close(); closeErr != nil {
+			logger.Warn("server resource cleanup returned error", slog.Any("error", closeErr))
 		}
 		logger.Info("OmniClip server stopped cleanly")
 	}

@@ -3,10 +3,13 @@
 package server
 
 import (
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
 )
 
 // DefaultMaxParseBodyBytes is the default 4 MiB body limit for POST /api/v1/parse* endpoints
@@ -51,6 +54,24 @@ type Config struct {
 	DouyinBrowserProxy string
 	// BilibiliSessionDir overrides the restricted local directory for persisted Bilibili Web sessions (env: BILIBILI_SESSION_DIR).
 	BilibiliSessionDir string
+	// BilibiliDownloadDir sets the jailed root directory for server-side Bilibili downloads (env: BILIBILI_DOWNLOAD_DIR, default ".downloads/bilibili").
+	BilibiliDownloadDir string
+	// BilibiliDownloadConcurrency bounds simultaneous active Bilibili download tasks (env: BILIBILI_DOWNLOAD_CONCURRENCY, default 2, clamp 1..8).
+	BilibiliDownloadConcurrency int
+	// BilibiliDownloadThreads sets default Range worker threads per file (env: BILIBILI_DOWNLOAD_THREADS, default 4, clamp 1..10).
+	BilibiliDownloadThreads int
+	// BilibiliDownloadChunkMB sets Range chunk size in MiB (env: BILIBILI_DOWNLOAD_CHUNK_MB, default 4, clamp 1..32).
+	BilibiliDownloadChunkMB int
+	// BilibiliDownloadMergeConcurrency bounds simultaneous FFmpeg/fMP4 mux jobs (env: BILIBILI_DOWNLOAD_MERGE_CONCURRENCY, default 1, clamp 1..4).
+	BilibiliDownloadMergeConcurrency int
+	// BilibiliDownloadSpeedLimitKB sets default per-task speed limit in KB/s; 0 means unlimited (env: BILIBILI_DOWNLOAD_SPEED_LIMIT_KB, default 0).
+	BilibiliDownloadSpeedLimitKB int64
+	// BilibiliDownloadFilenameTemplate overrides the Bili23-style output filename template; empty delegates to assets.DefaultFilenameTemplate (env: BILIBILI_DOWNLOAD_FILENAME_TEMPLATE).
+	BilibiliDownloadFilenameTemplate string
+	// BilibiliDownloadCDNMirrorFallback enables Layer 2 official UPOS CDN mirror fallback; nil defaults to true (env: BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK, default true).
+	BilibiliDownloadCDNMirrorFallback *bool
+	// FFmpegPath optionally specifies an explicit ffmpeg executable path; empty auto-detects from PATH (env: FFMPEG_PATH).
+	FFmpegPath string
 }
 
 // ConfigFromEnv loads server configuration from environment variables with production-safe defaults.
@@ -91,26 +112,96 @@ func ConfigFromEnv() Config {
 		}
 	}
 
-	return Config{
-		Addr:                 addr,
-		APIKey:               strings.TrimSpace(os.Getenv("API_KEY")),
-		ParseTimeout:         parseTimeout,
-		AuthTimeout:          authTimeout,
-		ProxyTimeout:         proxyTimeout,
-		MaxParseBodyBytes:    maxParseBody,
-		RateLimitRPS:         rps,
-		RateLimitBurst:       burst,
-		TrustProxyHeaders:    trustProxy,
-		ProxyWhitelistFile:   strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
-		ProxyAllowedSuffixes: suffixes,
-		XHSSessionDir:        strings.TrimSpace(os.Getenv("XHS_SESSION_DIR")),
-		XHSBrowserBin:        strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")),
-		XHSBrowserProxy:      strings.TrimSpace(os.Getenv("XHS_BROWSER_PROXY")),
-		DouyinSessionDir:     strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR")),
-		DouyinBrowserBin:     strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
-		DouyinBrowserProxy:   strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
-		BilibiliSessionDir:   strings.TrimSpace(os.Getenv("BILIBILI_SESSION_DIR")),
+	biliDownloadDir := strings.TrimSpace(os.Getenv("BILIBILI_DOWNLOAD_DIR"))
+	if biliDownloadDir == "" {
+		biliDownloadDir = bilibili.DefaultDownloadDir
 	}
+	biliDownloadConcurrency := clampInt(
+		envInt("BILIBILI_DOWNLOAD_CONCURRENCY", bilibili.DefaultDownloadMaxConcurrency),
+		bilibili.MinDownloadConcurrency,
+		bilibili.MaxDownloadConcurrency,
+	)
+	biliDownloadThreads := clampInt(
+		envInt("BILIBILI_DOWNLOAD_THREADS", bilibili.DefaultDownloadThreads),
+		bilibili.MinDownloadThreads,
+		bilibili.MaxDownloadThreads,
+	)
+	biliDownloadChunkMB := clampInt(
+		envInt("BILIBILI_DOWNLOAD_CHUNK_MB", bilibili.DefaultDownloadChunkSizeMB),
+		bilibili.MinDownloadChunkSizeMB,
+		bilibili.MaxDownloadChunkSizeMB,
+	)
+	biliDownloadMergeConcurrency := clampInt(
+		envInt("BILIBILI_DOWNLOAD_MERGE_CONCURRENCY", bilibili.DefaultDownloadMergeConcurrency),
+		bilibili.MinDownloadMergeConcurrency,
+		bilibili.MaxDownloadMergeConcurrency,
+	)
+	biliDownloadSpeedLimitKB := envInt64("BILIBILI_DOWNLOAD_SPEED_LIMIT_KB", 0)
+	if biliDownloadSpeedLimitKB < 0 {
+		biliDownloadSpeedLimitKB = 0
+	}
+	biliDownloadCDNMirror := envBool("BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK", true)
+
+	return Config{
+		Addr:                              addr,
+		APIKey:                            strings.TrimSpace(os.Getenv("API_KEY")),
+		ParseTimeout:                      parseTimeout,
+		AuthTimeout:                       authTimeout,
+		ProxyTimeout:                      proxyTimeout,
+		MaxParseBodyBytes:                 maxParseBody,
+		RateLimitRPS:                      rps,
+		RateLimitBurst:                    burst,
+		TrustProxyHeaders:                 trustProxy,
+		ProxyWhitelistFile:                strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
+		ProxyAllowedSuffixes:              suffixes,
+		XHSSessionDir:                     strings.TrimSpace(os.Getenv("XHS_SESSION_DIR")),
+		XHSBrowserBin:                     strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")),
+		XHSBrowserProxy:                   strings.TrimSpace(os.Getenv("XHS_BROWSER_PROXY")),
+		DouyinSessionDir:                  strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR")),
+		DouyinBrowserBin:                  strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
+		DouyinBrowserProxy:                strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
+		BilibiliSessionDir:                strings.TrimSpace(os.Getenv("BILIBILI_SESSION_DIR")),
+		BilibiliDownloadDir:               biliDownloadDir,
+		BilibiliDownloadConcurrency:       biliDownloadConcurrency,
+		BilibiliDownloadThreads:           biliDownloadThreads,
+		BilibiliDownloadChunkMB:           biliDownloadChunkMB,
+		BilibiliDownloadMergeConcurrency:  biliDownloadMergeConcurrency,
+		BilibiliDownloadSpeedLimitKB:      biliDownloadSpeedLimitKB,
+		BilibiliDownloadFilenameTemplate:  strings.TrimSpace(os.Getenv("BILIBILI_DOWNLOAD_FILENAME_TEMPLATE")),
+		BilibiliDownloadCDNMirrorFallback: &biliDownloadCDNMirror,
+		FFmpegPath:                        strings.TrimSpace(os.Getenv("FFMPEG_PATH")),
+	}
+}
+
+// BilibiliDownloadConfig converts server Config download fields into a bilibili.DownloadConfig.
+func (c Config) BilibiliDownloadConfig(logger *slog.Logger) bilibili.DownloadConfig {
+	var cdnMirror *bool
+	if c.BilibiliDownloadCDNMirrorFallback != nil {
+		v := *c.BilibiliDownloadCDNMirrorFallback
+		cdnMirror = &v
+	}
+	return bilibili.DownloadConfig{
+		DownloadDir:             strings.TrimSpace(c.BilibiliDownloadDir),
+		MaxConcurrency:          c.BilibiliDownloadConcurrency,
+		DefaultThreads:          c.BilibiliDownloadThreads,
+		ChunkSizeMB:             c.BilibiliDownloadChunkMB,
+		MergeConcurrency:        c.BilibiliDownloadMergeConcurrency,
+		SpeedLimitKB:            c.BilibiliDownloadSpeedLimitKB,
+		DefaultFilenameTemplate: strings.TrimSpace(c.BilibiliDownloadFilenameTemplate),
+		FFmpegPath:              strings.TrimSpace(c.FFmpegPath),
+		CDNMirrorFallback:       cdnMirror,
+		Logger:                  logger,
+	}
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func envInt64(key string, fallback int64) int64 {

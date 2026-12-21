@@ -43,8 +43,9 @@ The whole service is written with the Go standard library only and compiles into
 - **Original quality first**: original videos and images are preferred, with multi-bitrate fallback streams (`video_backup`), paired still image + video for live photos, and 7 NetEase quality levels with bilingual lyrics.
 - **Comment-section media**: for Douyin and Xiaohongshu, comments, replies and the watermark-free images / live photos posted in comments can be extracted too.
 - **Web QR login**: log in to Douyin and Xiaohongshu via local Chrome / Edge / Chromium CDP, or to Bilibili directly via its native Passport API without any browser. Sessions are persisted securely and reused for profile fetching, comment extraction, and Bilibili high-bitrate unlocking; raw cookies are never returned by the API.
-- **Built-in web studio**: open `/ui` for single parsing, batch parsing, Douyin profile multi-select download and session management, with no separate frontend deployment.
-- **Anti-hotlink streaming proxy**: `/api/v1/proxy` sets the right platform `Referer` automatically and supports `Range/206` seeking, `HEAD` probing and attachment downloads.
+- **Built-in web studio**: open `/ui` for single parsing, batch parsing, Douyin profile multi-select download, the Bilibili high-speed download queue, and session management, with no separate frontend deployment.
+- **Bilibili server-side high-speed downloader**: multi-threaded Range chunked downloads with resume across restarts, CDN mirror fallback, dual-mode muxing (full-featured `ffmpeg` when available, automatic zero-dependency pure-Go fMP4 lossless fallback otherwise), and companion asset extraction (cover, subtitles, danmaku, chapters, NFO/JSON metadata).
+- **Anti-hotlink streaming proxy**: `/api/v1/proxy` sets the right platform `Referer` automatically and supports `Range/206` seeking, `HEAD` probing, on-the-fly pure-Go DASH audio/video muxing, and RFC 5987 attachment downloads.
 - **Hardened by default**: SSRF protection (public-IP validation, IP pinning at dial time against DNS rebinding), controlled short-link expansion, per-domain cookie isolation, strict TLS 1.2+, response size limits, optional API key auth and per-IP rate limiting.
 - **Zero-dependency single binary**: no third-party modules in `go.mod`; builds statically with `CGO_ENABLED=0` and runs in `scratch` / `distroless` containers.
 
@@ -55,7 +56,7 @@ The whole service is written with the Go standard library only and compiles into
 | Douyin | `douyin` (`dy`, `iesdouyin`) | Video / gallery / live photo, original-quality link, multi-bitrate, play counts, comments & comment media | None; comments can use a QR session |
 | Douyin profile | `douyinhome` (`douyin-home`, `dyzy`) | Paginated author works (Douyin ID, profile share link or `sec_uid`) | QR session or `DOUYIN_COOKIE` |
 | Xiaohongshu / RedNote | `xiaohongshu` (`xhs`, `rednote`) | Video / original images / live photo, multi-codec streams, offline `initial_state` parsing, comments & comment media | None; optional QR session |
-| Bilibili | `bilibili` (`bili`, `b23`) | Video, multi-part and collection info (`?p=N`) | None; QR session or cookie unlocks higher bitrates |
+| Bilibili | `bilibili` (`bili`, `b23`) | UGC video/multi-part (`?p=N`), Bangumi (`ep`/`ss`/`md`), Cheese courses, UP space, favlist (`ml`), collections/series, DASH streams & high-speed downloader | None; QR session or cookie unlocks 1080P+/4K/8K & VIP audio |
 | Kuaishou | `kuaishou` (`ks`) | Video / gallery | None |
 | Weibo | `weibo` (`wb`) | Video (4K–360P) / images / live photo | None (automatic visitor handshake) |
 | Toutiao | `toutiao` | Video / image posts | None |
@@ -117,10 +118,11 @@ The built-in studio lives at `/ui`. The page itself opens without an API key; if
 | Single parse | Automatic platform detection; video stream switching, full-screen gallery with bulk download, live photo playback, synced lyrics, comment media; advanced options grouped into "Comments / Quality & format / Platform-specific" |
 | Batch parse | Paste mixed text, pre-extract and de-duplicate links, pick the ones you want, then parse in concurrent chunks; export JSON or copy all direct links |
 | Douyin profile | Fetch works by Douyin ID, profile link or `sec_uid`; select with checkboxes, Shift-range or select-all, then bulk download or copy links |
+| Bilibili downloads | Inspect FFmpeg / pure-Go fMP4 engine capability, bulk-enqueue links, filter queue by status, track live progress/speed/ETA, pause/resume/retry/delete, and download finished files & companion assets (`?tab=downloads`) |
 | QR sessions | Douyin, Xiaohongshu and Bilibili QR login; inspect and clear persisted sessions |
 | Keys & credentials | Set the API key and temporary platform cookies (kept only in the current tab) |
 
-Dark and light themes are supported, and `/ui?tab=batch`, `?tab=douyinhome` or `?tab=auth` opens a module directly.
+Dark and light themes are supported, and `/ui?tab=batch`, `?tab=douyinhome`, `?tab=downloads` or `?tab=auth` opens a module directly.
 
 ## Configuration
 
@@ -168,6 +170,22 @@ Douyin and Xiaohongshu QR login drives the local browser through a CDP client bu
 | `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | auto-detected | Path to the browser executable |
 | `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | Browser proxy: `direct`, `system` or a proxy URL |
 
+### Bilibili high-speed download engine
+
+Supports dual-mode muxing: when `ffmpeg` is available it enables full-featured MP4/MKV muxing, MP3 transcoding, embedded covers and chapters; without `ffmpeg` it automatically falls back to the zero-dependency pure-Go fMP4 lossless muxer. Graceful shutdown flushes active chunk offsets cleanly to disk.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | Jailed directory for downloaded media, companion assets and `.state/` metadata |
+| `BILIBILI_DOWNLOAD_CONCURRENCY` | `2` (`1..8`) | Maximum concurrent active download tasks |
+| `BILIBILI_DOWNLOAD_THREADS` | `4` (`1..10`) | Default Range download worker threads per file |
+| `BILIBILI_DOWNLOAD_CHUNK_MB` | `4` (`1..32`) | Range chunk size in MiB |
+| `BILIBILI_DOWNLOAD_MERGE_CONCURRENCY` | `1` (`1..4`) | Maximum concurrent FFmpeg / fMP4 mux jobs |
+| `BILIBILI_DOWNLOAD_SPEED_LIMIT_KB` | `0` (unlimited) | Default per-task speed limit in KB/s |
+| `BILIBILI_DOWNLOAD_FILENAME_TEMPLATE` | empty (default template) | Output filename template (empty uses `{title}<_P{page}_{part}>_{bvid}_{quality}`) |
+| `BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK` | `true` | Enable Layer 2 official UPOS CDN mirror fallback |
+| `FFMPEG_PATH` | auto-detected from `PATH` | Optional explicit path to the `ffmpeg` binary |
+
 ## API at a Glance
 
 | Endpoint | Description |
@@ -176,7 +194,12 @@ Douyin and Xiaohongshu QR login drives the local browser through a CDP client bu
 | `GET\|POST /api/v1/parse/{platform}` | Parse with a specific platform |
 | `POST /api/v1/parse/batch` | Batch parsing (up to 10 per call; `extract_only` extracts up to 50 links) |
 | `GET /api/v1/platforms` | Registered platforms |
-| `GET /api/v1/proxy` | Anti-hotlink streaming proxy (`dl=1` triggers a download) |
+| `GET /api/v1/proxy` | Anti-hotlink streaming proxy (`audio_url`/`audioproxyurl` live DASH muxing, `dl=1`, optional `filename`) |
+| `GET /api/v1/bilibili/downloads/config` | Inspect Bilibili download engine capability (FFmpeg vs pure-Go fMP4) and defaults |
+| `GET\|POST /api/v1/bilibili/downloads` | List tasks & summary / enqueue single or batch Bilibili download tasks |
+| `GET\|DELETE /api/v1/bilibili/downloads/{id}` | Inspect task progress / delete task and optionally remove files |
+| `POST /api/v1/bilibili/downloads/{id}/pause\|resume` | Pause (preserving chunk offsets) / resume or retry a task |
+| `GET\|HEAD /api/v1/bilibili/downloads/{id}/file` | Download output or `?asset=` file (`Range/206`, `?inline=1`, `?key=`) |
 | `/api/v1/auth/{platform}/qrcode/create\|image\|status` | QR login flow |
 | `GET /api/v1/auth/{platform}/session`, `POST /api/v1/auth/{platform}/logout` | Inspect / clear the login session |
 | `GET /healthz` | Health check |

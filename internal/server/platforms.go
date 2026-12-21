@@ -1,6 +1,9 @@
 package server
 
 import (
+	"fmt"
+	"log/slog"
+
 	"github.com/ZyphrZero/omniclip/internal/httpx"
 	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
 	"github.com/ZyphrZero/omniclip/internal/platforms/doubao"
@@ -118,4 +121,26 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 	}
 
 	return reg
+}
+
+// NewBilibiliDownloadManager constructs a bilibili.DownloadManager wired to the registered
+// *bilibili.Parser inside reg using the Bilibili download settings from cfg.
+// Returns (nil, nil) if no *bilibili.Parser is registered in reg.
+func NewBilibiliDownloadManager(reg *registry.Registry, cfg Config, logger *slog.Logger) (*bilibili.DownloadManager, error) {
+	if reg == nil {
+		return nil, nil
+	}
+	p, ok := reg.Get("bilibili")
+	if !ok || p == nil {
+		return nil, nil
+	}
+	biliParser, ok := p.(*bilibili.Parser)
+	if !ok || biliParser == nil {
+		return nil, nil
+	}
+	dm, err := bilibili.NewDownloadManager(biliParser, cfg.BilibiliDownloadConfig(logger))
+	if err != nil {
+		return nil, fmt.Errorf("init bilibili download manager: %w", err)
+	}
+	return dm, nil
 }

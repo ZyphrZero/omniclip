@@ -2,6 +2,7 @@
 
 import { apiRequest, buildProxyUrl, isSafeHttpUrl } from "./api.js";
 import {
+  buildSanitizedFilename,
   copyTextToClipboard,
   downloadBlobFile,
   formatCount,
@@ -317,13 +318,36 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
       if (isSafeHttpUrl(media.url)) {
         const dlBtn = document.createElement("a");
         dlBtn.className = "btn btn-subtle btn-xs";
+        const extra = media.extra && typeof media.extra === "object" ? media.extra : {};
+        const isBili = item.platform === "bilibili" || Boolean(extra.bvid || Array.isArray(extra.dash_audio));
+        const dashAudioUrl =
+          extra.stream_mode === "dash" || (isBili && Array.isArray(extra.dash_audio) && extra.dash_audio.length > 0)
+            ? Array.isArray(extra.dash_audio) && isSafeHttpUrl(extra.dash_audio[0]?.url)
+              ? extra.dash_audio[0].url
+              : isSafeHttpUrl(media?.music?.url)
+                ? media.music.url
+                : ""
+            : "";
+        const filename = buildSanitizedFilename(
+          isBili
+            ? [
+                media.title,
+                extra.part && extra.part !== media.title ? extra.part : "",
+                extra.bvid || (extra.ep_id ? `ep${extra.ep_id}` : ""),
+                media.quality,
+              ]
+            : [media.title, media.quality],
+          isBili ? "bilibili_video" : "media"
+        );
         dlBtn.href = buildProxyUrl(media.url, {
-          platform: item.platform,
+          platform: isBili ? "bilibili" : item.platform,
           mediaType: item.platform === "netease" ? "audio" : "video",
+          audioUrl: dashAudioUrl || undefined,
+          filename,
           download: true,
         });
         dlBtn.download = "";
-        dlBtn.textContent = "直接下载";
+        dlBtn.textContent = dashAudioUrl ? "直接下载 (有声)" : "直接下载";
         right.appendChild(dlBtn);
       }
 
@@ -334,6 +358,7 @@ export function initBatchAndHomeControllers({ openWorkDetailModal, onNavigateTab
       detailBtn.addEventListener("click", () => {
         openWorkDetailModal(media, {
           platform: item.platform,
+          sourceUrl: item.input_url || "",
           rawResponse: { code: item.code, msg: item.msg, data: item.data },
         });
       });

@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"path"
 	"sort"
@@ -13,7 +14,10 @@ import (
 	"time"
 )
 
-const wbiKeyCacheTTL = 30 * time.Minute
+const (
+	wbiKeyCacheTTL   = 30 * time.Minute
+	wbiFetchThrottle = 30 * time.Second
+)
 
 // wbiMixinKeyEncTab is Bilibili's fixed 64-byte permutation table for deriving the 32-char WBI mixin key.
 var wbiMixinKeyEncTab = [64]int{
@@ -69,11 +73,15 @@ func filterWBIValue(val string) string {
 	}, val)
 }
 
-// signWBIQuery appends `wts` and MD5 `w_rid` signature to params using Bilibili's WBI algorithm
-// and returns the canonical sorted query string (spaces encoded as `%20`).
-func signWBIQuery(params url.Values, mixinKey string, now time.Time) string {
+func signWBIValues(params url.Values, mixinKey string, now time.Time) (url.Values, string) {
 	if mixinKey == "" {
-		return params.Encode()
+		out := make(url.Values, len(params))
+		for k, list := range params {
+			if len(list) > 0 {
+				out.Set(k, list[0])
+			}
+		}
+		return out, out.Encode()
 	}
 	keys := make([]string, 0, len(params)+1)
 	vals := make(map[string]string, len(params)+1)
@@ -84,11 +92,13 @@ func signWBIQuery(params url.Values, mixinKey string, now time.Time) string {
 		keys = append(keys, k)
 		vals[k] = filterWBIValue(list[0])
 	}
+	wts := strconv.FormatInt(now.Unix(), 10)
 	keys = append(keys, "wts")
-	vals["wts"] = strconv.FormatInt(now.Unix(), 10)
+	vals["wts"] = wts
 	sort.Strings(keys)
 
 	var qb strings.Builder
+	out := make(url.Values, len(keys)+1)
 	for i, k := range keys {
 		if i > 0 {
 			qb.WriteByte('&')
@@ -96,10 +106,20 @@ func signWBIQuery(params url.Values, mixinKey string, now time.Time) string {
 		qb.WriteString(wbiEncodeComponent(k))
 		qb.WriteByte('=')
 		qb.WriteString(wbiEncodeComponent(vals[k]))
+		out.Set(k, vals[k])
 	}
 	baseQuery := qb.String()
 	sum := md5.Sum([]byte(baseQuery + mixinKey))
-	return baseQuery + "&w_rid=" + hex.EncodeToString(sum[:])
+	wrid := hex.EncodeToString(sum[:])
+	out.Set("w_rid", wrid)
+	return out, baseQuery + "&w_rid=" + wrid
+}
+
+// signWBIQuery appends `wts` and MD5 `w_rid` signature to params using Bilibili's WBI algorithm
+// and returns the canonical sorted query string (spaces encoded as `%20`).
+func signWBIQuery(params url.Values, mixinKey string, now time.Time) string {
+	_, encoded := signWBIValues(params, mixinKey, now)
+	return encoded
 }
 
 func wbiEncodeComponent(s string) string {
@@ -107,26 +127,120 @@ func wbiEncodeComponent(s string) string {
 	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
+// SignWBI signs params with WBI `wts` and `w_rid` and returns a new signed url.Values map.
+// Its signature directly satisfies internal/platforms/bilibili/assets.WBISignFunc.
+func (p *Parser) SignWBI(ctx context.Context, params url.Values, cookie string) (url.Values, error) {
+	if p == nil {
+		return nil, errors.New("bilibili: nil parser")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	effCookie := strings.TrimSpace(cookie)
+	if effCookie == "" {
+		effCookie = p.ResolveCookie("")
+	}
+	mixinKey := p.getWBIMixinKey(ctx, effCookie)
+	if mixinKey == "" {
+		return nil, errors.New("bilibili: unable to obtain WBI mixin key")
+	}
+	signed, _ := signWBIValues(params, mixinKey, time.Now())
+	return signed, nil
+}
+
+// SignWBIQuery signs params with WBI `wts` and `w_rid` and returns the exact canonical `%20`-encoded query string.
+func (p *Parser) SignWBIQuery(ctx context.Context, params url.Values, cookie string) (string, error) {
+	if p == nil {
+		return "", errors.New("bilibili: nil parser")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	effCookie := strings.TrimSpace(cookie)
+	if effCookie == "" {
+		effCookie = p.ResolveCookie("")
+	}
+	mixinKey := p.getWBIMixinKey(ctx, effCookie)
+	if mixinKey == "" {
+		return "", errors.New("bilibili: unable to obtain WBI mixin key")
+	}
+	_, encoded := signWBIValues(params, mixinKey, time.Now())
+	return encoded, nil
+}
+
+func (p *Parser) invalidateWBIMixinKey() {
+	if p == nil {
+		return
+	}
+	p.wbiMu.Lock()
+	p.wbiMixinKey = ""
+	p.wbiExpiresAt = time.Time{}
+	p.wbiLastAttempt = time.Time{}
+	p.wbiMu.Unlock()
+}
+
 func (p *Parser) getWBIMixinKey(ctx context.Context, cookie string) string {
 	if p == nil {
 		return ""
 	}
-	now := time.Now()
-	p.wbiMu.Lock()
-	if p.wbiMixinKey != "" && now.Before(p.wbiExpiresAt) {
-		key := p.wbiMixinKey
-		p.wbiMu.Unlock()
-		return key
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	p.wbiMu.Unlock()
 
+	for {
+		p.wbiMu.Lock()
+		now := time.Now()
+		if p.wbiMixinKey != "" && now.Before(p.wbiExpiresAt) {
+			key := p.wbiMixinKey
+			p.wbiMu.Unlock()
+			return key
+		}
+		if p.wbiInFlight != nil {
+			ch := p.wbiInFlight
+			p.wbiMu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return ""
+			}
+		}
+		if !p.wbiLastAttempt.IsZero() && now.Sub(p.wbiLastAttempt) < wbiFetchThrottle {
+			p.wbiMu.Unlock()
+			return ""
+		}
+		ch := make(chan struct{})
+		p.wbiInFlight = ch
+		p.wbiLastAttempt = now
+		p.wbiMu.Unlock()
+
+		mixinKey, callerCanceled := p.fetchWBIMixinKeyRemote(ctx, cookie)
+
+		p.wbiMu.Lock()
+		if mixinKey != "" {
+			p.wbiMixinKey = mixinKey
+			p.wbiExpiresAt = time.Now().Add(wbiKeyCacheTTL)
+		} else if callerCanceled {
+			p.wbiLastAttempt = time.Time{}
+		}
+		p.wbiInFlight = nil
+		close(ch)
+		p.wbiMu.Unlock()
+		return mixinKey
+	}
+}
+
+func (p *Parser) fetchWBIMixinKeyRemote(ctx context.Context, cookie string) (string, bool) {
 	navCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	navEndpoint := p.apiBaseURL + "/x/web-interface/nav"
 	body, status, err := p.doBiliGet(navCtx, navEndpoint, ensureBuvidCookie(cookie))
-	if err != nil || status < 200 || status >= 300 {
-		return ""
+	if err != nil {
+		return "", ctx.Err() != nil
+	}
+	if status < 200 || status >= 300 {
+		return "", false
 	}
 	var nav struct {
 		Data *struct {
@@ -137,18 +251,9 @@ func (p *Parser) getWBIMixinKey(ctx context.Context, cookie string) string {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &nav); err != nil || nav.Data == nil {
-		return ""
+		return "", false
 	}
 	imgKey := extractWBIKeyFromURL(nav.Data.WbiImg.ImgURL)
 	subKey := extractWBIKeyFromURL(nav.Data.WbiImg.SubURL)
-	mixinKey := deriveWBIMixinKey(imgKey, subKey)
-	if mixinKey == "" {
-		return ""
-	}
-
-	p.wbiMu.Lock()
-	p.wbiMixinKey = mixinKey
-	p.wbiExpiresAt = time.Now().Add(wbiKeyCacheTTL)
-	p.wbiMu.Unlock()
-	return mixinKey
+	return deriveWBIMixinKey(imgKey, subKey), false
 }

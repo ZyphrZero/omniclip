@@ -190,7 +190,7 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 		}
 	}
 
-	// 2. Verify strictly the 14 modern Go routes and exact HTTP methods.
+	// 2. Verify strictly the 20 modern Go routes and exact HTTP methods.
 	paths, ok := doc["paths"].(map[string]any)
 	if !ok {
 		t.Fatalf("paths must be a mapping, got %T", doc["paths"])
@@ -204,20 +204,26 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 	}
 
 	expectedModernMethods := map[string][]string{
-		"/":                                     {"get"},
-		"/healthz":                              {"get", "head"},
-		"/openapi.yaml":                         {"get", "head"},
-		"/api/v1/openapi.yaml":                  {"get", "head"},
-		"/api/v1/platforms":                     {"get", "head"},
-		"/api/v1/parse":                         {"get", "post"},
-		"/api/v1/parse/batch":                   {"post"},
-		"/api/v1/parse/{platform}":              {"get", "post"},
-		"/api/v1/proxy":                         {"get", "head", "post"},
-		"/api/v1/auth/{platform}/qrcode/create": {"get", "post"},
-		"/api/v1/auth/{platform}/qrcode/image":  {"get", "head"},
-		"/api/v1/auth/{platform}/qrcode/status": {"get", "post"},
-		"/api/v1/auth/{platform}/session":       {"get", "head"},
-		"/api/v1/auth/{platform}/logout":        {"post", "delete"},
+		"/":                                      {"get"},
+		"/healthz":                               {"get", "head"},
+		"/openapi.yaml":                          {"get", "head"},
+		"/api/v1/openapi.yaml":                   {"get", "head"},
+		"/api/v1/platforms":                      {"get", "head"},
+		"/api/v1/parse":                          {"get", "post"},
+		"/api/v1/parse/batch":                    {"post"},
+		"/api/v1/parse/{platform}":               {"get", "post"},
+		"/api/v1/proxy":                          {"get", "head", "post"},
+		"/api/v1/auth/{platform}/qrcode/create":  {"get", "post"},
+		"/api/v1/auth/{platform}/qrcode/image":   {"get", "head"},
+		"/api/v1/auth/{platform}/qrcode/status":  {"get", "post"},
+		"/api/v1/auth/{platform}/session":        {"get", "head"},
+		"/api/v1/auth/{platform}/logout":         {"post", "delete"},
+		"/api/v1/bilibili/downloads/config":      {"get"},
+		"/api/v1/bilibili/downloads":             {"get", "post"},
+		"/api/v1/bilibili/downloads/{id}":        {"get", "delete"},
+		"/api/v1/bilibili/downloads/{id}/pause":  {"post"},
+		"/api/v1/bilibili/downloads/{id}/resume": {"post"},
+		"/api/v1/bilibili/downloads/{id}/file":   {"get", "head"},
 	}
 
 	if len(paths) != len(expectedModernMethods) {
@@ -395,6 +401,8 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 		"CommentMediaMeta", "CommentItem", "CommentStatus", "CopywritingInfo",
 		"DouyinHomeData", "BatchParseRequest", "BatchParseItem", "BatchParseResponse",
 		"QRCodeCreateResult", "QRCodeStatusResult", "AuthSessionInfo", "AuthUserSummary",
+		"BilibiliDownloadConfigInfo", "BilibiliDownloadCreateRequest", "BilibiliDownloadTask",
+		"BilibiliDownloadSummary", "BilibiliDownloadAssetFile",
 		"PlatformInfo", "HealthData", "ServiceInfo",
 	}
 	for _, name := range requiredSchemas {
@@ -404,9 +412,13 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 	}
 
 	// 5. Verify strict oneOf mutual exclusivity, PlatformInfo cleanliness & unified parse response contract.
-	for _, strictEnvelope := range []string{"MediaParseResponse", "DouyinHomeResponse", "DoubaoDuihuaResponse", "ErrorResponse"} {
+	for _, strictEnvelope := range []string{
+		"MediaParseResponse", "DouyinHomeResponse", "DoubaoDuihuaResponse", "ErrorResponse",
+		"BilibiliDownloadConfigResponse", "BilibiliDownloadCreateResponse", "BilibiliDownloadListResponse",
+		"BilibiliDownloadTaskResponse", "BilibiliDownloadDeleteResponse",
+	} {
 		if envSchema, ok := schemas[strictEnvelope].(map[string]any); !ok || envSchema["additionalProperties"] != false {
-			t.Errorf("%s must set additionalProperties: false so ParseUnifiedResponse oneOf branches are strictly disjoint", strictEnvelope)
+			t.Errorf("%s must set additionalProperties: false so oneOf branches are strictly disjoint", strictEnvelope)
 		}
 	}
 	if bpi, ok := schemas["BatchParseItem"].(map[string]any); ok {

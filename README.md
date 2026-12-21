@@ -43,8 +43,9 @@ OmniClip（聚影）把 13 个内容平台的解析能力聚合到同一个服�
 - **无水印原画优先**：优先获取原画 / 原图，提供多码率备选流（`video_backup`）、实况图静态图与视频配对、网易云 7 档音质与双语歌词。
 - **评论区媒体提取**：抖音、小红书支持一并提取评论、二级回复，以及评论区里的无水印图片和实况。
 - **Web 扫码登录**：抖音、小红书支持通过本机 Chrome / Edge / Chromium 扫码登录，哔哩哔哩支持免浏览器直连官方接口扫码登录；会话安全持久化并自动复用于主页拉取、评论提取与 B 站高画质解锁，接口不会返回 Cookie 明文。
-- **内置 Web 工作台**：访问 `/ui` 即可使用单作品解析、批量解析、抖音主页多选下载、扫码会话管理等全部功能，无需另行部署前端。
-- **防盗链流式代理**：`/api/v1/proxy` 自动匹配平台 `Referer`，支持 `Range/206` 拖动播放、`HEAD` 探测和附件下载。
+- **内置 Web 工作台**：访问 `/ui` 即可使用单作品解析、批量解析、抖音主页多选下载、B 站多线程高速下载队列与扫码会话管理等全部功能，无需另行部署前端。
+- **B 站服务端高速下载引擎**：内置多线程 Range 分片断点续传、CDN 镜像回退、双模式混流（检测到 `ffmpeg` 时支持 MP4/MKV/MP3/内嵌封面/章节，无 `ffmpeg` 时自动降级为零依赖纯 Go fMP4 无损混流）及封面/字幕/弹幕/章节/NFO-JSON 附属资源提取。
+- **防盗链流式代理**：`/api/v1/proxy` 自动匹配平台 `Referer`，支持 `Range/206` 拖动播放、`HEAD` 探测、DASH 音视频纯 Go 实时混流与 RFC 5987 附件下载。
 - **安全加固**：SSRF 防护（公网 IP 校验 + 建连锁定防 DNS 重绑定）、受控短链展开、平台 Cookie 按主域隔离、TLS 1.2+ 严格校验、响应体大小上限、可选 API Key 鉴权与按 IP 限流。
 - **零依赖单二进制**：`go.mod` 不含任何第三方库，支持 `CGO_ENABLED=0` 静态编译，可直接放入 `scratch` / `distroless` 容器。
 
@@ -55,7 +56,7 @@ OmniClip（聚影）把 13 个内容平台的解析能力聚合到同一个服�
 | 抖音 | `douyin`（`dy`、`iesdouyin`） | 视频 / 图集 / 实况、原画直链、多码率、播放量统计、评论与评论媒体 | 免登录；评论可用扫码会话 |
 | 抖音主页 | `douyinhome`（`douyin-home`、`dyzy`） | 作者主页作品分页拉取（支持抖音号、主页分享链接、`sec_uid`） | 需扫码会话或 `DOUYIN_COOKIE` |
 | 小红书 / RedNote | `xiaohongshu`（`xhs`、`rednote`） | 视频 / 原图 / 实况、多编码备选流、离线 `initial_state` 直解、评论与评论媒体 | 免登录；可选扫码会话 |
-| 哔哩哔哩 | `bilibili`（`bili`、`b23`） | 视频、分 P 与合集信息（`?p=N`） | 免登录；扫码会话或 Cookie 可解锁高码率 |
+| 哔哩哔哩 | `bilibili`（`bili`、`b23`） | UGC 视频/多 P（`?p=N`）、番剧（`ep`/`ss`/`md`）、课堂、UP 空间、收藏夹（`ml`）、合集/系列、高画质 DASH 与多线程高速下载 | 免登录；扫码会话或 Cookie 可解锁 1080P+/4K/8K 与会员音轨 |
 | 快手 | `kuaishou`（`ks`） | 视频 / 图集 | 免登录 |
 | 微博 | `weibo`（`wb`） | 视频（4K~360P 多画质）/ 图文 / 实况 | 免登录（自动访客握手） |
 | 今日头条 | `toutiao` | 视频 / 微头条图集 | 免登录 |
@@ -117,10 +118,11 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | 单作品解析 | 自动识别平台；视频多码率切换、图集全屏预览与批量下载、实况大图播放、音乐歌词同步、评论区媒体；高级参数按「评论提取 / 画质与格式 / 平台专属」分组 |
 | 批量解析 | 粘贴混排文本，先预提取去重并勾选，再分批并发解析；支持导出 JSON、复制全部直链 |
 | 抖音主页 | 输入抖音号、主页链接或 `sec_uid` 分页拉取作品；支持勾选、Shift 连选、全选后批量下载或复制直链 |
+| B 站高速下载 | 查看 FFmpeg / 纯 Go fMP4 引擎能力、快速批量提交任务、按状态筛选队列、实时进度/速率/ETA、暂停/恢复/重试/删除及下载成品与附属资源（`?tab=downloads`） |
 | 扫码会话 | 抖音、小红书、哔哩哔哩扫码登录，查看与清除持久化会话 |
 | 密钥与凭证 | 配置 API Key 与临时平台 Cookie（仅存于当前标签页） |
 
-支持深色 / 浅色主题，可用 `/ui?tab=batch`、`?tab=douyinhome`、`?tab=auth` 直接打开对应模块。
+支持深色 / 浅色主题，可用 `/ui?tab=batch`、`?tab=douyinhome`、`?tab=downloads`、`?tab=auth` 直接打开对应模块。
 
 ## 配置
 
@@ -168,6 +170,22 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | 自动探测 | 指定浏览器可执行文件路径 |
 | `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | 浏览器代理：`direct`、`system` 或代理 URL |
 
+### B 站高速下载引擎
+
+内置双模式混流：检测到本机 `ffmpeg` 时启用全功能封装（MP4/MKV、MP3 转码、内嵌封面与章节）；未安装 `ffmpeg` 时自动降级为零外部依赖的纯 Go fMP4 无损封装。优雅停机时自动保存分片断点。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端下载成品、附属文件与 `.state/` 隔离目录 |
+| `BILIBILI_DOWNLOAD_CONCURRENCY` | `2`（`1..8`） | 最大并发下载任务数 |
+| `BILIBILI_DOWNLOAD_THREADS` | `4`（`1..10`） | 单文件默认 Range 多线程数 |
+| `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（`1..32`） | Range 分片大小（MiB） |
+| `BILIBILI_DOWNLOAD_MERGE_CONCURRENCY` | `1`（`1..4`） | 最大并发混流任务数 |
+| `BILIBILI_DOWNLOAD_SPEED_LIMIT_KB` | `0`（不限速） | 默认单任务限速（KB/s） |
+| `BILIBILI_DOWNLOAD_FILENAME_TEMPLATE` | 空（默认模板） | 输出文件名模板（留空使用 `{title}<_P{page}_{part}>_{bvid}_{quality}`） |
+| `BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK` | `true` | 开启第二层官方 UPOS CDN 镜像回退 |
+| `FFMPEG_PATH` | 自动从 `PATH` 探测 | 可选指定 `ffmpeg` 可执行文件路径 |
+
 ## API 速览
 
 | 接口 | 说明 |
@@ -176,7 +194,12 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | `GET\|POST /api/v1/parse/{platform}` | 指定平台解析 |
 | `POST /api/v1/parse/batch` | 批量解析（单次最多 10 条；`extract_only` 仅提取链接，最多 50 条） |
 | `GET /api/v1/platforms` | 已注册平台列表 |
-| `GET /api/v1/proxy` | 防盗链流式代理（`dl=1` 触发下载） |
+| `GET /api/v1/proxy` | 防盗链流式代理（支持 `audio_url`/`audioproxyurl` 实时混流、`dl=1` 与自定义 `filename`） |
+| `GET /api/v1/bilibili/downloads/config` | 查询 B 站高速下载引擎能力（FFmpeg / 纯 Go fMP4）与默认配置 |
+| `GET\|POST /api/v1/bilibili/downloads` | 查询任务队列与汇总 / 提交单个或批量 B 站下载任务 |
+| `GET\|DELETE /api/v1/bilibili/downloads/{id}` | 查询单个任务进度 / 删除任务及可选清理本地文件 |
+| `POST /api/v1/bilibili/downloads/{id}/pause\|resume` | 暂停（保留断点）/ 恢复或重试任务 |
+| `GET\|HEAD /api/v1/bilibili/downloads/{id}/file` | 下载成品或 `?asset=` 附属文件（支持 `Range/206`、`?inline=1`、`?key=`） |
 | `/api/v1/auth/{platform}/qrcode/create\|image\|status` | 扫码登录流程 |
 | `GET /api/v1/auth/{platform}/session`、`POST /api/v1/auth/{platform}/logout` | 查询 / 清除登录会话 |
 | `GET /healthz` | 健康检查 |

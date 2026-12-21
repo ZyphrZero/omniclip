@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ZyphrZero/omniclip/internal/contract"
 	"github.com/ZyphrZero/omniclip/internal/httpx"
@@ -1208,5 +1209,236 @@ func TestExtractUnencodedURLQueryBoundaryAndSignedPlusPreservation(t *testing.T)
 	h.ServeHTTP(recSpace, reqSpace)
 	if recSpace.Code != http.StatusBadRequest {
 		t.Fatalf("expected percent-encoded space %%20 to be rejected with 400, got %d (%s)", recSpace.Code, recSpace.Body.String())
+	}
+}
+
+func TestTrailingAudioURLAndFilenameQueryExtraction(t *testing.T) {
+	rawQ := "url=https://upos-sz-mirrorhw.bilivideo.com/v.m4s?sig=a+b&e=1&audio_url=https://upos-sz-mirrorhw.bilivideo.com/a.m4s?sig=c+d&e=2&filename=%E6%B5%8B%E8%AF%95%E8%A7%86%E9%A2%91.mp4&dl=1"
+	if got := extractUnencodedURLQuery(rawQ, "url="); got != "https://upos-sz-mirrorhw.bilivideo.com/v.m4s?sig=a+b&e=1" {
+		t.Fatalf("extractUnencodedURLQuery(url) = %q", got)
+	}
+	if got := extractUnencodedURLQuery(rawQ, "audio_url="); got != "https://upos-sz-mirrorhw.bilivideo.com/a.m4s?sig=c+d&e=2" {
+		t.Fatalf("extractUnencodedURLQuery(audio_url) = %q", got)
+	}
+
+	rawB64Audio := "url=https://upos-sz-mirrorhw.bilivideo.com/v.m4s?x=1&y=2&audioproxyurl=aHR0cHM6Ly91cG9zLmJpbGl2aWRlby5jb20vYS5tNHM&filename=clip.mp4&dl=1"
+	if got := extractUnencodedURLQuery(rawB64Audio, "url="); got != "https://upos-sz-mirrorhw.bilivideo.com/v.m4s?x=1&y=2" {
+		t.Fatalf("extractUnencodedURLQuery before audioproxyurl = %q", got)
+	}
+
+	rawWithFilename := "url=https://upos-sz-mirrorhw.bilivideo.com/v.mp4?x=1&y=2&filename=my_video.mp4&dl=1"
+	if got := extractUnencodedURLQuery(rawWithFilename, "url="); got != "https://upos-sz-mirrorhw.bilivideo.com/v.mp4?x=1&y=2" {
+		t.Fatalf("extractUnencodedURLQuery before filename = %q", got)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy", nil)
+	req.URL.RawQuery = rawQ
+	params, err := extractProxyParams(req)
+	if err != nil {
+		t.Fatalf("extractProxyParams failed: %v", err)
+	}
+	if params["url"] != "https://upos-sz-mirrorhw.bilivideo.com/v.m4s?sig=a+b&e=1" {
+		t.Fatalf("params[url] = %q", params["url"])
+	}
+	if params["audio_url"] != "https://upos-sz-mirrorhw.bilivideo.com/a.m4s?sig=c+d&e=2" {
+		t.Fatalf("params[audio_url] = %q", params["audio_url"])
+	}
+	if params["filename"] != "测试视频.mp4" {
+		t.Fatalf("params[filename] = %q, want 测试视频.mp4", params["filename"])
+	}
+	if params["dl"] != "1" {
+		t.Fatalf("params[dl] = %q, want 1", params["dl"])
+	}
+}
+
+func TestCustomDownloadFilenameSanitizationAndRFC5987(t *testing.T) {
+	mp4Bytes := makeBMFFPayload("isom", []string{"isom", "mp41"}, strings.Repeat("MP4_DATA_", 8))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(mp4Bytes)
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 0)
+	target := "http://upos-sz-mirrorhw.bilivideo.com/demo.mp4"
+
+	// 1. Unicode Chinese title emits ASCII fallback + RFC 5987 filename*=UTF-8''...
+	t.Run("unicode_chinese_rfc5987", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("url", target)
+		q.Set("dl", "1")
+		q.Set("filename", "哔哩哔哩 4K 实战教程_BV1xx411c7mD")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		cd := rec.Header().Get("Content-Disposition")
+		if !strings.HasPrefix(cd, `attachment; filename="bilibili_video_`) {
+			t.Fatalf("expected ASCII fallback filename, got %q", cd)
+		}
+		const prefix = `; filename*=UTF-8''`
+		idx := strings.Index(cd, prefix)
+		if idx < 0 {
+			t.Fatalf("missing RFC 5987 filename* parameter: %q", cd)
+		}
+		decoded, err := url.PathUnescape(cd[idx+len(prefix):])
+		if err != nil {
+			t.Fatalf("PathUnescape(%q) failed: %v", cd[idx+len(prefix):], err)
+		}
+		want := "哔哩哔哩 4K 实战教程_BV1xx411c7mD.mp4"
+		if decoded != want {
+			t.Fatalf("decoded filename* = %q, want %q", decoded, want)
+		}
+	})
+
+	// 2. Pure ASCII filename emits both filename="..." and filename*=UTF-8''...
+	t.Run("pure_ascii_custom_name", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("url", target)
+		q.Set("dl", "1")
+		q.Set("filename", "Go 1.27 Demo.mp4")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+		cd := rec.Header().Get("Content-Disposition")
+		want := `attachment; filename="Go 1.27 Demo.mp4"; filename*=UTF-8''Go%201.27%20Demo.mp4`
+		if cd != want {
+			t.Fatalf("Content-Disposition = %q, want %q", cd, want)
+		}
+	})
+
+	// 3. CRLF header injection attempt is completely neutralized.
+	t.Run("crlf_header_injection", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("url", target)
+		q.Set("dl", "1")
+		q.Set("filename", "innocent\"\r\nX-Injected: evil\nSet-Cookie: pwn=1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		cd := rec.Header().Get("Content-Disposition")
+		if strings.ContainsAny(cd, "\r\n") {
+			t.Fatalf("Content-Disposition contains CR/LF: %q", cd)
+		}
+		if rec.Header().Get("X-Injected") != "" || rec.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("header injection succeeded: headers=%v", rec.Header())
+		}
+		if !strings.HasSuffix(cd, ".mp4") {
+			t.Fatalf("expected sanitized .mp4 extension, got %q", cd)
+		}
+	})
+
+	// 4. Path traversal "../../evil.exe" is neutralized and forced to safe media extension.
+	t.Run("path_traversal_evil_exe", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("url", target)
+		q.Set("dl", "1")
+		q.Set("filename", "../../evil.exe")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+		cd := rec.Header().Get("Content-Disposition")
+		if strings.Contains(cd, "..") || strings.Contains(cd, "/") || strings.Contains(cd, `\`) {
+			t.Fatalf("Content-Disposition leaked traversal characters: %q", cd)
+		}
+		if !strings.HasSuffix(cd, ".mp4") {
+			t.Fatalf("expected .mp4 extension enforcement, got %q", cd)
+		}
+		if strings.HasSuffix(strings.ToLower(cd), ".exe") || strings.HasSuffix(strings.ToLower(cd), `.exe"`) {
+			t.Fatalf("Content-Disposition must never keep executable extension: %q", cd)
+		}
+	})
+
+	// 5. Empty / dot-only / separator-only / control-only filenames fall back to default hash filename.
+	t.Run("empty_and_dot_only_fallback", func(t *testing.T) {
+		for _, bad := range []string{"", "   ", ".", "..", "...", "../../", `\\\///`, "\r\n\t", `"""`} {
+			q := url.Values{}
+			q.Set("url", target)
+			q.Set("dl", "1")
+			q.Set("filename", bad)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+			cd := rec.Header().Get("Content-Disposition")
+			if !strings.HasPrefix(cd, `attachment; filename="bilibili_video_`) || !strings.HasSuffix(cd, `.mp4"`) || strings.Contains(cd, "filename*=") {
+				t.Errorf("bad filename %q: unexpected fallback Content-Disposition %q", bad, cd)
+			}
+		}
+	})
+
+	// 6. Windows reserved device names and overly long UTF-8 titles are safely normalized.
+	t.Run("windows_reserved_and_length_cap", func(t *testing.T) {
+		if got := sanitizeDownloadFilename("CON", "mp4"); got != "_CON.mp4" {
+			t.Fatalf("sanitizeDownloadFilename(CON) = %q, want _CON.mp4", got)
+		}
+		if got := sanitizeDownloadFilename("nul.mp4", "mp4"); got != "_nul.mp4" {
+			t.Fatalf("sanitizeDownloadFilename(nul.mp4) = %q, want _nul.mp4", got)
+		}
+		longTitle := strings.Repeat("哔哩", 120) // 240 runes, 720 bytes
+		got := sanitizeDownloadFilename(longTitle, "mp4")
+		if !utf8.ValidString(got) || !strings.HasSuffix(got, ".mp4") || len(got) > maxFilenameStemBytes+4 {
+			t.Fatalf("long Unicode filename not truncated safely: valid=%v len=%d got=%q", utf8.ValidString(got), len(got), got)
+		}
+	})
+
+	// 7. Inline playback (no dl=1) MUST NOT emit Content-Disposition even if filename is passed.
+	t.Run("inline_omits_disposition", func(t *testing.T) {
+		q := url.Values{}
+		q.Set("url", target)
+		q.Set("filename", "demo.mp4")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/proxy?"+q.Encode(), nil))
+		if cd := rec.Header().Get("Content-Disposition"); cd != "" {
+			t.Fatalf("inline request should not emit Content-Disposition, got %q", cd)
+		}
+	})
+}
+
+func TestBilibiliCNRefererAutoMatching(t *testing.T) {
+	for _, host := range []string{
+		"cn-sh-ct-01-01.bilivideo.cn",
+		"upos-sz-mirrorcos.bilivideo.cn",
+		"xy1x2x3.mcdn.bilivideo.cn",
+		"upos-sz-mirrorhw.bilivideo.com",
+		"upos-sz-mirrorakam.akamaized.net",
+		"upos-hz-mirrorakam.akamaized.net",
+		"i0.hdslb.com",
+		"bili2233.cn",
+	} {
+		got := ResolvePreset("auto", host)
+		if got.Label != "bilibili" || got.Referer != "https://www.bilibili.com/" {
+			t.Errorf("ResolvePreset(auto, %q) = %+v, want bilibili preset", host, got)
+		}
+	}
+
+	if got := ResolvePreset("auto", "v16m-default.akamaized.net"); got.Label != "douyin" || got.Referer != "https://www.douyin.com/" {
+		t.Errorf("ResolvePreset(auto, v16m-default.akamaized.net) = %+v, want douyin preset", got)
+	}
+
+	var gotReferer atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer.Store(r.Header.Get("Referer"))
+		if r.Header.Get("Referer") != "https://www.bilibili.com/" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(makeBMFFPayload("isom", []string{"isom"}, "BILI_CN_OK"))
+	}))
+	defer upstream.Close()
+
+	h := newMockProxyHandler(t, upstream, nil, 0)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape("http://cn-sh-ct-01-01.bilivideo.cn/upgcxcode/demo.mp4")+"&type=auto", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bilivideo.cn proxy status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if xp := rec.Header().Get("X-Proxy"); xp != "bilibili-video-proxy" {
+		t.Fatalf("X-Proxy = %q, want bilibili-video-proxy", xp)
+	}
+	if ref, _ := gotReferer.Load().(string); ref != "https://www.bilibili.com/" {
+		t.Fatalf("upstream Referer = %q, want https://www.bilibili.com/", ref)
 	}
 }

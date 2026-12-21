@@ -1131,6 +1131,18 @@ code {
   border-color: var(--border-subtle);
 }
 
+.badge-bili {
+  background: linear-gradient(135deg, rgba(251, 114, 153, 0.16), rgba(0, 174, 236, 0.16));
+  color: #fb7299;
+  border-color: rgba(251, 114, 153, 0.36);
+}
+
+[data-theme="light"] .badge-bili {
+  color: #db2777;
+  background: linear-gradient(135deg, rgba(251, 114, 153, 0.12), rgba(0, 174, 236, 0.12));
+  border-color: rgba(219, 39, 119, 0.28);
+}
+
 /* ---------- Alert Banner ---------- */
 .alert-banner {
   display: flex;
@@ -1972,6 +1984,782 @@ code {
   border-color: var(--accent-border);
   color: var(--accent-text);
   background: var(--accent-soft);
+}
+
+/* ==========================================================================
+   Bilibili Enhanced Result Controls (VIP, Tiers, Engine Panel, Episodes)
+   ========================================================================== */
+.bili-vip-banner {
+  margin-bottom: 0;
+}
+
+.bili-vip-text strong {
+  display: block;
+  font-size: 0.86rem;
+}
+
+.bili-vip-text p {
+  margin: 3px 0 0;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.bili-avail-qualities {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.bili-avail-label {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.bili-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+}
+
+.bili-tier-pill.is-unlocked {
+  cursor: pointer;
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  transition: filter 0.15s var(--ease);
+}
+
+.bili-tier-pill.is-unlocked:hover {
+  filter: brightness(1.1);
+}
+
+.bili-tier-pill.is-locked {
+  opacity: 0.75;
+  color: var(--warning);
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+}
+
+.bili-audio-list {
+  max-height: 190px;
+}
+
+/* Collapsible Bilibili High-Speed Download Panel inside Result Card */
+.bili-dl-panel {
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+}
+
+.bili-dl-panel-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  background: linear-gradient(90deg, rgba(251, 114, 153, 0.08), rgba(0, 174, 236, 0.06) 55%, transparent);
+}
+
+.bili-dl-panel-summary::-webkit-details-marker {
+  display: none;
+}
+
+.bili-dl-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bili-dl-summary-left strong {
+  font-size: 0.92rem;
+}
+
+.bili-dl-stream-summary {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+}
+
+.bili-dl-summary-hint {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.bili-dl-panel-body {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bili-dl-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+
+.bili-dl-template-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(240px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.bili-cdn-switch {
+  align-self: center;
+}
+
+.bili-dl-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.bili-dl-extras-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.bili-dl-extras-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  align-items: center;
+}
+
+.bili-extra-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bili-extra-pill {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 0.78rem;
+}
+
+.bili-extra-fmt {
+  width: auto;
+  min-width: 74px;
+  height: 32px;
+  padding: 3px 28px 3px 9px;
+  font-size: 0.76rem;
+}
+
+.bili-extra-fmt:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.bili-dl-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Unified Episode / Collection Selector */
+.bili-episodes-section {
+  padding: 15px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bili-episodes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.bili-episodes-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bili-episodes-title-wrap strong {
+  font-size: 0.92rem;
+}
+
+.bili-episodes-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bili-ep-sel-count {
+  font-size: 0.76rem;
+  font-weight: 650;
+  color: var(--text-secondary);
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bili-ep-search {
+  height: 34px;
+  font-size: 0.84rem;
+}
+
+.bili-episodes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.bili-ep-item {
+  display: flex;
+  align-items: stretch;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  overflow: hidden;
+  transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
+}
+
+.bili-ep-item:hover {
+  border-color: var(--accent-border);
+}
+
+.bili-ep-item.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.bili-ep-item.is-checked {
+  border-color: rgba(251, 114, 153, 0.45);
+}
+
+.bili-ep-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 9px;
+  border-right: 1px solid var(--border-subtle);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bili-ep-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.bili-ep-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+
+.bili-ep-title {
+  font-size: 0.81rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bili-ep-meta {
+  font-size: 0.71rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.bili-ep-badge {
+  align-self: flex-start;
+  margin-top: 3px;
+  padding: 1px 7px;
+  font-size: 0.67rem;
+}
+
+.bili-ep-empty {
+  grid-column: 1 / -1;
+  margin: 12px 0;
+  text-align: center;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+/* ==========================================================================
+   Bilibili High-Speed Download Queue Panel (#panel-downloads)
+   ========================================================================== */
+.bili-cap-bar {
+  margin-bottom: 16px;
+}
+
+.bili-cap-bar:empty {
+  display: none;
+}
+
+.bili-cap-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 11px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.bili-dl-quick-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bili-quick-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+}
+
+.bili-quick-head strong {
+  font-size: 0.94rem;
+}
+
+.bili-quick-textarea {
+  min-height: 76px;
+}
+
+.bili-quick-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 10px;
+}
+
+.bili-quick-more {
+  margin-top: 0;
+}
+
+.bili-quick-more-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bili-field-wide {
+  grid-column: span 2;
+}
+
+.bili-dl-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+  margin-bottom: 14px;
+}
+
+.bili-dl-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s var(--ease);
+}
+
+.bili-dl-filter-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.bili-dl-filter-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.bili-dl-filter-btn .filter-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.bili-dl-filter-btn.is-active .filter-count {
+  background: var(--accent);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.bili-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bili-task-list:empty {
+  display: none;
+}
+
+.bili-task-card {
+  display: grid;
+  grid-template-columns: 164px minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px;
+  transition: border-color 0.16s var(--ease), box-shadow 0.16s var(--ease);
+}
+
+.bili-task-card:hover {
+  border-color: var(--border-strong);
+}
+
+.bili-task-card.is-failed {
+  border-color: var(--danger-border);
+}
+
+.bili-task-card.is-completed {
+  border-color: var(--success-border);
+}
+
+.bili-task-cover {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  align-self: start;
+}
+
+.bili-task-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.bili-task-cover-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.8rem;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.bili-task-cover-tag {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.67rem;
+  font-weight: 700;
+  background: rgba(15, 23, 42, 0.72);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.bili-task-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.bili-task-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.bili-task-title-wrap {
+  min-width: 0;
+  flex: 1;
+}
+
+.bili-task-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.bili-task-sub {
+  margin-top: 3px;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.is-live-pill {
+  position: relative;
+}
+
+.bili-task-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bili-task-badges .badge {
+  padding: 2px 8px;
+  font-size: 0.71rem;
+}
+
+.bili-task-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bili-progress-track {
+  height: 9px;
+}
+
+.bili-progress-fill.is-animated {
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.18) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.18) 50%,
+    rgba(255, 255, 255, 0.18) 75%,
+    transparent 75%,
+    transparent
+  ),
+  var(--gradient-brand);
+  background-size: 28px 28px, 100% 100%;
+  animation: biliProgressStripe 1.1s linear infinite;
+}
+
+@keyframes biliProgressStripe {
+  from {
+    background-position: 0 0, 0 0;
+  }
+  to {
+    background-position: 28px 0, 0 0;
+  }
+}
+
+.bili-progress-fill.is-completed {
+  background: var(--success);
+  box-shadow: 0 0 10px var(--success-soft);
+}
+
+.bili-progress-fill.is-paused {
+  background: var(--warning);
+  box-shadow: none;
+}
+
+.bili-progress-fill.is-failed {
+  background: var(--danger);
+  box-shadow: none;
+}
+
+.bili-task-telemetry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  flex-wrap: wrap;
+  font-size: 0.77rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.bili-task-tele-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bili-task-pct {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.bili-task-speed {
+  color: var(--accent-text);
+  font-weight: 650;
+}
+
+.bili-task-filename {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.bili-task-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 0.79rem;
+  word-break: break-word;
+}
+
+.bili-task-warnings {
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  font-size: 0.78rem;
+  color: var(--text-primary);
+}
+
+.bili-task-warnings summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--warning);
+}
+
+.bili-task-warnings ul {
+  margin: 6px 0 2px;
+  padding-left: 18px;
+  color: var(--text-secondary);
+}
+
+.bili-task-warnings li {
+  margin-bottom: 3px;
+  word-break: break-word;
+}
+
+.bili-task-assets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bili-task-assets-label {
+  font-size: 0.75rem;
+  font-weight: 650;
+  color: var(--text-muted);
+}
+
+.bili-asset-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  text-decoration: none;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  color: var(--accent-text);
+  max-width: 280px;
+  transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
+}
+
+.bili-asset-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bili-asset-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.bili-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.bili-delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
 }
 
 /* NetEase Music Studio */
@@ -3456,8 +4244,21 @@ code {
 
 @media (max-width: 920px) {
   .video-stage-grid,
-  .music-studio {
+  .music-studio,
+  .bili-dl-template-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bili-field-wide {
+    grid-column: span 1;
+  }
+
+  .bili-task-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bili-task-cover {
+    max-width: 240px;
   }
 
   .hide-sm {
@@ -3558,6 +4359,22 @@ code {
   /* Icon-only download buttons on narrow screens (video / image icons differ) */
   .lightbox-actions .btn span {
     display: none;
+  }
+
+  .bili-dl-actions .btn {
+    flex: 1;
+  }
+
+  .bili-episodes-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bili-task-cover {
+    max-width: none;
+  }
+
+  .bili-task-filename {
+    max-width: 100%;
   }
 
   .toast-container {

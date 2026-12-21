@@ -371,6 +371,7 @@ func TestQRCodeLoginLifecyclePersistenceAndRedaction(t *testing.T) {
 		pollHits atomic.Int32
 		spiHits  atomic.Int32
 		navHits  atomic.Int32
+		exitHits atomic.Int32
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -463,6 +464,23 @@ func TestQRCodeLoginLifecyclePersistenceAndRedaction(t *testing.T) {
 					"face":    "http://i0.hdslb.com/bfs/face/demo.jpg",
 				},
 			})
+
+		case origHost == "passport.bilibili.com" && r.URL.Path == "/login/exit/v2":
+			exitHits.Add(1)
+			if r.Method != http.MethodPost {
+				t.Errorf("/login/exit/v2 expected POST, got %s", r.Method)
+			}
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("/login/exit/v2 ParseForm failed: %v", err)
+			}
+			if gotCSRF := r.FormValue("biliCSRF"); gotCSRF != secretBiliJCT {
+				t.Errorf("/login/exit/v2 biliCSRF = %q, want %q", gotCSRF, secretBiliJCT)
+			}
+			ck := r.Header.Get("Cookie")
+			if !strings.Contains(ck, "SESSDATA="+secretSessData) || !strings.Contains(ck, "bili_jct="+secretBiliJCT) {
+				t.Errorf("/login/exit/v2 missing session cookies: %q", ck)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "status": true, "data": map[string]any{}})
 
 		default:
 			t.Errorf("unexpected request: %s %s%s", r.Method, origHost, r.URL.RequestURI())
@@ -610,9 +628,12 @@ func TestQRCodeLoginLifecyclePersistenceAndRedaction(t *testing.T) {
 		t.Fatalf("unexpected reloaded CookieHeader: %q", hdr)
 	}
 
-	// 10. Logout wipes memory and removes persisted session file.
+	// 10. Logout notifies Passport /login/exit/v2 best-effort, wipes memory, and removes persisted session file.
 	if err := p.LogoutAuthSession(); err != nil {
 		t.Fatalf("LogoutAuthSession failed: %v", err)
+	}
+	if exitHits.Load() != 1 {
+		t.Fatalf("expected 1 POST /login/exit/v2 call on logout, got %d", exitHits.Load())
 	}
 	afterLogout := p.GetAuthSession().(AuthSessionInfo)
 	if afterLogout.LoggedIn || afterLogout.Persisted {
@@ -620,6 +641,53 @@ func TestQRCodeLoginLifecyclePersistenceAndRedaction(t *testing.T) {
 	}
 	if _, err := os.Stat(sessFile); !os.IsNotExist(err) {
 		t.Fatalf("expected session file removed after logout, stat err=%v", err)
+	}
+}
+
+func TestQRCodeLogoutBestEffortFailureStillClearsLocalSession(t *testing.T) {
+	sessionDir := t.TempDir()
+	var exitHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(httpxtest.HeaderOriginalHost) == "passport.bilibili.com" && r.URL.Path == "/login/exit/v2" {
+			exitHits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":-500,"message":"upstream error"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	p := NewWithOptions(Options{
+		Client:       httpxtest.NewHostRewriteClient(srv),
+		EnableQRAuth: true,
+		SessionDir:   sessionDir,
+	})
+	t.Cleanup(func() { _ = p.Close() })
+
+	if err := p.SessionStore().Save([]StoredCookie{
+		{Name: "SESSDATA", Value: "logout_fail_sess", Domain: ".bilibili.com", Path: "/", Secure: true},
+		{Name: "bili_jct", Value: "logout_fail_csrf", Domain: ".bilibili.com", Path: "/"},
+	}, "", &AuthUserSummary{UserID: "12345"}); err != nil {
+		t.Fatalf("Save session failed: %v", err)
+	}
+	sessFile := filepath.Join(sessionDir, bilibiliSessionFileName)
+	if _, err := os.Stat(sessFile); err != nil {
+		t.Fatalf("expected persisted session file: %v", err)
+	}
+
+	if err := p.LogoutAuthSession(); err != nil {
+		t.Fatalf("LogoutAuthSession must succeed locally even when remote exit returns 500, got %v", err)
+	}
+	if exitHits.Load() != 1 {
+		t.Fatalf("expected 1 remote /login/exit/v2 attempt, got %d", exitHits.Load())
+	}
+	if info := p.GetAuthSession().(AuthSessionInfo); info.LoggedIn || info.Persisted {
+		t.Fatalf("expected local session cleared after failed remote logout, got %+v", info)
+	}
+	if _, err := os.Stat(sessFile); !os.IsNotExist(err) {
+		t.Fatalf("expected local session file deleted after failed remote logout, stat err=%v", err)
 	}
 }
 

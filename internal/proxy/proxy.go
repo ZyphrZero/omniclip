@@ -15,11 +15,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ZyphrZero/omniclip/internal/contract"
 	"github.com/ZyphrZero/omniclip/internal/httpx"
@@ -78,6 +81,8 @@ type Config struct {
 	IdleTimeout time.Duration
 	// UserAgent sets the upstream User-Agent header (default httpx.DesktopUA).
 	UserAgent string
+	// Logger optionally overrides the structured logger used for post-header stream errors (default slog.Default()).
+	Logger *slog.Logger
 }
 
 // Handler is an http.Handler serving streaming media proxy requests.
@@ -88,6 +93,7 @@ type Handler struct {
 	streamTimeout time.Duration
 	idleTimeout   time.Duration
 	userAgent     string
+	logger        *slog.Logger
 }
 
 // NewHandler creates a streaming anti-hotlink proxy Handler.
@@ -114,6 +120,10 @@ func NewHandler(cfg Config) *Handler {
 	ua := cfg.UserAgent
 	if ua == "" {
 		ua = httpx.DesktopUA
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 
 	rt := cfg.Transport
@@ -150,6 +160,7 @@ func NewHandler(cfg Config) *Handler {
 		streamTimeout: timeout,
 		idleTimeout:   idleTimeout,
 		userAgent:     ua,
+		logger:        logger,
 	}
 }
 
@@ -203,6 +214,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	preset := ResolvePreset(params["type"], parsedTarget.Hostname())
 	mediaHint := strings.ToLower(strings.TrimSpace(params["mediatype"]))
 	wantDownload := parseDownloadFlag(params["dl"], params["download"])
+	customFilename := params["filename"]
 
 	// Optional streaming fMP4 audio+video mux mode (used for Bilibili DASH 1080P/4K downloads).
 	rawAudioInput := strings.TrimSpace(params["audio_url"])
@@ -229,7 +241,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		audioPreset := ResolvePreset(params["type"], parsedAudio.Hostname())
-		h.serveFMP4Mux(w, r, parsedTarget.String(), parsedAudio.String(), preset, audioPreset, wantDownload)
+		h.serveFMP4Mux(w, r, parsedTarget.String(), parsedAudio.String(), preset, audioPreset, wantDownload, customFilename)
 		return
 	}
 
@@ -396,8 +408,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if wantDownload {
 		ext := inferFileExtension(contentType, resolvedMedia, finalURL)
-		filename := fmt.Sprintf("%s_%s_%s.%s", preset.Label, resolvedMedia, shortSHA256(targetURL), ext)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		fallbackName := fmt.Sprintf("%s_%s_%s.%s", preset.Label, resolvedMedia, shortSHA256(targetURL), ext)
+		w.Header().Set("Content-Disposition", buildAttachmentDisposition(customFilename, fallbackName, ext))
 	}
 
 	statusOut := resp.StatusCode
@@ -424,6 +436,7 @@ func (h *Handler) serveFMP4Mux(
 	videoPreset platformPreset,
 	audioPreset platformPreset,
 	wantDownload bool,
+	customFilename string,
 ) {
 	ctx, wd := startIdleWatchdog(r.Context(), h.idleTimeout)
 	defer wd.Stop()
@@ -514,18 +527,20 @@ func (h *Handler) serveFMP4Mux(
 		return
 	}
 
+	fallbackName := fmt.Sprintf("%s_video_%s.mp4", videoPreset.Label, shortSHA256(videoURL+"|"+audioURL))
+
 	if r.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "video/mp4")
 		w.Header().Set("X-Proxy", fmt.Sprintf("%s-video-mux-proxy", videoPreset.Label))
 		if wantDownload {
-			filename := fmt.Sprintf("%s_video_%s.mp4", videoPreset.Label, shortSHA256(videoURL+"|"+audioURL))
-			w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+			w.Header().Set("Content-Disposition", buildAttachmentDisposition(customFilename, fallbackName, "mp4"))
 		}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	muxSession, err := prepareFMP4Mux(
+		ctx,
 		&activityReader{r: vRes.resp.Body, wd: wd},
 		&activityReader{r: aRes.resp.Body, wd: wd},
 	)
@@ -541,11 +556,15 @@ func (h *Handler) serveFMP4Mux(
 	w.Header().Set("Content-Type", "video/mp4")
 	w.Header().Set("X-Proxy", fmt.Sprintf("%s-video-mux-proxy", videoPreset.Label))
 	if wantDownload {
-		filename := fmt.Sprintf("%s_video_%s.mp4", videoPreset.Label, shortSHA256(videoURL+"|"+audioURL))
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.Header().Set("Content-Disposition", buildAttachmentDisposition(customFilename, fallbackName, "mp4"))
 	}
 	w.WriteHeader(http.StatusOK)
-	_ = muxSession.streamTo(w)
+	if streamErr := muxSession.streamTo(ctx, w); streamErr != nil && !errors.Is(r.Context().Err(), context.Canceled) {
+		h.logger.Warn("proxy fmp4 mux stream terminated with error",
+			slog.String("preset", videoPreset.Label),
+			slog.String("error", sanitizeErrorForLog(streamErr)),
+		)
+	}
 }
 
 func (h *Handler) fetchWithManualRedirects(
@@ -696,7 +715,8 @@ func ResolvePreset(typeParam, hostname string) platformPreset {
 	switch {
 	case containsAny(h, "weibo", "weibocdn", "sinaimg"):
 		return presets["weibo"]
-	case containsAny(h, "bilivideo", "bilibili", "hdslb", "b23"):
+	case containsAny(h, "bilivideo.cn", "bilivideo", "bilibili", "bili2233", "hdslb", "b23", "acgvideo") ||
+		(strings.HasPrefix(h, "upos-") && strings.HasSuffix(h, ".akamaized.net")):
 		return presets["bilibili"]
 	case containsAny(h, "rednotecdn", "rednote"):
 		return presets["rednote"]
@@ -1176,29 +1196,28 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 		}
 	}
 	// Preserve raw unencoded query tail if caller passed `?url=https://example.com/a.mp4?x=1&y=2`
-	// without percent-encoding `&`, and preserve literal `+` in signed CDN URLs so guard.ValidateURL
-	// never rejects `+` decoded as space (0x20).
+	// or `?audio_url=...` without percent-encoding `&`, and preserve literal `+` in signed CDN URLs
+	// so guard.ValidateURL never rejects `+` decoded as space (0x20).
 	if rawQ := r.URL.RawQuery; rawQ != "" {
-		if u := extractUnencodedURLQuery(rawQ, "url="); u != "" {
-			if parsedInner, err := url.Parse(out["url"]); err == nil && parsedInner.Scheme != "" {
-				// Standard query worked; check if unknown query keys look like inner CDN params rather than proxy params
-				// or if standard query decoding turned a literal '+' in the URL into a space.
-				knownProxyKeys := map[string]bool{
-					"url": true, "proxyurl": true, "audio_url": true, "audioproxyurl": true,
-					"type": true, "mediatype": true, "dl": true, "download": true, "key": true,
+		hasForeignKey := false
+		if strings.Contains(rawQ, "&") {
+			for k := range out {
+				if !knownProxyKeys[k] {
+					hasForeignKey = true
+					break
 				}
-				hasForeignKey := false
-				if strings.Contains(rawQ, "&") {
-					for k := range out {
-						if !knownProxyKeys[k] {
-							hasForeignKey = true
-							break
-						}
+			}
+		}
+		for _, urlKey := range []string{"url", "audio_url"} {
+			if out[urlKey] == "" {
+				continue
+			}
+			if u := extractUnencodedURLQuery(rawQ, urlKey+"="); u != "" {
+				if parsedInner, err := url.Parse(out[urlKey]); err == nil && parsedInner.Scheme != "" {
+					plusDecodedToSpace := strings.Contains(out[urlKey], " ") && !strings.Contains(u, " ") && strings.Contains(u, "+")
+					if hasForeignKey || plusDecodedToSpace {
+						out[urlKey] = u
 					}
-				}
-				plusDecodedToSpace := strings.Contains(out["url"], " ") && !strings.Contains(u, " ") && strings.Contains(u, "+")
-				if hasForeignKey || plusDecodedToSpace {
-					out["url"] = u
 				}
 			}
 		}
@@ -1236,8 +1255,14 @@ func extractProxyParams(r *http.Request) (map[string]string, error) {
 	return out, nil
 }
 
+var knownProxyKeys = map[string]bool{
+	"url": true, "proxyurl": true, "audio_url": true, "audioproxyurl": true,
+	"type": true, "mediatype": true, "dl": true, "download": true, "key": true, "filename": true,
+}
+
 var knownTrailingProxyKeys = map[string]bool{
-	"type": true, "mediatype": true, "dl": true, "download": true, "key": true, "proxyurl": true,
+	"url": true, "proxyurl": true, "audio_url": true, "audioproxyurl": true,
+	"type": true, "mediatype": true, "dl": true, "download": true, "key": true, "filename": true,
 }
 
 func findProxyQueryParamValueStart(rawQuery, keyPrefix string) int {
@@ -1341,6 +1366,221 @@ func fromHexChar(c byte) int {
 func shortSHA256(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:8])
+}
+
+const (
+	maxFilenameStemBytes = 160
+	maxFilenameStemRunes = 100
+)
+
+var windowsReservedDeviceNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
+// buildAttachmentDisposition formats a Content-Disposition attachment header.
+// When rawFilename is empty or sanitizes to empty, it preserves the legacy ASCII fallback header.
+// When rawFilename sanitizes to a non-empty name, it emits both an ASCII fallback `filename="..."`
+// and an RFC 5987 `filename*=UTF-8”...` parameter.
+func buildAttachmentDisposition(rawFilename, fallbackASCII, ext string) string {
+	sanitized := sanitizeDownloadFilename(rawFilename, ext)
+	if sanitized == "" {
+		return fmt.Sprintf(`attachment; filename="%s"`, fallbackASCII)
+	}
+	asciiName := fallbackASCII
+	if isSafeHeaderASCIIFilename(sanitized) {
+		asciiName = sanitized
+	}
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, encodeRFC5987(sanitized))
+}
+
+// sanitizeDownloadFilename strictly neutralizes header injection, path traversal, Windows-illegal
+// characters, and excessive lengths, returning "" when no safe filename stem remains.
+func sanitizeDownloadFilename(raw, ext string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	ext = strings.ToLower(strings.TrimLeft(strings.TrimSpace(ext), "."))
+
+	var b strings.Builder
+	b.Grow(len(raw))
+	prevSpace := false
+	for _, r := range raw {
+		if r == utf8.RuneError || r < 0x20 || r == 0x7f || unicode.IsControl(r) || isBidiControlRune(r) {
+			continue
+		}
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '\'', '<', '>', '|', ';':
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+
+	s := b.String()
+	// Collapse/neutralize any ".." traversal tokens anywhere in the filename.
+	for strings.Contains(s, "..") {
+		s = strings.ReplaceAll(s, "..", "")
+	}
+	s = collapseSpaces(s)
+	s = strings.TrimLeft(s, ". ")
+	s = strings.TrimRight(s, ". ")
+	if s == "" {
+		return ""
+	}
+
+	// Detect whether the sanitized name already carries a matching safe extension.
+	stem := s
+	suffix := ""
+	if ext != "" {
+		lower := strings.ToLower(s)
+		switch {
+		case strings.HasSuffix(lower, "."+ext):
+			stem = s[:len(s)-len(ext)-1]
+			suffix = "." + ext
+		case ext == "jpg" && strings.HasSuffix(lower, ".jpeg"):
+			stem = s[:len(s)-len(".jpeg")]
+			suffix = ".jpg"
+		default:
+			suffix = "." + ext
+		}
+	}
+
+	stem = strings.Trim(stem, ". ")
+	if stem == "" {
+		return ""
+	}
+
+	// Neutralize Windows reserved device names (e.g. CON, NUL, COM1) before first dot.
+	firstSeg := stem
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		firstSeg = stem[:dot]
+	}
+	if _, reserved := windowsReservedDeviceNames[strings.ToUpper(strings.TrimSpace(firstSeg))]; reserved {
+		stem = "_" + stem
+	}
+
+	stem = truncateUTF8Safe(stem, maxFilenameStemBytes, maxFilenameStemRunes)
+	stem = strings.TrimRight(stem, ". ")
+	if stem == "" {
+		return ""
+	}
+	return stem + suffix
+}
+
+func isBidiControlRune(r rune) bool {
+	return (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) || r == 0x200E || r == 0x200F || r == 0xFEFF
+}
+
+func collapseSpaces(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		if r == ' ' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateUTF8Safe(s string, maxBytes, maxRunes int) string {
+	if len(s) <= maxBytes && utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	var (
+		bytesUsed int
+		runesUsed int
+		cut       int
+	)
+	for i, r := range s {
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			rl = 1
+		}
+		if bytesUsed+rl > maxBytes || runesUsed+1 > maxRunes {
+			break
+		}
+		bytesUsed += rl
+		runesUsed++
+		cut = i + rl
+	}
+	return s[:cut]
+}
+
+func isSafeHeaderASCIIFilename(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == ';' || c == '/' {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeRFC5987 percent-encodes s per RFC 5987 Section 3.2.1 (`attr-char`).
+func encodeRFC5987(s string) string {
+	const hexUpper = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isRFC5987AttrChar(c) {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexUpper[c>>4])
+			b.WriteByte(hexUpper[c&0x0f])
+		}
+	}
+	return b.String()
+}
+
+func isRFC5987AttrChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '&', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeErrorForLog(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr != nil {
+		if urlErr.Err != nil {
+			return urlErr.Op + ": " + urlErr.Err.Error()
+		}
+		return urlErr.Op + ": upstream error"
+	}
+	return err.Error()
 }
 
 func stripControlChars(s string) string {

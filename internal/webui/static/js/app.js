@@ -8,10 +8,11 @@ import {
   onUnauthorized,
   saveCredentials,
 } from "./api.js";
-import { detectPlatformHint, getPlatformLabel, showToast } from "./platforms.js";
+import { detectPlatformHint, getPlatformLabel, isBareBilibiliId, showToast } from "./platforms.js";
 import { renderMediaResultCard } from "./media-renderer.js";
 import { initBatchAndHomeControllers, openDetailModalWithMedia } from "./batch-home.js";
 import { initAuthController } from "./auth-modal.js";
+import { initBilibiliDownloadsController } from "./bilibili-downloads.js";
 
 const THEME_STORAGE_KEY = "sv_studio_theme";
 
@@ -49,11 +50,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const panels = {
     single: document.getElementById("panel-single"),
     batch: document.getElementById("panel-batch"),
+    downloads: document.getElementById("panel-downloads"),
     douyinhome: document.getElementById("panel-douyinhome"),
     auth: document.getElementById("panel-auth"),
   };
 
   let authCtrl = null;
+  let biliDownloadsCtrl = null;
 
   let currentTab = "single";
 
@@ -86,6 +89,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (tabName === "auth" && authCtrl) {
       authCtrl.refreshAllSessions();
+    }
+    if (biliDownloadsCtrl) {
+      biliDownloadsCtrl.setTabActive(tabName === "downloads");
     }
   }
 
@@ -159,6 +165,8 @@ document.addEventListener("DOMContentLoaded", () => {
     showToast("访问密钥与请求凭证已在当前会话生效", "success");
     await bootstrapServerMetadata();
     authCtrl?.refreshAllSessions();
+    biliDownloadsCtrl?.refreshConfig();
+    biliDownloadsCtrl?.refreshTasks({ silent: true });
   });
 
   document.getElementById("btnClearCredentials")?.addEventListener("click", () => {
@@ -183,12 +191,27 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // --- Sub-Controllers ---
   authCtrl = initAuthController();
+  biliDownloadsCtrl = initBilibiliDownloadsController({
+    onNavigateTab: switchTab,
+  });
+
+  const handleSubmitBilibiliDownload = async (payload, opts = {}) => {
+    if (detailModal && !detailModal.hidden && opts.navigateToTab !== false) {
+      detailModal.hidden = true;
+    }
+    return biliDownloadsCtrl.submitDownloadTask(payload, opts);
+  };
 
   initBatchAndHomeControllers({
     openWorkDetailModal: (media, opts) =>
       openDetailModalWithMedia(media, {
         ...opts,
-        onNavigateTab: switchTab,
+        biliDownloadConfig: biliDownloadsCtrl.getConfig(),
+        onSubmitBilibiliDownload: handleSubmitBilibiliDownload,
+        onNavigateTab: (tab) => {
+          if (detailModal) detailModal.hidden = true;
+          switchTab(tab);
+        },
       }),
     onNavigateTab: switchTab,
   });
@@ -213,6 +236,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const optBiliPage = document.getElementById("optBiliPage");
   const optQuality = document.getElementById("optQuality");
   const optCodec = document.getElementById("optCodec");
+  const optStreamFormat = document.getElementById("optStreamFormat");
   const optImageFormat = document.getElementById("optImageFormat");
   const optDoubaoMode = document.getElementById("optDoubaoMode");
   const optProbeSize = document.getElementById("optProbeSize");
@@ -230,8 +254,9 @@ document.addEventListener("DOMContentLoaded", () => {
         optCommentPages?.value ||
         optNeteaseLevel?.value ||
         optBiliPage?.value ||
-        optQuality?.value ||
+        (optQuality?.value && optQuality.value !== "auto") ||
         optCodec?.value ||
+        (optStreamFormat?.value && optStreamFormat.value !== "auto") ||
         optImageFormat?.value ||
         optDoubaoMode?.value ||
         optProbeSize?.checked ||
@@ -248,6 +273,7 @@ document.addEventListener("DOMContentLoaded", () => {
     optBiliPage,
     optQuality,
     optCodec,
+    optStreamFormat,
     optImageFormat,
     optDoubaoMode,
     optProbeSize,
@@ -326,8 +352,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (optCommentPages?.value) body.comment_max_pages = String(optCommentPages.value).trim();
     if (optNeteaseLevel?.value) body.level = optNeteaseLevel.value;
     if (optBiliPage?.value) body.p = String(optBiliPage.value).trim();
-    if (optQuality?.value) body.quality = optQuality.value;
+    if (optQuality?.value && optQuality.value !== "auto") body.quality = optQuality.value;
     if (optCodec?.value) body.codec = optCodec.value;
+    if (optStreamFormat?.value && optStreamFormat.value !== "auto") body.format = optStreamFormat.value;
     if (optImageFormat?.value) body.image_format = optImageFormat.value;
     if (optDoubaoMode?.value) body.mode = optDoubaoMode.value;
     if (optProbeSize?.checked) body.probe_size = "1";
@@ -348,7 +375,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     // If user pasted a Douyin user profile homepage URL in auto mode, route smoothly or inform
-    const hinted = detectPlatformHint(rawInput);
+    const effectiveInput = String(body.url || rawInput || "").trim();
+    const hinted = detectPlatformHint(effectiveInput);
     if (selectedPlat === "auto" && hinted === "douyinhome") {
       const dyHomeInput = document.getElementById("dyHomeInput");
       if (dyHomeInput) dyHomeInput.value = rawInput;
@@ -357,9 +385,17 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
+    // Bare Bilibili IDs (BV/av/ep/ss/md/ml) are not URLs, so route directly to `/api/v1/parse/bilibili` with `id`.
+    const isBareBiliAuto = selectedPlat === "auto" && hinted === "bilibili" && isBareBilibiliId(effectiveInput);
+    if (isBareBiliAuto) {
+      body.id = effectiveInput;
+    }
+
     const endpoint =
       selectedPlat === "auto"
-        ? "/api/v1/parse"
+        ? isBareBiliAuto
+          ? "/api/v1/parse/bilibili"
+          : "/api/v1/parse"
         : `/api/v1/parse/${encodeURIComponent(selectedPlat)}`;
 
     btnSubmitSingle.disabled = true;
@@ -414,11 +450,28 @@ document.addEventListener("DOMContentLoaded", () => {
       renderMediaResultCard(media, {
         rawResponse,
         platform,
+        sourceUrl: rawInput,
+        biliDownloadConfig: biliDownloadsCtrl?.getConfig(),
         onNavigateTab: switchTab,
+        onSubmitBilibiliDownload: handleSubmitBilibiliDownload,
         onReparseWithParams: (extraParams) => {
-          if (rawInput && singleInput) singleInput.value = rawInput;
+          if (extraParams.url) {
+            if (singleInput) {
+              singleInput.value = extraParams.url;
+              updateDetectedHint();
+            }
+            if (optBiliPage) optBiliPage.value = extraParams.p ? String(extraParams.p) : "";
+          } else {
+            if (rawInput && singleInput) singleInput.value = rawInput;
+            if (extraParams.p && optBiliPage) optBiliPage.value = extraParams.p;
+          }
           if (extraParams.level && optNeteaseLevel) optNeteaseLevel.value = extraParams.level;
-          if (extraParams.p && optBiliPage) optBiliPage.value = extraParams.p;
+          if (extraParams.quality && optQuality) {
+            const hasOpt = Array.from(optQuality.options).some((o) => o.value === extraParams.quality);
+            if (hasOpt) optQuality.value = extraParams.quality;
+          }
+          if (extraParams.codec && optCodec) optCodec.value = extraParams.codec;
+          if (extraParams.format && optStreamFormat) optStreamFormat.value = extraParams.format;
           syncAdvActiveBadge();
           executeSingleParse(extraParams);
         },
@@ -590,7 +643,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Deep link: `/ui?tab=batch|douyinhome|auth` opens the matching module directly
+  // Deep link: `/ui?tab=batch|downloads|douyinhome|auth` opens the matching module directly
   const initialTab = new URLSearchParams(window.location.search).get("tab");
   if (initialTab && initialTab !== "single" && panels[initialTab]) {
     switchTab(initialTab, { updateUrl: false });
@@ -599,4 +652,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Initial probe
   bootstrapServerMetadata();
   if (initialTab !== "auth") authCtrl.refreshAllSessions();
+  if (initialTab !== "downloads") {
+    biliDownloadsCtrl.refreshConfig();
+    biliDownloadsCtrl.refreshTasks({ silent: true });
+  }
 });

@@ -10,7 +10,8 @@ info:
     - **特殊 HTTP 状态码接口**：
       - 流式媒体代理（`/api/v1/proxy`）在异常时返回对应 HTTP 状态码（`400` / `405` / `416` / `502` / `504` 或上游错误状态码）与 3.0 失败 JSON。
       - 二维码二进制图像（`/api/v1/auth/{platform}/qrcode/image`）成功返回 HTTP `200`（`image/png`），失败返回对应 HTTP 状态码（`400` / `401` / `404` / `405` / `429` / `500` / `504`）与 3.0 失败 JSON。
-      - 认证跨站防护：未配置 `API_KEY` 时，`/api/v1/auth/*` 不下发通配 `Access-Control-Allow-Origin: *`，且拒绝携带 `Sec-Fetch-Site: cross-site` 的请求（HTTP `403` + `code: 401`）。
+      - B 站成品及附属文件下载（`/api/v1/bilibili/downloads/{id}/file`）支持原生 `Range` / `206 Partial Content` / `HEAD` 与 RFC 5987 文件名；文件不存在或参数非法时返回对应 HTTP 状态码（`400` / `404` / `405` / `416` / `500`）与 3.0 失败 JSON。
+      - 认证与下载跨站防护：未配置 `API_KEY` 时，`/api/v1/auth/*` 与 `/api/v1/bilibili/downloads/*` 均不下发通配 `Access-Control-Allow-Origin: *`；`/api/v1/auth/*` 拒绝 `Sec-Fetch-Site: cross-site`，`/api/v1/bilibili/downloads/*` 的 `POST` / `DELETE` 写操作拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin`（HTTP `403` + `code: 401`）。
       - OpenAPI 规范端点（`/openapi.yaml`、`/api/v1/openapi.yaml`）仅允许 `GET` / `HEAD`，其余方法返回 HTTP `405`。
     - **可选鉴权（`API_KEY`）**：当服务端设置了 `API_KEY` 环境变量时，除 `/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 外均需通过 `X-API-Key` 请求头（推荐）、`Authorization: Bearer <KEY>` 或 `?key=<KEY>` 查询参数提供密钥；未设置 `API_KEY` 时可匿名访问。
     - **限流与超时**：
@@ -40,7 +41,9 @@ tags:
   - name: "流式媒体代理"
     description: "零缓冲防盗链（403）流式代理，内置 SSRF 防护、Range/206 拖动播放与多平台自动 Referer 匹配"
   - name: "Web 扫码认证"
-    description: "抖音与小红书本地无头浏览器 CDP Web 扫码登录、状态轮询、脱敏会话查询与退出登录"
+    description: "抖音、小红书（本地无头浏览器 CDP）与哔哩哔哩（原生 Passport 接口免浏览器）Web 扫码登录、状态轮询、脱敏会话查询与退出登录"
+  - name: "B 站高速下载"
+    description: "哔哩哔哩服务端多线程分片断点续传下载引擎、FFmpeg / 纯 Go fMP4 双模式无损混流、附属资源提取与 jailed 成品文件下载"
 
 paths:
   /:
@@ -77,6 +80,12 @@ paths:
                         - "/api/v1/auth/{platform}/qrcode/image"
                         - "/api/v1/auth/{platform}/session"
                         - "/api/v1/auth/{platform}/logout"
+                        - "/api/v1/bilibili/downloads/config"
+                        - "/api/v1/bilibili/downloads"
+                        - "/api/v1/bilibili/downloads/{id}"
+                        - "/api/v1/bilibili/downloads/{id}/pause"
+                        - "/api/v1/bilibili/downloads/{id}/resume"
+                        - "/api/v1/bilibili/downloads/{id}/file"
                         - "/api/v1/proxy"
                         - "/api/v1/platforms"
                         - "/openapi.yaml"
@@ -214,6 +223,7 @@ paths:
         - $ref: "#/components/parameters/ParseMaxCursorQuery"
         - $ref: "#/components/parameters/ParseModeQuery"
         - $ref: "#/components/parameters/ParseCodecQuery"
+        - $ref: "#/components/parameters/ParseFormatQuery"
         - $ref: "#/components/parameters/ParseImageFormatQuery"
         - $ref: "#/components/parameters/ParseIncludeCommentsQuery"
         - $ref: "#/components/parameters/ParseCommentMaxPagesQuery"
@@ -254,7 +264,7 @@ paths:
         支持通过 `urls` 字符串数组、`text` 多链接分享文本或 `url` 提交多条链接（可混合提交，按出现顺序自动去重）：
         - **批量解析模式**（`extract_only` 为 `false` 或省略）：单次最多支持 **10 条** 链接，内部以最大并发度 **3** 并行解析；每条结果独立记录 `code` / `msg` / `data`（单条失败时该项 `data` 严格为 `[]`，不影响其他成功项）。
         - **纯链接提取模式**（`extract_only: true`）：零上游解析请求，单次最多提取 **50 条** 受支持平台链接并返回 `BatchExtractResponse`。
-        - 共享透传参数：`quality`/`level`/`qn`、`mode`、`codec`、`image_format`、`include_comments`、`comment_max_pages`、`comment_all`、`paginate_comments`、`resolve_red_id`、`probe_size`、`cookie`、`rednote_cookie`、`token_supplement` 及对应请求头。
+        - 共享透传参数：`quality`/`level`/`qn`、`mode`、`codec`、`format`/`stream_mode`、`image_format`、`include_comments`、`comment_max_pages`、`comment_all`、`paginate_comments`、`resolve_red_id`、`probe_size`、`cookie`、`rednote_cookie`、`token_supplement` 及对应请求头。
         - 仅支持 `POST` 方法；非 `POST` 请求返回 HTTP `200` + `code: 400`。
       operationId: "batchParse"
       parameters:
@@ -355,6 +365,7 @@ paths:
         - $ref: "#/components/parameters/ParseMaxCursorQuery"
         - $ref: "#/components/parameters/ParseModeQuery"
         - $ref: "#/components/parameters/ParseCodecQuery"
+        - $ref: "#/components/parameters/ParseFormatQuery"
         - $ref: "#/components/parameters/ParseImageFormatQuery"
         - $ref: "#/components/parameters/ParseIncludeCommentsQuery"
         - $ref: "#/components/parameters/ParseCommentMaxPagesQuery"
@@ -396,7 +407,7 @@ paths:
         - `url` 与 `proxyurl`（Base64 编码）二选一必填；支持自动恢复未编码 `&` 与签名 URL 中的字面 `+`。
         - 可选 `audio_url` / `audioproxyurl`：当同时提供 DASH fMP4 视频流与配套音频流时，服务端使用纯 Go 标准库流式无损混流为标准双轨有声 `video/mp4`（两路均执行同等 SSRF / 白名单 / 跨跳防护）。
         - 透传 `Range` 与 `If-Range` 请求头，支持浏览器视频进度条拖动（HTTP `206 Partial Content`）。
-        - 当 `dl` 或 `download` 为真值（`1`/`true`/`yes`/`attachment`）时，自动输出 `Content-Disposition: attachment; filename="<preset>_<mediaKind>_<sha256_16>.<ext>"`（下载文件名由服务端基于平台预设、媒体类别与 URL 哈希自动生成，不接受自定义 `filename` 参数）。
+        - 当 `dl` 或 `download` 为真值（`1`/`true`/`yes`/`attachment`）时，自动输出 `Content-Disposition: attachment`；支持通过可选 `filename` 参数指定安全净化后的下载文件名（同时输出 ASCII 回退与 RFC 5987 `filename*=UTF-8''...`，留空或净化后为空时自动回退为 `<preset>_<mediaKind>_<sha256_16>.<ext>`）。
         - 开启 `API_KEY` 鉴权或触发全局限流时，中间件在进入代理处理器前返回 HTTP `200` + `ErrorResponse`（`code: 401` 或 `429`）。
       operationId: "proxyMediaGet"
       parameters:
@@ -408,6 +419,7 @@ paths:
         - $ref: "#/components/parameters/ProxyMediaTypeQuery"
         - $ref: "#/components/parameters/ProxyDLQuery"
         - $ref: "#/components/parameters/ProxyDownloadQuery"
+        - $ref: "#/components/parameters/ProxyFilenameQuery"
         - $ref: "#/components/parameters/RangeHeader"
         - $ref: "#/components/parameters/IfRangeHeader"
       responses:
@@ -445,6 +457,7 @@ paths:
         - $ref: "#/components/parameters/ProxyMediaTypeQuery"
         - $ref: "#/components/parameters/ProxyDLQuery"
         - $ref: "#/components/parameters/ProxyDownloadQuery"
+        - $ref: "#/components/parameters/ProxyFilenameQuery"
         - $ref: "#/components/parameters/RangeHeader"
         - $ref: "#/components/parameters/IfRangeHeader"
       responses:
@@ -470,7 +483,7 @@ paths:
       tags:
         - "流式媒体代理"
       summary: "403 防盗链流式媒体代理（POST）"
-      description: "支持通过 `application/json` 或 `application/x-www-form-urlencoded` 请求体（上限 `64 KiB`）提交 `url`/`proxyurl`/`type`/`mediatype`/`dl`/`download` 参数，避免超长签名直链被 URL 长度截断；查询参数优先于请求体同名字段。"
+      description: "支持通过 `application/json` 或 `application/x-www-form-urlencoded` 请求体（上限 `64 KiB`）提交 `url`/`proxyurl`/`audio_url`/`audioproxyurl`/`type`/`mediatype`/`dl`/`download`/`filename` 参数，避免超长签名直链被 URL 长度截断；查询参数优先于请求体同名字段。"
       operationId: "proxyMediaPost"
       parameters:
         - $ref: "#/components/parameters/RangeHeader"
@@ -831,6 +844,254 @@ paths:
         "403":
           $ref: "#/components/responses/AuthCrossSiteForbiddenResponse"
 
+  /api/v1/bilibili/downloads/config:
+    get:
+      tags:
+        - "B 站高速下载"
+      summary: "查询 B 站服务端高速下载引擎能力与默认配置"
+      description: |
+        返回当前服务端 B 站高速下载引擎的启用状态、是否检测到本机 `ffmpeg`（全功能封装 vs 纯 Go fMP4 降级模式）、默认线程数、分片大小、并发上限、默认限速、文件名模板及 CDN 镜像回退配置。
+        固定携带 `Cache-Control: no-store, no-cache, must-revalidate`；未配置 `API_KEY` 时不下发通配 `Access-Control-Allow-Origin: *`。
+      operationId: "getBilibiliDownloadConfig"
+      responses:
+        "200":
+          description: "下载引擎配置与能力快照（或鉴权/限流错误）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadConfigResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/bilibili/downloads:
+    get:
+      tags:
+        - "B 站高速下载"
+      summary: "查询 B 站下载任务队列与全局状态汇总"
+      description: |
+        按创建时间倒序返回下载任务快照列表（`tasks` 始终为非空数组类型 `[]`）及跨全部任务的全局统计 `summary`。
+        支持可选 `?status=` 筛选（`all`、`active`、`queued`、`resolving`、`downloading`、`merging`、`assets`、`paused`、`completed`、`failed`）。
+      operationId: "listBilibiliDownloads"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadStatusQuery"
+      responses:
+        "200":
+          description: "下载任务列表与汇总（或业务错误）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadListResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+    post:
+      tags:
+        - "B 站高速下载"
+      summary: "提交单个或批量 B 站高速下载任务"
+      description: |
+        接收 JSON 请求体（受 `MAX_PARSE_BODY_BYTES` 限制），支持单链接 `url` 或最多 50 条批量 `urls`（支持 UGC、多 P、番剧、课堂、收藏夹、合集/系列、UP 空间及裸 BV/av/ep/ss/md/ml ID）。
+        - 若请求体 `cookie` 为空，自动回退读取 `X-Platform-Cookie`（或 `X-Cookie`）请求头；Cookie 仅保留在内存供当前任务解析使用，**绝不持久化到磁盘、绝不返回在响应或错误中**。
+        - 开启限流时额外受专用按 IP 创建任务限流保护（触发返回 `Retry-After: 1` 及 `code: 429`）；未配置 `API_KEY` 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin` 写请求（HTTP `403` + `code: 401`）。
+      operationId: "createBilibiliDownload"
+      parameters:
+        - $ref: "#/components/parameters/PlatformCookieHeader"
+        - $ref: "#/components/parameters/SecFetchSiteHeader"
+      requestBody:
+        $ref: "#/components/requestBodies/BilibiliDownloadCreatePostBody"
+      responses:
+        "200":
+          description: "任务创建并入队成功（`data.task` 为首个任务，`data.tasks` 为完整列表）或业务错误"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+            Retry-After:
+              $ref: "#/components/headers/RetryAfter1"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadCreateResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/DownloadCrossSiteForbiddenResponse"
+
+  /api/v1/bilibili/downloads/{id}:
+    get:
+      tags:
+        - "B 站高速下载"
+      summary: "查询单个 B 站下载任务实时进度与产物清单"
+      description: "返回指定任务 ID 的实时状态、下载进度、瞬时速率、预计剩余时间（ETA）、已生成成品文件与附属资源清单（不含任何 Cookie 或宿主机绝对路径）。"
+      operationId: "getBilibiliDownload"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadIDPath"
+      responses:
+        "200":
+          description: "任务详情（任务不存在时返回 `code: 404` + `data: []`）"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadTaskResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags:
+        - "B 站高速下载"
+      summary: "删除 B 站下载任务并可选清理本地成品及附属文件"
+      description: |
+        取消进行中的下载协程、清理临时 `.part` 分片工作目录并移除任务记录；默认 `delete_files=true` 同时删除 jailed 下载目录内该任务的成品视频/音频及附属资源文件，传 `delete_files=false` 仅删除任务记录。
+        未配置 `API_KEY` 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin` 请求（HTTP `403` + `code: 401`）。
+      operationId: "deleteBilibiliDownload"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadIDPath"
+        - $ref: "#/components/parameters/BilibiliDeleteFilesQuery"
+        - $ref: "#/components/parameters/SecFetchSiteHeader"
+      responses:
+        "200":
+          description: "删除结果或业务错误"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadDeleteResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/DownloadCrossSiteForbiddenResponse"
+
+  /api/v1/bilibili/downloads/{id}/pause:
+    post:
+      tags:
+        - "B 站高速下载"
+      summary: "暂停 B 站下载任务并持久化分片续传断点"
+      description: "优雅停止排队或下载中的任务，落盘当前已完成字节偏移并保留 `.part` 临时文件，后续可通过 `/resume` 秒级断点续传。未配置 `API_KEY` 时受跨站写保护（HTTP `403`）。"
+      operationId: "pauseBilibiliDownload"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadIDPath"
+        - $ref: "#/components/parameters/SecFetchSiteHeader"
+      responses:
+        "200":
+          description: "暂停后的任务快照或业务错误"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadTaskResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/DownloadCrossSiteForbiddenResponse"
+
+  /api/v1/bilibili/downloads/{id}/resume:
+    post:
+      tags:
+        - "B 站高速下载"
+      summary: "恢复已暂停或重试已失败的 B 站下载任务"
+      description: |
+        从持久化分片断点重新入队下载任务；支持空请求体或可选 JSON `{"cookie": "..."}`（亦支持 `X-Platform-Cookie` 请求头）在内存补充最新会话 Cookie 以续期上游播放地址。
+        未配置 `API_KEY` 时受跨站写保护（HTTP `403`）。
+      operationId: "resumeBilibiliDownload"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadIDPath"
+        - $ref: "#/components/parameters/PlatformCookieHeader"
+        - $ref: "#/components/parameters/SecFetchSiteHeader"
+      requestBody:
+        $ref: "#/components/requestBodies/BilibiliDownloadResumePostBody"
+      responses:
+        "200":
+          description: "恢复入队后的任务快照或业务错误"
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/CacheControlNoStore"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/BilibiliDownloadTaskResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          $ref: "#/components/responses/DownloadCrossSiteForbiddenResponse"
+
+  /api/v1/bilibili/downloads/{id}/file:
+    get:
+      tags:
+        - "B 站高速下载"
+      summary: "下载已完成任务的成品文件或附属资源（支持 Range/206）"
+      description: |
+        基于 Go 标准库 `http.ServeContent` 流式输出 jailed 下载目录内的成品媒体文件（默认）或指定附属文件（`?asset=<name>`，严格拦截路径穿越与符号链接）。
+        - 自动设置 `Content-Type`、`X-Content-Type-Options: nosniff`、`Cache-Control: private, no-store` 以及带 RFC 5987 UTF-8 编码的 `Content-Disposition`（默认 `attachment`，传入 `?inline=1` 时切换为 `inline`）。
+        - 支持原生 `Range` / `If-Range` / `206 Partial Content` 分段拖动下载，并兼容 `?key=<API_KEY>` 查询鉴权以供浏览器 `<a>` 标签直接下载。
+      operationId: "downloadBilibiliTaskFile"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadIDPath"
+        - $ref: "#/components/parameters/BilibiliDownloadAssetQuery"
+        - $ref: "#/components/parameters/BilibiliDownloadInlineQuery"
+        - $ref: "#/components/parameters/RangeHeader"
+        - $ref: "#/components/parameters/IfRangeHeader"
+      responses:
+        "200":
+          $ref: "#/components/responses/BilibiliDownloadFile200Response"
+        "206":
+          $ref: "#/components/responses/BilibiliDownloadFile206Response"
+        "400":
+          description: "任务 ID 缺失或 `asset` 文件名非法（如包含路径穿越）"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: "任务不存在、成品文件尚未就绪或指定附属文件不存在"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedResponse"
+        "416":
+          description: "请求的 Range 字节范围无效"
+        "500":
+          description: "下载管理器未初始化或内部异常"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    head:
+      tags:
+        - "B 站高速下载"
+      summary: "探测已完成任务的成品文件或附属资源元信息（HEAD）"
+      description: "返回 `Content-Type`、`Content-Length`、`Accept-Ranges`、`Last-Modified` 与 `Content-Disposition` 响应头，不含响应体。"
+      operationId: "headBilibiliTaskFile"
+      parameters:
+        - $ref: "#/components/parameters/BilibiliDownloadIDPath"
+        - $ref: "#/components/parameters/BilibiliDownloadAssetQuery"
+        - $ref: "#/components/parameters/BilibiliDownloadInlineQuery"
+        - $ref: "#/components/parameters/RangeHeader"
+        - $ref: "#/components/parameters/IfRangeHeader"
+      responses:
+        "200":
+          $ref: "#/components/responses/BilibiliDownloadFileHead200Response"
+        "206":
+          description: "分段探测成功（仅响应头）"
+        "400":
+          description: "参数非法"
+        "404":
+          description: "任务或文件不存在"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedResponse"
+        "416":
+          description: "Range 范围无效"
+
 components:
   securitySchemes:
     ApiKeyHeader:
@@ -875,7 +1136,7 @@ components:
         type: string
         example: "douyin-video-proxy"
     ContentDispositionHeader:
-      description: "仅在 `dl` / `download` 为真值时输出，文件名由服务端自动按 `<preset>_<mediaKind>_<sha256_16>.<ext>` 生成"
+      description: "在 `dl` / `download` 为真值或下载成品文件时输出，支持 ASCII 回退与 RFC 5987 `filename*=UTF-8''...` 编码"
       schema:
         type: string
         example: 'attachment; filename="douyin_video_a1b2c3d4e5f67890.mp4"'
@@ -1033,13 +1294,27 @@ components:
       name: "codec"
       in: query
       required: false
-      description: "可选，小红书视频编码偏好（兼容参数名 `codec_pref`）：`auto`（默认）、`h264`、`h265`。"
+      description: "可选，视频编码偏好（兼容参数名 `codec_pref`）：小红书支持 `auto` / `h264` / `h265`，哔哩哔哩支持 `auto` / `h264` / `h265` / `av1`。"
       schema:
         type: string
         enum:
           - "auto"
           - "h264"
           - "h265"
+          - "av1"
+        default: "auto"
+
+    ParseFormatQuery:
+      name: "format"
+      in: query
+      required: false
+      description: "可选，哔哩哔哩视频流模式偏好（兼容参数名 `stream_mode`）：`auto`（默认，登录时优先 DASH 高画质、未登录回退 MP4）、`dash`（强制 DASH 音画分离流）或 `mp4`（单文件渐进式 MP4）；用于小红书图集时作为 `image_format` 兼容别名。"
+      schema:
+        type: string
+        enum:
+          - "auto"
+          - "dash"
+          - "mp4"
         default: "auto"
 
     ParseImageFormatQuery:
@@ -1231,7 +1506,7 @@ components:
       name: "download"
       in: query
       required: false
-      description: "`dl` 的同义参数（优先级低于 `dl`）；真值同样触发附件下载与自动生成文件名。"
+      description: "`dl` 的同义参数（优先级低于 `dl`）；真值同样触发附件下载。"
       schema:
         type: string
         enum:
@@ -1243,6 +1518,15 @@ components:
           - "no"
           - "attachment"
           - "inline"
+
+    ProxyFilenameQuery:
+      name: "filename"
+      in: query
+      required: false
+      description: "可选自定义下载文件名（仅在 `dl` / `download` 为真值时生效）；服务端自动剥离控制字符/路径穿越/非法字符并强制匹配媒体扩展名，同时输出 ASCII 回退与 RFC 5987 `filename*=UTF-8''...`。"
+      schema:
+        type: string
+      example: "示例视频_1080p.mp4"
 
     RangeHeader:
       name: "Range"
@@ -1300,6 +1584,61 @@ components:
       schema:
         type: string
       example: "same-origin"
+
+    BilibiliDownloadIDPath:
+      name: "id"
+      in: path
+      required: true
+      description: "B 站下载任务唯一 ID（由 `POST /api/v1/bilibili/downloads` 返回，例如 `bili_dl_...`）。"
+      schema:
+        type: string
+      example: "bili_dl_0123456789abcdef"
+
+    BilibiliDownloadStatusQuery:
+      name: "status"
+      in: query
+      required: false
+      description: "可选任务状态过滤条件（默认 `all` 返回全部任务；`active` 返回正在解析/下载/混流/处理附属资源的任务）。"
+      schema:
+        type: string
+        enum:
+          - "all"
+          - "active"
+          - "queued"
+          - "resolving"
+          - "downloading"
+          - "merging"
+          - "assets"
+          - "paused"
+          - "completed"
+          - "failed"
+
+    BilibiliDeleteFilesQuery:
+      name: "delete_files"
+      in: query
+      required: false
+      description: "删除任务时是否同步清理 jailed 下载目录中的成品文件与附属资源（默认 `true`；传 `false` 仅删除任务记录）。"
+      schema:
+        type: boolean
+        default: true
+
+    BilibiliDownloadAssetQuery:
+      name: "asset"
+      in: query
+      required: false
+      description: "可选附属资源文件名（取自 `task.assets[*].name`）；留空时下载任务主成品媒体文件。严格校验单层安全文件名，拒绝 `..` 或路径分隔符。"
+      schema:
+        type: string
+      example: "video_BV1xx411c7mD_1080P.srt"
+
+    BilibiliDownloadInlineQuery:
+      name: "inline"
+      in: query
+      required: false
+      description: "传 `1` / `true` 时设置 `Content-Disposition: inline` 便于浏览器内联预览；默认 `false` 输出 `attachment` 触发保存。"
+      schema:
+        type: boolean
+        default: false
 
   requestBodies:
     ParsePostBody:
@@ -1410,6 +1749,39 @@ components:
           schema:
             $ref: "#/components/schemas/QRCodeStatusRequest"
 
+    BilibiliDownloadCreatePostBody:
+      required: true
+      description: "创建单个或批量 B 站高速下载任务的 JSON 请求体（受 `MAX_PARSE_BODY_BYTES` 限制）。"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/BilibiliDownloadCreateRequest"
+          example:
+            url: "https://www.bilibili.com/video/BV1xx411c7mD"
+            quality: "1080p"
+            codec: "h264"
+            mode: "video_audio"
+            container: "mp4"
+            threads: 4
+            extras:
+              cover: true
+              subtitles: true
+              subtitle_format: "srt"
+              danmaku: false
+              chapters: false
+              metadata: true
+              metadata_format: "nfo"
+
+    BilibiliDownloadResumePostBody:
+      required: false
+      description: "可选 JSON 请求体，用于在恢复或重试任务时于内存中补充最新 B 站 Cookie（可省略或留空）。"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/BilibiliDownloadResumeRequest"
+          example:
+            cookie: "SESSDATA=..."
+
   responses:
     OpenAPISpecResponse:
       description: "OpenAPI 3.0.3 YAML 规范文档原文"
@@ -1472,6 +1844,104 @@ components:
             code: 401
             msg: "禁止跨站访问认证接口，请同源调用或配置 API_KEY"
             data: []
+
+    DownloadCrossSiteForbiddenResponse:
+      description: "未配置 API_KEY 时拒绝跨站 `Sec-Fetch-Site: cross-site` 或异源/空 `Origin` 的 B 站下载写操作（POST / DELETE）"
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/CacheControlNoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: 401
+            msg: "禁止跨站修改下载任务，请同源调用或配置 API_KEY"
+            data: []
+
+    BilibiliDownloadFile200Response:
+      description: "成品媒体或附属资源完整二进制流（触发 API_KEY 或全局限流拦截时返回 HTTP 200 + ErrorResponse）"
+      headers:
+        Content-Disposition:
+          $ref: "#/components/headers/ContentDispositionHeader"
+        Accept-Ranges:
+          $ref: "#/components/headers/AcceptRangesHeader"
+        Cache-Control:
+          description: "固定为 private, no-store"
+          schema:
+            type: string
+            example: "private, no-store"
+        X-Content-Type-Options:
+          description: "固定为 nosniff"
+          schema:
+            type: string
+            example: "nosniff"
+        Content-Length:
+          schema:
+            type: integer
+        Last-Modified:
+          schema:
+            type: string
+      content:
+        application/octet-stream:
+          schema:
+            type: string
+            format: binary
+        video/mp4:
+          schema:
+            type: string
+            format: binary
+        video/x-matroska:
+          schema:
+            type: string
+            format: binary
+        audio/mp4:
+          schema:
+            type: string
+            format: binary
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    BilibiliDownloadFile206Response:
+      description: "成品或附属文件分段二进制流（Partial Content，用于浏览器断点下载与视频拖动）"
+      headers:
+        Content-Disposition:
+          $ref: "#/components/headers/ContentDispositionHeader"
+        Accept-Ranges:
+          $ref: "#/components/headers/AcceptRangesHeader"
+        Content-Range:
+          $ref: "#/components/headers/ContentRangeHeader"
+        Content-Length:
+          schema:
+            type: integer
+      content:
+        application/octet-stream:
+          schema:
+            type: string
+            format: binary
+        video/mp4:
+          schema:
+            type: string
+            format: binary
+
+    BilibiliDownloadFileHead200Response:
+      description: "成品或附属文件元信息探测成功（仅响应头，无响应体）"
+      headers:
+        Content-Disposition:
+          $ref: "#/components/headers/ContentDispositionHeader"
+        Accept-Ranges:
+          $ref: "#/components/headers/AcceptRangesHeader"
+        Content-Length:
+          schema:
+            type: integer
+        Last-Modified:
+          schema:
+            type: string
+        X-Content-Type-Options:
+          schema:
+            type: string
+            example: "nosniff"
 
     ParseUnifiedResponse:
       description: "3.0 统一解析响应：单作品返回 MediaParseResponse，抖音主页（douyinhome）返回 DouyinHomeResponse，豆包对话模式返回 DoubaoDuihuaResponse，任何参数/鉴权/限流/上游错误返回 ErrorResponse（HTTP 状态码均为 200，以 JSON `code` 区分成败）"
@@ -1820,6 +2290,12 @@ components:
             - "/api/v1/auth/{platform}/qrcode/image"
             - "/api/v1/auth/{platform}/session"
             - "/api/v1/auth/{platform}/logout"
+            - "/api/v1/bilibili/downloads/config"
+            - "/api/v1/bilibili/downloads"
+            - "/api/v1/bilibili/downloads/{id}"
+            - "/api/v1/bilibili/downloads/{id}/pause"
+            - "/api/v1/bilibili/downloads/{id}/resume"
+            - "/api/v1/bilibili/downloads/{id}/file"
             - "/api/v1/proxy"
             - "/api/v1/platforms"
             - "/openapi.yaml"
@@ -2011,11 +2487,18 @@ components:
             - "duihua"
         codec:
           type: string
-          description: "可选，小红书视频编码偏好（`auto`/`h264`/`h265`，亦接受 `codec_pref`）"
+          description: "可选，视频编码偏好（小红书支持 `auto`/`h264`/`h265`，哔哩哔哩支持 `auto`/`h264`/`h265`/`av1`，亦接受 `codec_pref`）"
           enum:
             - "auto"
             - "h264"
             - "h265"
+            - "av1"
+        format:
+          type: string
+          description: "可选，哔哩哔哩视频流模式（`auto`/`dash`/`mp4`，亦接受 `stream_mode`）或小红书图集格式兼容别名"
+        stream_mode:
+          type: string
+          description: "可选，哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`）"
         image_format:
           type: string
           description: "可选，小红书图片格式偏好（`jpg`/`original`/`png`/`webp`/`avif`，亦接受 `format`）"
@@ -2912,7 +3395,13 @@ components:
           description: "共享子模式（透传至子任务）"
         codec:
           type: string
-          description: "共享小红书视频编码偏好（`auto`/`h264`/`h265`）"
+          description: "共享视频编码偏好（`auto`/`h264`/`h265`/`av1`）"
+        format:
+          type: string
+          description: "共享哔哩哔哩视频流模式（`auto`/`dash`/`mp4`，透传至子任务）"
+        stream_mode:
+          type: string
+          description: "共享哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`，透传至子任务）"
         image_format:
           type: string
           description: "共享小红书图片格式偏好（`jpg`/`original`/`png`/`webp`/`avif`）"
@@ -3131,6 +3620,9 @@ components:
         download:
           type: string
           description: "`dl` 的同义参数"
+        filename:
+          type: string
+          description: "可选自定义下载文件名（仅在 `dl` / `download` 为真值时生效，经安全净化后以 RFC 5987 输出）"
 
     QRCodeCreateRequest:
       type: object
@@ -3376,3 +3868,530 @@ components:
           example: "获取成功"
         data:
           $ref: "#/components/schemas/AuthSessionInfo"
+
+    BilibiliDownloadConfigInfo:
+      type: object
+      description: "B 站服务端高速下载引擎能力与配置快照（对应 `bilibili.DownloadConfigInfo`）。"
+      required:
+        - "enabled"
+        - "ffmpeg_available"
+        - "ffmpeg_version"
+        - "mux_mode"
+        - "default_threads"
+        - "max_threads"
+        - "chunk_size_mb"
+        - "max_concurrency"
+        - "merge_concurrency"
+        - "speed_limit_kb"
+        - "default_filename_template"
+        - "cdn_mirror_fallback"
+      properties:
+        enabled:
+          type: boolean
+          example: true
+        ffmpeg_available:
+          type: boolean
+          description: "服务端是否检测到可用的 `ffmpeg` 可执行文件"
+          example: false
+        ffmpeg_version:
+          type: string
+          description: "检测到的 FFmpeg 版本号（未安装时为空串）"
+          example: ""
+        mux_mode:
+          type: string
+          description: "当前混流引擎模式：`ffmpeg`（全功能）或 `fmp4`（零依赖纯 Go 无损降级）"
+          enum:
+            - "ffmpeg"
+            - "fmp4"
+            - ""
+          example: "fmp4"
+        default_threads:
+          type: integer
+          example: 4
+        max_threads:
+          type: integer
+          example: 10
+        chunk_size_mb:
+          type: integer
+          example: 4
+        max_concurrency:
+          type: integer
+          example: 2
+        merge_concurrency:
+          type: integer
+          example: 1
+        speed_limit_kb:
+          type: integer
+          format: int64
+          description: "默认单任务限速（KB/s，`0` 表示不限速）"
+          example: 0
+        default_filename_template:
+          type: string
+          example: "{title}<_P{page}_{part}>_{bvid}_{quality}"
+        cdn_mirror_fallback:
+          type: boolean
+          example: true
+
+    BilibiliDownloadConfigResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - "code"
+        - "msg"
+        - "data"
+      properties:
+        code:
+          type: integer
+          enum:
+            - 200
+          example: 200
+        msg:
+          type: string
+          example: "ok"
+        data:
+          $ref: "#/components/schemas/BilibiliDownloadConfigInfo"
+
+    BilibiliDownloadExtrasOptions:
+      type: object
+      description: "B 站下载任务可选附加资源生成开关（对应 `bilibili.DownloadExtrasOptions`）。"
+      properties:
+        cover:
+          type: boolean
+          default: false
+        embed_cover:
+          type: boolean
+          description: "是否通过 FFmpeg 内嵌封面至 MP4/MKV（纯 Go fMP4 模式下降级跳过并附带警告）"
+          default: false
+        subtitles:
+          type: boolean
+          default: false
+        subtitle_format:
+          type: string
+          enum:
+            - "srt"
+            - "ass"
+            - "json"
+          default: "srt"
+        danmaku:
+          type: boolean
+          default: false
+        danmaku_format:
+          type: string
+          enum:
+            - "xml"
+            - "ass"
+          default: "xml"
+        chapters:
+          type: boolean
+          default: false
+        metadata:
+          type: boolean
+          default: false
+        metadata_format:
+          type: string
+          enum:
+            - "nfo"
+            - "json"
+          default: "nfo"
+
+    BilibiliDownloadCreateRequest:
+      type: object
+      description: "提交单个或批量 B 站高速下载任务请求体（对应 `bilibili.CreateDownloadRequest`）。"
+      properties:
+        url:
+          type: string
+          description: "单个 B 站视频/番剧/课堂/合集/收藏夹/UP 空间链接或 BV/av/ep/ss/md/ml ID（与 `urls` 至少提供其一）"
+          example: "https://www.bilibili.com/video/BV1xx411c7mD"
+        urls:
+          type: array
+          description: "批量提交链接或 ID 列表（最多 50 条）"
+          items:
+            type: string
+        quality:
+          type: string
+          description: "目标清晰度（如 `auto`、`8k`、`4k`、`1080p60`、`1080p+`、`1080p`、`720p`、`480p`、`360p`）"
+        qn:
+          type: integer
+          minimum: 0
+          description: "显式 B 站画质编号 `qn`（非 0 时优先于 `quality`）"
+        codec:
+          type: string
+          enum:
+            - "auto"
+            - "h264"
+            - "h265"
+            - "av1"
+        audio_id:
+          type: integer
+          minimum: 0
+          description: "显式 DASH 音轨编号（如 `30251`=FLAC、`30250`=Dolby、`30280`=192K、`30232`=132K、`30216`=64K）"
+        mode:
+          type: string
+          enum:
+            - "video_audio"
+            - "video_only"
+            - "audio_only"
+          default: "video_audio"
+        container:
+          type: string
+          enum:
+            - "mp4"
+            - "mkv"
+          default: "mp4"
+        audio_format:
+          type: string
+          enum:
+            - "original"
+            - "mp3"
+          default: "original"
+        filename_template:
+          type: string
+          description: "自定义 Bili23 风格文件名模板"
+        threads:
+          type: integer
+          minimum: 1
+          maximum: 10
+          description: "单文件多线程 Range 并发数（1..10）"
+        speed_limit_kb:
+          type: integer
+          format: int64
+          minimum: 0
+          description: "单任务限速（KB/s，`0` 表示不限速）"
+        cdn_mirror_fallback:
+          type: boolean
+          description: "是否启用官方 UPOS CDN 镜像回退"
+        prefer_mirror:
+          type: boolean
+          description: "是否优先使用官方 UPOS 镜像"
+        extras:
+          $ref: "#/components/schemas/BilibiliDownloadExtrasOptions"
+        cookie:
+          type: string
+          description: "可选单次任务内存 Cookie（未填时自动回退至 `X-Platform-Cookie` 请求头；绝不持久化或回显）"
+
+    BilibiliDownloadResumeRequest:
+      type: object
+      description: "恢复或重试下载任务的可选请求体。"
+      properties:
+        cookie:
+          type: string
+          description: "可选临时内存 Cookie（用于续期高画质播放流，绝不持久化或回显）"
+
+    BilibiliDownloadAssetFile:
+      type: object
+      description: "任务生成的单个附属资源文件描述（对应 `bilibili.DownloadAssetFile`）。"
+      required:
+        - "kind"
+        - "name"
+        - "size"
+      properties:
+        kind:
+          type: string
+          example: "cover"
+        name:
+          type: string
+          example: "video_BV1xx411c7mD_1080P.jpg"
+        size:
+          type: integer
+          format: int64
+          example: 65536
+
+    BilibiliDownloadSummary:
+      type: object
+      description: "下载任务队列全局状态汇总（对应 `bilibili.DownloadSummary`）。"
+      required:
+        - "total"
+        - "queued"
+        - "active"
+        - "paused"
+        - "completed"
+        - "failed"
+      properties:
+        total:
+          type: integer
+          example: 3
+        queued:
+          type: integer
+          example: 0
+        active:
+          type: integer
+          example: 1
+        paused:
+          type: integer
+          example: 1
+        completed:
+          type: integer
+          example: 1
+        failed:
+          type: integer
+          example: 0
+
+    BilibiliDownloadTask:
+      type: object
+      description: "单个 B 站下载任务脱敏快照（对应 `bilibili.DownloadTask`，严禁包含 Cookie 或宿主机绝对路径）。"
+      required:
+        - "id"
+        - "url"
+        - "status"
+        - "stage"
+        - "mode"
+        - "container"
+        - "audio_format"
+        - "threads"
+        - "speed_limit_kb"
+        - "progress"
+        - "file_ready"
+        - "assets"
+        - "warnings"
+        - "created_at"
+        - "updated_at"
+      properties:
+        id:
+          type: string
+          example: "bili_dl_0123456789abcdef"
+        url:
+          type: string
+        content_type:
+          type: string
+          example: "ugc"
+        title:
+          type: string
+        part:
+          type: string
+        author:
+          type: string
+        bvid:
+          type: string
+          example: "BV1xx411c7mD"
+        aid:
+          type: integer
+          format: int64
+        cid:
+          type: integer
+          format: int64
+        ep_id:
+          type: integer
+          format: int64
+        page:
+          type: integer
+        total_pages:
+          type: integer
+        cover_url:
+          type: string
+        status:
+          type: string
+          enum:
+            - "queued"
+            - "resolving"
+            - "downloading"
+            - "merging"
+            - "assets"
+            - "paused"
+            - "completed"
+            - "failed"
+          example: "completed"
+        stage:
+          type: string
+          enum:
+            - "queued"
+            - "resolving"
+            - "video"
+            - "audio"
+            - "merging"
+            - "assets"
+            - "done"
+            - "paused"
+            - "failed"
+          example: "done"
+        mode:
+          type: string
+          example: "video_audio"
+        container:
+          type: string
+          example: "mp4"
+        audio_format:
+          type: string
+          example: "original"
+        quality:
+          type: string
+          example: "1080p"
+        qn:
+          type: integer
+          example: 80
+        codec:
+          type: string
+          example: "h264"
+        audio_id:
+          type: integer
+          example: 30280
+        muxer:
+          type: string
+          example: "fmp4"
+        threads:
+          type: integer
+          example: 4
+        speed_limit_kb:
+          type: integer
+          format: int64
+          example: 0
+        filename_template:
+          type: string
+        total_bytes:
+          type: integer
+          format: int64
+        downloaded_bytes:
+          type: integer
+          format: int64
+        progress:
+          type: number
+          format: double
+        speed_bytes_per_sec:
+          type: number
+          format: double
+        eta_seconds:
+          type: integer
+          format: int64
+        cdn_host:
+          type: string
+        output_file:
+          type: string
+        output_size:
+          type: integer
+          format: int64
+        file_ready:
+          type: boolean
+        assets:
+          type: array
+          items:
+            $ref: "#/components/schemas/BilibiliDownloadAssetFile"
+        warnings:
+          type: array
+          items:
+            type: string
+        error:
+          type: string
+        created_at:
+          type: string
+        updated_at:
+          type: string
+        completed_at:
+          type: string
+
+    BilibiliDownloadCreateData:
+      type: object
+      required:
+        - "task"
+        - "tasks"
+      properties:
+        task:
+          $ref: "#/components/schemas/BilibiliDownloadTask"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/BilibiliDownloadTask"
+
+    BilibiliDownloadCreateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - "code"
+        - "msg"
+        - "data"
+      properties:
+        code:
+          type: integer
+          enum:
+            - 200
+          example: 200
+        msg:
+          type: string
+          example: "ok"
+        data:
+          $ref: "#/components/schemas/BilibiliDownloadCreateData"
+
+    BilibiliDownloadListData:
+      type: object
+      required:
+        - "summary"
+        - "tasks"
+      properties:
+        summary:
+          $ref: "#/components/schemas/BilibiliDownloadSummary"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/BilibiliDownloadTask"
+
+    BilibiliDownloadListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - "code"
+        - "msg"
+        - "data"
+      properties:
+        code:
+          type: integer
+          enum:
+            - 200
+          example: 200
+        msg:
+          type: string
+          example: "ok"
+        data:
+          $ref: "#/components/schemas/BilibiliDownloadListData"
+
+    BilibiliDownloadTaskResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - "code"
+        - "msg"
+        - "data"
+      properties:
+        code:
+          type: integer
+          enum:
+            - 200
+          example: 200
+        msg:
+          type: string
+          example: "ok"
+        data:
+          $ref: "#/components/schemas/BilibiliDownloadTask"
+
+    BilibiliDownloadDeleteData:
+      type: object
+      required:
+        - "id"
+        - "deleted"
+        - "files_removed"
+      properties:
+        id:
+          type: string
+          example: "bili_dl_0123456789abcdef"
+        deleted:
+          type: boolean
+          example: true
+        files_removed:
+          type: boolean
+          example: true
+
+    BilibiliDownloadDeleteResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - "code"
+        - "msg"
+        - "data"
+      properties:
+        code:
+          type: integer
+          enum:
+            - 200
+          example: 200
+        msg:
+          type: string
+          example: "ok"
+        data:
+          $ref: "#/components/schemas/BilibiliDownloadDeleteData"

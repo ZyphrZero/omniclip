@@ -191,6 +191,14 @@ func TestAll13Platforms_RulesAndMatchPlatform(t *testing.T) {
 			wantIsShort:  true,
 			wantURL:      "https://bili.im/short1",
 		},
+		{
+			name:         "bilibili space profile",
+			rawURL:       "https://space.bilibili.com/123456/favlist?fid=98765",
+			wantPlatform: "bilibili",
+			wantHost:     "space.bilibili.com",
+			wantIsShort:  false,
+			wantURL:      "https://space.bilibili.com/123456/favlist?fid=98765",
+		},
 		// weibo
 		{
 			name:         "weibo tv show",
@@ -638,9 +646,11 @@ func TestAllowsCredentialsAndPlatformHosts(t *testing.T) {
 		{"xiaohongshu", "https://xhslink.cn/a/123", false},
 		{"xiaohongshu", "https://xhs.com/a/123", false},
 
-		// Bilibili: main hosts + api.bilibili.com, never short hosts
+		// Bilibili: main hosts + space.bilibili.com + api.bilibili.com, never short hosts or passport
 		{"bilibili", "https://www.bilibili.com/video/BV1xx", true},
+		{"bilibili", "https://space.bilibili.com/123456", true},
 		{"bilibili", "https://api.bilibili.com/x/web-interface/view?bvid=BV1xx", true},
+		{"bilibili", "https://passport.bilibili.com/login/exit/v2", false},
 		{"bilibili", "https://b23.tv/abc", false},
 		{"bilibili", "https://bili2233.cn/abc", false},
 		{"bilibili", "https://bili.im/abc", false},
@@ -712,7 +722,7 @@ func TestAllowsCredentialsAndPlatformHosts(t *testing.T) {
 			t.Errorf("HasPlatform(%q) = true, want false", unknown)
 		}
 	}
-	if !slices.Contains(PlatformHosts("bilibili"), "b23.tv") || slices.Contains(PlatformHosts("bilibili"), "api.bilibili.com") {
+	if !slices.Contains(PlatformHosts("bilibili"), "b23.tv") || !slices.Contains(PlatformHosts("bilibili"), "space.bilibili.com") || slices.Contains(PlatformHosts("bilibili"), "api.bilibili.com") || slices.Contains(PlatformHosts("bilibili"), "passport.bilibili.com") {
 		t.Errorf("unexpected bilibili PlatformHosts: %v", PlatformHosts("bilibili"))
 	}
 }

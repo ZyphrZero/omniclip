@@ -7,12 +7,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ZyphrZero/omniclip/internal/contract"
 	"github.com/ZyphrZero/omniclip/internal/httpx/httpxtest"
+	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
 	"github.com/ZyphrZero/omniclip/internal/registry"
 )
 
@@ -457,11 +461,11 @@ func TestSecurityE2E_BatchEndpointGuardrailsZeroUpstreamOnHostileAndExtractOnly(
 
 func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 	var (
-		evilHits        atomic.Int32
-		biliBangumiHits atomic.Int32
-		music163Hits    atomic.Int32
-		pipigxPostHits  atomic.Int32
-		sawNeteaseAPI   atomic.Int32
+		evilHits       atomic.Int32
+		biliOpusHits   atomic.Int32
+		music163Hits   atomic.Int32
+		pipigxPostHits atomic.Int32
+		sawNeteaseAPI  atomic.Int32
 	)
 
 	h := newFullStackSecurityServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -490,8 +494,8 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 			http.Redirect(w, r, "https://b23.tv/loopB", http.StatusFound)
 		case origHost == "b23.tv" && r.URL.Path == "/loopB":
 			http.Redirect(w, r, "https://b23.tv/loopA", http.StatusFound)
-		case origHost == "www.bilibili.com" && strings.HasPrefix(r.URL.Path, "/bangumi/"):
-			biliBangumiHits.Add(1)
+		case origHost == "www.bilibili.com" && strings.HasPrefix(r.URL.Path, "/opus/"):
+			biliOpusHits.Add(1)
 			w.WriteHeader(http.StatusInternalServerError)
 
 		// Bilibili API
@@ -571,7 +575,7 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 		}
 	}
 
-	// 2. Bilibili short-link guardrails & non-/video/ zero-network rejection
+	// 2. Bilibili short-link guardrails & unsupported /opus/ zero-network rejection
 	for _, bad := range []struct {
 		name string
 		u    string
@@ -579,13 +583,13 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 		{"external redirect", "https://b23.tv/toEvil"},
 		{"multiple Location headers", "https://b23.tv/multiLoc"},
 		{"redirect loop", "https://b23.tv/loopA"},
-		{"non-video bangumi path", "https://www.bilibili.com/bangumi/play/ep1"},
+		{"unsupported opus path", "https://www.bilibili.com/opus/123456"},
 	} {
 		assertFail400(t, "bilibili "+bad.name,
 			doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/bilibili?url="+url.QueryEscape(bad.u), nil))
 	}
-	if evilHits.Load() != 0 || biliBangumiHits.Load() != 0 {
-		t.Fatalf("expected 0 evil/bangumi hits, got evil=%d bangumi=%d", evilHits.Load(), biliBangumiHits.Load())
+	if evilHits.Load() != 0 || biliOpusHits.Load() != 0 {
+		t.Fatalf("expected 0 evil/opus hits, got evil=%d opus=%d", evilHits.Load(), biliOpusHits.Load())
 	}
 
 	// 3. Pipigx unencoded valid URL succeeds; evil URL with outer pid/mid fails with 400 and 0 upstream calls
@@ -903,5 +907,361 @@ func TestSecurityE2E_BilibiliQRAuthCrossSiteBlockingAndRateLimit(t *testing.T) {
 	if !strings.Contains(rec4.Body.String(), `"code":429`) || upstreamHits.Load() != 3 {
 		t.Fatalf("expected 4th bilibili qrcode/create rate limited with 3 upstream hits, got hits=%d body=%s",
 			upstreamHits.Load(), rec4.Body.String())
+	}
+}
+
+func TestSecurityE2E_BilibiliDownloadCrossSiteAuthAndPathJail(t *testing.T) {
+	const (
+		secretSessData = "secret_bili_dl_sess_987654321"
+		secretJct      = "secret_bili_jct_csrf_111"
+		secretCookie   = "SESSDATA=" + secretSessData + "; bili_jct=" + secretJct
+		outsideSecret  = "TOP_SECRET_OUTSIDE_DOWNLOAD_JAIL"
+	)
+
+	videoBytes := buildServerTestFMP4(1, 90000, 3, 2048, 0x11)
+	audioBytes := buildServerTestFMP4(2, 48000, 3, 1024, 0x22)
+	coverBytes := append([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00}, bytes.Repeat([]byte{0xAB}, 128)...)
+
+	var cdnLeakedCookie atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		switch {
+		case origHost == "api.bilibili.com" && r.URL.Path == "/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"ticket":"mock_ticket","created_at":1735660800,"ttl":259200}}`))
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/nav":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"isLogin":true,"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}`))
+		case origHost == "api.bilibili.com" && r.URL.Path == "/x/web-interface/view":
+			bvid := r.URL.Query().Get("bvid")
+			if bvid == "BV1fai000001" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"code":-404,"message":"啥都木有"}`))
+				return
+			}
+			writeBiliMockView(w, bvid)
+		case origHost == "api.bilibili.com" && (r.URL.Path == "/x/player/wbi/playurl" || r.URL.Path == "/x/player/playurl"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"quality":    80,
+					"format":     "mp4",
+					"timelength": 3000,
+					"dash": map[string]any{
+						"duration": 3,
+						"video": []map[string]any{
+							{
+								"id":       80,
+								"baseUrl":  "https://cn-sh-fx-01.bilivideo.com/upgcxcode/sec_video.m4s",
+								"codecs":   "avc1.64001f",
+								"codecid":  7,
+								"width":    1920,
+								"height":   1080,
+								"mimeType": "video/mp4",
+							},
+						},
+						"audio": []map[string]any{
+							{
+								"id":       30280,
+								"baseUrl":  "https://cn-sh-fx-01.bilivideo.com/upgcxcode/sec_audio.m4s",
+								"codecs":   "mp4a.40.2",
+								"mimeType": "audio/mp4",
+							},
+						},
+					},
+				},
+			})
+		case origHost == "cn-sh-fx-01.bilivideo.com" && r.URL.Path == "/upgcxcode/sec_video.m4s":
+			if r.Header.Get("Cookie") != "" {
+				cdnLeakedCookie.Store(true)
+			}
+			serveTestRangeBytes(w, r, videoBytes, "video/mp4")
+		case origHost == "cn-sh-fx-01.bilivideo.com" && r.URL.Path == "/upgcxcode/sec_audio.m4s":
+			if r.Header.Get("Cookie") != "" {
+				cdnLeakedCookie.Store(true)
+			}
+			serveTestRangeBytes(w, r, audioBytes, "audio/mp4")
+		case origHost == "i0.hdslb.com" && r.URL.Path == "/bfs/archive/e2e.jpg":
+			if r.Header.Get("Cookie") != "" {
+				cdnLeakedCookie.Store(true)
+			}
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(coverBytes)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	parentDir := t.TempDir()
+	downloadDir := filepath.Join(parentDir, "jail")
+	if err := os.WriteFile(filepath.Join(parentDir, "secret.txt"), []byte(outsideSecret), 0o600); err != nil {
+		t.Fatalf("write outside secret: %v", err)
+	}
+
+	client := httpxtest.NewHostRewriteClient(upstream)
+	reg := NewDefaultRegistry(client)
+	biliP, _ := reg.Get("bilibili")
+	dm, err := bilibili.NewDownloadManager(biliP.(*bilibili.Parser), bilibili.DownloadConfig{
+		DownloadDir:    downloadDir,
+		ChunkSizeBytes: 1024,
+		DisableFFmpeg:  true,
+		RetryBaseDelay: 5 * time.Millisecond,
+		Client:         client,
+		ProbeClient:    client,
+		Logger:         newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewDownloadManager failed: %v", err)
+	}
+
+	srvNoKey, err := New(Dependencies{
+		Config: Config{
+			APIKey:       "",
+			RateLimitRPS: 0,
+		},
+		Registry:                reg,
+		BilibiliDownloadManager: dm,
+		Logger:                  newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New (no key) failed: %v", err)
+	}
+	defer func() { _ = srvNoKey.Close() }()
+	hNoKey := srvNoKey.Handler()
+
+	// 1. Without API_KEY: no wildcard ACAO on GET or OPTIONS for /api/v1/bilibili/downloads*.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/bilibili/downloads/config"},
+		{http.MethodGet, "/api/v1/bilibili/downloads"},
+		{http.MethodOptions, "/api/v1/bilibili/downloads"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		hNoKey.ServeHTTP(rec, req)
+		if gotACAO := rec.Header().Get("Access-Control-Allow-Origin"); gotACAO != "" {
+			t.Fatalf("%s %s without API_KEY emitted ACAO=%q", tc.method, tc.path, gotACAO)
+		}
+	}
+
+	// 2. Cross-site POST / DELETE mutations are blocked with HTTP 403 + code:401 + data:[].
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+		origin string
+		sfs    string
+	}{
+		{"POST Sec-Fetch-Site cross-site", http.MethodPost, "/api/v1/bilibili/downloads", `{"url":"BV1mqyAzSEcp"}`, "", "cross-site"},
+		{"POST evil Origin", http.MethodPost, "/api/v1/bilibili/downloads", `{"url":"BV1mqyAzSEcp"}`, "https://evil.example", ""},
+		{"POST null Origin", http.MethodPost, "/api/v1/bilibili/downloads", `{"url":"BV1mqyAzSEcp"}`, "null", ""},
+		{"POST pause evil Origin", http.MethodPost, "/api/v1/bilibili/downloads/fake-id/pause", "", "https://evil.example", ""},
+		{"POST resume cross-site", http.MethodPost, "/api/v1/bilibili/downloads/fake-id/resume", `{}`, "", "cross-site"},
+		{"DELETE evil Origin", http.MethodDelete, "/api/v1/bilibili/downloads/fake-id", "", "https://evil.example", ""},
+		{"DELETE cross-site", http.MethodDelete, "/api/v1/bilibili/downloads/fake-id", "", "", "cross-site"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Host = "127.0.0.1:8080"
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.sfs != "" {
+			req.Header.Set("Sec-Fetch-Site", tc.sfs)
+		}
+		rec := httptest.NewRecorder()
+		hNoKey.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected HTTP 403, got %d (body=%s)", tc.name, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"code":401`) || !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Fatalf("%s: expected code:401 + data:[], got %s", tc.name, rec.Body.String())
+		}
+		if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("%s: cross-site block must not emit ACAO", tc.name)
+		}
+	}
+
+	// Verify 0 tasks were created by cross-site attempts.
+	if tasks, _ := dm.ListTasks(""); len(tasks) != 0 {
+		t.Fatalf("expected 0 tasks after blocked cross-site requests, got %d", len(tasks))
+	}
+
+	// 3. Same-origin POST with X-Platform-Cookie succeeds; cookie never leaks to CDN, JSON responses, or disk state.
+	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/bilibili/downloads",
+		strings.NewReader(`{"url":"https://www.bilibili.com/video/BV1mqyAzSEcp","mode":"video_audio","container":"mp4","extras":{"cover":true}}`))
+	createReq.Host = "127.0.0.1:8080"
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Origin", "http://127.0.0.1:8080")
+	createReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	createReq.Header.Set("X-Platform-Cookie", secretCookie)
+	createRec := httptest.NewRecorder()
+	hNoKey.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusOK || !strings.Contains(createRec.Body.String(), `"code":200`) {
+		t.Fatalf("same-origin create failed: HTTP %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	if strings.Contains(createRec.Body.String(), secretSessData) || strings.Contains(createRec.Body.String(), secretJct) {
+		t.Fatalf("create response leaked cookie: %s", createRec.Body.String())
+	}
+
+	var createEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createEnv); err != nil || createEnv.Data.Task.ID == "" {
+		t.Fatalf("failed to decode created task id: %v body=%s", err, createRec.Body.String())
+	}
+	taskID := createEnv.Data.Task.ID
+
+	// Wait for completion.
+	completedTask := waitForServerDownloadStatus(t, dm, taskID, bilibili.DownloadStatusCompleted, 5*time.Second)
+	if !completedTask.FileReady || completedTask.OutputFile == "" {
+		t.Fatalf("expected completed task file ready, got %+v", completedTask)
+	}
+	if cdnLeakedCookie.Load() {
+		t.Fatal("cookie leaked to media/cover CDN request")
+	}
+
+	// Verify GET list, GET task, and persisted .state/tasks.json never contain cookies or host downloadDir path.
+	for _, ep := range []string{"/api/v1/bilibili/downloads", "/api/v1/bilibili/downloads/" + taskID} {
+		rec := httptest.NewRecorder()
+		hNoKey.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, ep, nil))
+		body := rec.Body.String()
+		for _, secret := range []string{secretSessData, secretJct, "SESSDATA", downloadDir} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("GET %s leaked sensitive string %q in body: %s", ep, secret, body)
+			}
+		}
+	}
+	stateRaw, err := os.ReadFile(filepath.Join(downloadDir, ".state", "tasks.json"))
+	if err != nil {
+		t.Fatalf("read persisted tasks.json: %v", err)
+	}
+	for _, secret := range []string{secretSessData, secretJct, "SESSDATA"} {
+		if strings.Contains(string(stateRaw), secret) {
+			t.Fatalf(".state/tasks.json persisted sensitive cookie %q", secret)
+		}
+	}
+
+	// Also verify failing task error never leaks cookie.
+	failCreateReq := httptest.NewRequest(http.MethodPost, "/api/v1/bilibili/downloads",
+		strings.NewReader(`{"url":"https://www.bilibili.com/video/BV1fai000001","cookie":"`+secretCookie+`"}`))
+	failCreateReq.Header.Set("Content-Type", "application/json")
+	failCreateRec := httptest.NewRecorder()
+	hNoKey.ServeHTTP(failCreateRec, failCreateReq)
+	var failCreateEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			Task struct {
+				ID string `json:"id"`
+			} `json:"task"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(failCreateRec.Body.Bytes(), &failCreateEnv); err != nil || failCreateEnv.Code != contract.CodeOK || failCreateEnv.Data.Task.ID == "" {
+		t.Fatalf("failed-task create unexpected response: %s", failCreateRec.Body.String())
+	}
+	failedTask := waitForServerDownloadStatus(t, dm, failCreateEnv.Data.Task.ID, bilibili.DownloadStatusFailed, 5*time.Second)
+	if strings.Contains(failedTask.Error, secretSessData) || strings.Contains(failedTask.Error, secretJct) || strings.Contains(failedTask.Error, "SESSDATA") {
+		t.Fatalf("failed task error leaked cookie: %q", failedTask.Error)
+	}
+
+	// 4. Path traversal & jail escape attempts via ?asset= are blocked cleanly.
+	for _, tc := range []struct {
+		asset      string
+		wantStatus int
+		wantCode   int
+	}{
+		{"../../secret.txt", http.StatusBadRequest, contract.CodeBadRequest},
+		{"../secret.txt", http.StatusBadRequest, contract.CodeBadRequest},
+		{`..\..\secret.txt`, http.StatusBadRequest, contract.CodeBadRequest},
+		{".state/tasks.json", http.StatusBadRequest, contract.CodeBadRequest},
+		{".hidden", http.StatusBadRequest, contract.CodeBadRequest},
+		{"nonexistent.srt", http.StatusNotFound, contract.CodeNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/bilibili/downloads/"+taskID+"/file?asset="+url.QueryEscape(tc.asset), nil)
+		rec := httptest.NewRecorder()
+		hNoKey.ServeHTTP(rec, req)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("asset=%q: HTTP %d, want %d (body=%s)", tc.asset, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), outsideSecret) {
+			t.Fatalf("asset=%q leaked outside secret!", tc.asset)
+		}
+		var env wireEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Code != tc.wantCode || strings.TrimSpace(string(env.Data)) != "[]" {
+			t.Fatalf("asset=%q: expected code=%d data=[], got body=%s", tc.asset, tc.wantCode, rec.Body.String())
+		}
+	}
+
+	// 5. With API_KEY configured: unauthenticated requests blocked; ?key= on /file succeeds for browser <a> download.
+	srvWithKey, err := New(Dependencies{
+		Config: Config{
+			APIKey:       "bili-dl-api-key",
+			RateLimitRPS: 0,
+		},
+		Registry:                reg,
+		BilibiliDownloadManager: dm,
+		Logger:                  newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New (with key) failed: %v", err)
+	}
+	hWithKey := srvWithKey.Handler()
+
+	// Unauthenticated /config, POST /downloads, and GET /file are rejected with code:401.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/bilibili/downloads/config"},
+		{http.MethodPost, "/api/v1/bilibili/downloads"},
+		{http.MethodGet, "/api/v1/bilibili/downloads/" + taskID + "/file"},
+		{http.MethodGet, "/api/v1/bilibili/downloads/" + taskID + "/file?key=wrong-key"},
+	} {
+		rec := httptest.NewRecorder()
+		hWithKey.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if !strings.Contains(rec.Body.String(), `"code":401`) || !strings.Contains(rec.Body.String(), `"data":[]`) {
+			t.Fatalf("unauth %s %s expected code:401 data:[], got HTTP %d body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Browser <a href="/api/v1/bilibili/downloads/{id}/file?key=..."> succeeds with valid ?key=.
+	fileReq := httptest.NewRequest(http.MethodGet, "/api/v1/bilibili/downloads/"+taskID+"/file?key=bili-dl-api-key", nil)
+	fileRec := httptest.NewRecorder()
+	hWithKey.ServeHTTP(fileRec, fileReq)
+	if fileRec.Code != http.StatusOK || fileRec.Body.Len() == 0 {
+		t.Fatalf("GET /file?key=... failed: HTTP %d len=%d body=%s", fileRec.Code, fileRec.Body.Len(), fileRec.Body.String())
+	}
+	if ct := fileRec.Header().Get("Content-Type"); ct != "video/mp4" {
+		t.Fatalf("GET /file Content-Type = %q, want video/mp4", ct)
+	}
+	if xcto := fileRec.Header().Get("X-Content-Type-Options"); xcto != "nosniff" {
+		t.Fatalf("GET /file X-Content-Type-Options = %q, want nosniff", xcto)
+	}
+	if cc := fileRec.Header().Get("Cache-Control"); cc != "private, no-store" {
+		t.Fatalf("GET /file Cache-Control = %q, want private, no-store", cc)
+	}
+
+	// Authenticated cross-origin DELETE with valid X-API-Key succeeds with CORS header.
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/bilibili/downloads/"+taskID+"?delete_files=true", nil)
+	delReq.Header.Set("X-API-Key", "bili-dl-api-key")
+	delReq.Header.Set("Origin", "https://trusted-client.example")
+	delReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	delRec := httptest.NewRecorder()
+	hWithKey.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"deleted":true`) || delRec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("authenticated cross-site DELETE failed: HTTP %d acao=%q body=%s",
+			delRec.Code, delRec.Header().Get("Access-Control-Allow-Origin"), delRec.Body.String())
 	}
 }

@@ -103,6 +103,9 @@ export function buildProxyUrl(targetUrl, options = {}) {
   }
   if (options.download) {
     params.set("dl", "1");
+    if (typeof options.filename === "string" && options.filename.trim()) {
+      params.set("filename", options.filename.trim());
+    }
   }
   // Native <img>/<video>/<audio> elements cannot attach custom X-API-Key headers;
   // append ?key= only for same-origin proxy requests when an API key is active in sessionStorage.
@@ -208,4 +211,71 @@ export async function apiRequest(path, options = {}) {
     raw: payload,
     isServerApiKeyUnauthorized,
   };
+}
+
+// ==================== Bilibili High-Speed Download API ====================
+
+export function getBilibiliDownloadConfig() {
+  return apiRequest("/api/v1/bilibili/downloads/config", {
+    method: "GET",
+    includePlatformCreds: false,
+  });
+}
+
+export function createBilibiliDownload(payload) {
+  return apiRequest("/api/v1/bilibili/downloads", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export function listBilibiliDownloads(status = "") {
+  return apiRequest("/api/v1/bilibili/downloads", {
+    method: "GET",
+    query: status ? { status } : undefined,
+    includePlatformCreds: false,
+  });
+}
+
+export function getBilibiliDownload(id) {
+  return apiRequest(`/api/v1/bilibili/downloads/${encodeURIComponent(id)}`, {
+    method: "GET",
+    includePlatformCreds: false,
+  });
+}
+
+export function pauseBilibiliDownload(id) {
+  return apiRequest(`/api/v1/bilibili/downloads/${encodeURIComponent(id)}/pause`, {
+    method: "POST",
+    includePlatformCreds: false,
+  });
+}
+
+export function resumeBilibiliDownload(id, body = undefined) {
+  return apiRequest(`/api/v1/bilibili/downloads/${encodeURIComponent(id)}/resume`, {
+    method: "POST",
+    body,
+  });
+}
+
+export function deleteBilibiliDownload(id, deleteFiles = false) {
+  return apiRequest(`/api/v1/bilibili/downloads/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    query: { delete_files: deleteFiles ? "true" : "false" },
+    includePlatformCreds: false,
+  });
+}
+
+export function buildBilibiliDownloadFileUrl(id, assetName = "") {
+  const params = new URLSearchParams();
+  if (typeof assetName === "string" && assetName.trim()) {
+    params.set("asset", assetName.trim());
+  }
+  const creds = loadCredentials();
+  if (creds.apiKey) {
+    params.set("key", creds.apiKey);
+  }
+  const qs = params.toString();
+  const base = `/api/v1/bilibili/downloads/${encodeURIComponent(id)}/file`;
+  return qs ? `${base}?${qs}` : base;
 }

@@ -57,9 +57,19 @@ type Parser struct {
 	enableQRAuth    bool
 	sessionStore    *SessionStore
 	qrAuth          *qrAuthCoordinator
-	wbiMu           sync.Mutex
-	wbiMixinKey     string
-	wbiExpiresAt    time.Time
+	hostHealth      *HostHealth
+
+	wbiMu          sync.Mutex
+	wbiMixinKey    string
+	wbiExpiresAt   time.Time
+	wbiLastAttempt time.Time
+	wbiInFlight    chan struct{}
+
+	ticketMu          sync.Mutex
+	biliTicket        string
+	ticketExpiresAt   time.Time
+	ticketLastAttempt time.Time
+	ticketInFlight    chan struct{}
 }
 
 // New constructs a hermetic unified Bilibili Parser backed by client (or httpx.NewDefaultClient() if nil).
@@ -106,6 +116,7 @@ func NewWithOptions(opts Options) *Parser {
 		enableQRAuth:    opts.EnableQRAuth,
 		sessionStore:    store,
 		qrAuth:          qrAuth,
+		hostHealth:      NewHostHealth(),
 	}
 }
 
@@ -198,30 +209,53 @@ func (p *Parser) Info() registry.PlatformInfo {
 	}
 }
 
-type videoTarget struct {
-	bvid string
-	aid  string
-	page int
+func hasAuthenticatedSessData(cookie string) bool {
+	return reHasSessData.MatchString(cookie)
 }
 
-// Parse resolves Bilibili links / BV / av numbers and outputs strict 3.0 MediaData.
+// Parse resolves Bilibili UGC videos, multi-P, ugc_season, festival, Bangumi/PGC, Cheese courses,
+// favlists, collections/series, and UP space URLs/IDs into strict 3.0 MediaData.
 func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*registry.ParseResult, error) {
 	if req == nil {
 		return nil, contract.ErrBadRequest("链接不能为空")
 	}
 
-	target, err := p.resolveTarget(ctx, req)
+	target, err := p.resolveBiliTarget(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	if target.bvid == "" && target.aid == "" {
-		return nil, contract.ErrBadRequest("无效的哔哩哔哩视频链接或BV/av号")
-	}
-	if target.page <= 0 {
-		target.page = 1
-	}
 
-	// 1. Fetch video metadata & episode/season info via `/x/web-interface/view`.
+	baseCookie := p.resolveCookieForURL(p.apiBaseURL+"/x/web-interface/view", req)
+	hasAuthCookie := hasAuthenticatedSessData(baseCookie)
+	return p.parseResolvedTarget(ctx, req, target, baseCookie, hasAuthCookie, true)
+}
+
+func (p *Parser) parseResolvedTarget(
+	ctx context.Context,
+	req *registry.ParseRequest,
+	target *parsedBiliTarget,
+	baseCookie string,
+	hasAuthCookie bool,
+	allowRedirect bool,
+) (*registry.ParseResult, error) {
+	switch target.kind {
+	case ContentTypeUGC:
+		return p.parseUGC(ctx, req, target, baseCookie, hasAuthCookie, allowRedirect)
+	case ContentTypeBangumi:
+		return p.parseBangumi(ctx, req, target, baseCookie, hasAuthCookie)
+	case ContentTypeCheese:
+		return p.parseCheese(ctx, req, target, baseCookie, hasAuthCookie)
+	case ContentTypeFavlist, ContentTypeSeasonList, ContentTypeSeriesList, ContentTypeSpace:
+		return p.parseCollection(ctx, req, target, baseCookie, hasAuthCookie)
+	default:
+		return nil, contract.ErrBadRequest("无效的哔哩哔哩视频链接或标识")
+	}
+}
+
+func (p *Parser) fetchUGCView(ctx context.Context, target *parsedBiliTarget, baseCookie string) (*biliViewData, string, error) {
+	if target.bvid == "" && target.aid == "" {
+		return nil, baseCookie, contract.ErrBadRequest("无效的哔哩哔哩视频链接或BV/av号")
+	}
 	viewQ := url.Values{}
 	if target.bvid != "" {
 		viewQ.Set("bvid", target.bvid)
@@ -230,32 +264,34 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	}
 	viewEndpoint := p.apiBaseURL + "/x/web-interface/view?" + viewQ.Encode()
 
-	baseCookie := p.resolveCookieForURL(viewEndpoint, req)
-	hasAuthCookie := reHasSessData.MatchString(baseCookie) || (baseCookie != "" && !reHasBuvid3.MatchString(baseCookie))
-
 	var viewResp biliViewResponse
 	activeCookie, status, err := p.biliGetJSON(ctx, viewEndpoint, baseCookie, &viewResp)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, contract.WrapError(contract.CodeGatewayTimeout, "哔哩哔哩接口请求超时", err)
+			return nil, activeCookie, contract.WrapError(contract.CodeGatewayTimeout, "哔哩哔哩接口请求超时", err)
 		}
-		return nil, contract.WrapError(contract.CodeInternalError, "哔哩哔哩详情接口请求失败", err)
+		return nil, activeCookie, contract.WrapError(contract.CodeInternalError, "哔哩哔哩详情接口请求失败", err)
 	}
 	if status == http.StatusPreconditionFailed || viewResp.Code == -412 || viewResp.Code == -352 {
-		return nil, contract.ErrTooManyRequests("触发哔哩哔哩风控限制，请稍后重试、完成扫码登录或配置 BILIBILI_COOKIE")
+		return nil, activeCookie, contract.ErrTooManyRequests("触发哔哩哔哩风控限制，请稍后重试、完成扫码登录或配置 BILIBILI_COOKIE")
 	}
 	if viewResp.Code != 0 || viewResp.Data == nil {
-		return nil, mapBiliAPIError(viewResp.Code, viewResp.Message)
+		return nil, activeCookie, mapBiliAPIError(viewResp.Code, viewResp.Message)
 	}
+	return viewResp.Data, activeCookie, nil
+}
 
-	vd := viewResp.Data
+func selectUGCPage(vd *biliViewData, pageNum int) (biliPage, error) {
+	if pageNum <= 0 {
+		pageNum = 1
+	}
 	pages := vd.Pages
 	var selectedPage biliPage
 	if len(pages) > 0 {
-		if target.page > len(pages) {
-			return nil, contract.ErrBadRequest(fmt.Sprintf("请求的分P不存在（共 %d P，请求第 %d P）", len(pages), target.page))
+		if pageNum > len(pages) {
+			return biliPage{}, contract.ErrBadRequest(fmt.Sprintf("请求的分P不存在（共 %d P，请求第 %d P）", len(pages), pageNum))
 		}
-		selectedPage = pages[target.page-1]
+		selectedPage = pages[pageNum-1]
 	} else {
 		selectedPage = biliPage{
 			Cid:       vd.Cid,
@@ -266,16 +302,42 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		}
 	}
 	if selectedPage.Cid <= 0 {
-		return nil, contract.ErrNotFound("未获取到有效的视频分集 CID")
+		return biliPage{}, contract.ErrNotFound("未获取到有效的视频分集 CID")
+	}
+	return selectedPage, nil
+}
+
+func (p *Parser) parseUGC(
+	ctx context.Context,
+	req *registry.ParseRequest,
+	target *parsedBiliTarget,
+	baseCookie string,
+	hasAuthCookie bool,
+	allowRedirect bool,
+) (*registry.ParseResult, error) {
+	if target.page <= 0 {
+		target.page = 1
+	}
+	vd, activeCookie, err := p.fetchUGCView(ctx, target, baseCookie)
+	if err != nil {
+		return nil, err
 	}
 
-	// 2. Fetch stream URL ONLY for the target episode CID (eliminating N+1 multi-P request storms).
-	// Authenticated sessions default to WBI-signed DASH (`fnval=4048&fourk=1`) to unlock 1080P / 1080P+ / 1080P60 / 4K / 8K
-	// (Bilibili caps legacy single-file MP4 `fnval=1` at 720P on modern videos even when logged in).
-	// Cookie-free sessions keep `fnval=1&platform=html5&high_quality=1` to provide 720P progressive MP4 with audio.
+	// Follow UGC redirect_url (e.g. anime video redirecting to /bangumi/play/ep...).
+	if allowRedirect {
+		if redirTarget := parseRedirectTarget(vd.RedirectURL); redirTarget != nil {
+			return p.parseResolvedTarget(ctx, req, redirTarget, activeCookie, hasAuthCookie, false)
+		}
+	}
+
+	selectedPage, err := selectUGCPage(vd, target.page)
+	if err != nil {
+		return nil, err
+	}
+
 	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
 	preferredCodec := normalizePreferredCodec(req.Param("codec", ""))
-	playData, err := p.fetchPlayData(ctx, req, vd, target, selectedPage.Cid, activeCookie, hasAuthCookie, requestedQN)
+	playData, err := p.fetchUGCPlayData(ctx, req, vd, target, selectedPage.Cid, activeCookie, hasAuthCookie, requestedQN, requestedQN, explicitQN)
 	if err != nil {
 		return nil, err
 	}
@@ -288,24 +350,132 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 	return registry.NewMediaResult(media), nil
 }
 
-func (p *Parser) fetchPlayData(
+func (p *Parser) parseBangumi(
+	ctx context.Context,
+	req *registry.ParseRequest,
+	target *parsedBiliTarget,
+	baseCookie string,
+	hasAuthCookie bool,
+) (*registry.ParseResult, error) {
+	sr, activeCookie, err := p.fetchBangumiSeason(ctx, target, baseCookie)
+	if err != nil {
+		return nil, err
+	}
+	rawEps, unifiedEps := flattenBangumiEpisodes(sr)
+	ep, pageIdx, err := selectBangumiEpisode(rawEps, target)
+	if err != nil {
+		return nil, err
+	}
+
+	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
+	preferredCodec := normalizePreferredCodec(req.Param("codec", ""))
+	preferFormat := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Param("format", ""), req.Param("stream_mode", ""))))
+	pd, err := p.fetchBangumiPlayData(ctx, ep, activeCookie, requestedQN, requestedQN, explicitQN, preferFormat)
+	if err != nil {
+		return nil, err
+	}
+
+	media, ok := buildBangumiMedia(sr, ep, pageIdx, len(rawEps), unifiedEps, pd, requestedQN, explicitQN, preferredCodec)
+	if !ok || media == nil {
+		return nil, contract.ErrNotFound("无法获取哔哩哔哩番剧视频直链")
+	}
+	media.Normalize()
+	return registry.NewMediaResult(media), nil
+}
+
+func (p *Parser) parseCheese(
+	ctx context.Context,
+	req *registry.ParseRequest,
+	target *parsedBiliTarget,
+	baseCookie string,
+	hasAuthCookie bool,
+) (*registry.ParseResult, error) {
+	cs, activeCookie, err := p.fetchCheeseSeason(ctx, target, baseCookie)
+	if err != nil {
+		return nil, err
+	}
+	unifiedEps := flattenCheeseEpisodes(cs)
+	ep, pageIdx, err := selectCheeseEpisode(cs, target)
+	if err != nil {
+		return nil, err
+	}
+
+	requestedQN, explicitQN := resolveTargetQNWithExplicit(req, hasAuthCookie)
+	preferredCodec := normalizePreferredCodec(req.Param("codec", ""))
+	pd, err := p.fetchCheesePlayData(ctx, ep, activeCookie, requestedQN, requestedQN, explicitQN)
+	if err != nil {
+		return nil, err
+	}
+
+	media, ok := buildCheeseMedia(cs, ep, pageIdx, unifiedEps, pd, requestedQN, explicitQN, preferredCodec)
+	if !ok || media == nil {
+		return nil, contract.ErrNotFound("无法获取哔哩哔哩课程视频直链")
+	}
+	media.Normalize()
+	return registry.NewMediaResult(media), nil
+}
+
+func (p *Parser) parseCollection(
+	ctx context.Context,
+	req *registry.ParseRequest,
+	target *parsedBiliTarget,
+	baseCookie string,
+	hasAuthCookie bool,
+) (*registry.ParseResult, error) {
+	col, err := p.expandNonUGCTarget(ctx, target, baseCookie, max(1, target.page), target.pageSize)
+	if err != nil {
+		return nil, err
+	}
+	epTarget, err := pickCollectionTargetEpisode(target, col)
+	if err != nil {
+		return nil, err
+	}
+	res, err := p.parseUGC(ctx, req, epTarget, baseCookie, hasAuthCookie, true)
+	if err != nil {
+		return nil, err
+	}
+	if res != nil && res.Media != nil {
+		res.Media.Extra["content_type"] = string(col.ContentType)
+		res.Media.Extra["episodes"] = col.Episodes
+		res.Media.Extra["collection"] = map[string]any{
+			"id":        col.ID,
+			"title":     col.Title,
+			"cover":     col.Cover,
+			"author":    col.Author,
+			"author_id": col.AuthorID,
+			"page":      col.Page,
+			"page_size": col.PageSize,
+			"total":     col.Total,
+			"has_more":  col.HasMore,
+		}
+		res.Media.Extra["has_more"] = col.HasMore
+		res.Media.Extra["total_episodes"] = col.Total
+	}
+	return res, nil
+}
+
+func (p *Parser) fetchUGCPlayData(
 	ctx context.Context,
 	req *registry.ParseRequest,
 	vd *biliViewData,
-	target videoTarget,
+	target *parsedBiliTarget,
 	cid int64,
 	activeCookie string,
 	hasAuthCookie bool,
-	requestedQN int,
+	initialQN int,
+	targetQN int,
+	explicitQN bool,
 ) (*biliPlayData, error) {
 	preferFormat := strings.ToLower(strings.TrimSpace(firstNonEmpty(req.Param("format", ""), req.Param("stream_mode", ""))))
 	wantDASH := preferFormat == "dash" || (preferFormat != "mp4" && preferFormat != "durl" && preferFormat != "progressive" && hasAuthCookie)
 
-	buildBaseQuery := func(dashMode bool) url.Values {
+	playCookie := appendPlayURLPreferenceCookies(activeCookie)
+
+	buildBaseQuery := func(qn int, dashMode bool) url.Values {
 		q := url.Values{}
 		q.Set("otype", "json")
 		q.Set("fnver", "0")
-		q.Set("qn", strconv.Itoa(requestedQN))
+		q.Set("qn", strconv.Itoa(qn))
 		q.Set("cid", strconv.FormatInt(cid, 10))
 		if vd.Bvid != "" {
 			q.Set("bvid", vd.Bvid)
@@ -328,23 +498,9 @@ func (p *Parser) fetchPlayData(
 		return q
 	}
 
-	hasUsableStream := func(pd *biliPlayData) bool {
-		if pd == nil {
-			return false
-		}
-		if pd.Dash != nil {
-			for _, v := range pd.Dash.Video {
-				if strings.TrimSpace(firstNonEmpty(v.BaseURL, v.BaseURL2)) != "" {
-					return true
-				}
-			}
-		}
-		return len(pd.Durl) > 0 && strings.TrimSpace(pd.Durl[0].URL) != ""
-	}
-
 	fetchOnce := func(endpoint string) (*biliPlayResponse, int, error) {
 		var resp biliPlayResponse
-		_, status, err := p.biliGetJSON(ctx, endpoint, activeCookie, &resp)
+		_, status, err := p.biliGetJSON(ctx, endpoint, playCookie, &resp)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				return nil, status, contract.WrapError(contract.CodeGatewayTimeout, "哔哩哔哩播放地址请求超时", err)
@@ -354,46 +510,64 @@ func (p *Parser) fetchPlayData(
 		if status == http.StatusPreconditionFailed || resp.Code == -412 || resp.Code == -352 {
 			return nil, status, contract.ErrTooManyRequests("触发哔哩哔哩风控限制，请稍后重试、完成扫码登录或配置 BILIBILI_COOKIE")
 		}
+		if resp.Data != nil && resp.Data.IsDRM {
+			return nil, status, contract.ErrBadRequest("该视频受 DRM 版权保护，暂不支持解析下载")
+		}
 		return &resp, status, nil
 	}
 
-	if wantDASH {
-		dashQ := buildBaseQuery(true)
+	fetchDASHWithQN := func(qn int) (*biliPlayData, *biliPlayResponse, error) {
+		dashQ := buildBaseQuery(qn, true)
 
 		// 1. Prefer official WBI-signed `/x/player/wbi/playurl` when WBI keys are available.
 		if mixinKey := p.getWBIMixinKey(ctx, activeCookie); mixinKey != "" {
 			wbiEndpoint := p.apiBaseURL + "/x/player/wbi/playurl?" + signWBIQuery(dashQ, mixinKey, time.Now())
 			if wbiResp, wbiStatus, wbiErr := fetchOnce(wbiEndpoint); wbiErr != nil {
 				var appErr *contract.AppError
-				if errors.As(wbiErr, &appErr) && (appErr.Code == contract.CodeTooManyRequests || appErr.Code == contract.CodeGatewayTimeout) {
-					return nil, wbiErr
+				if errors.As(wbiErr, &appErr) && (appErr.Code == contract.CodeTooManyRequests || appErr.Code == contract.CodeGatewayTimeout || appErr.Code == contract.CodeBadRequest) {
+					return nil, nil, wbiErr
 				}
-			} else if wbiStatus >= 200 && wbiStatus < 300 && wbiResp.Code == 0 && hasUsableStream(wbiResp.Data) {
-				return wbiResp.Data, nil
+			} else if wbiStatus >= 200 && wbiStatus < 300 && wbiResp.Code == 0 && hasPlayableStream(wbiResp.Data) {
+				return wbiResp.Data, wbiResp, nil
 			} else if wbiResp != nil && (wbiResp.Code == -403 || wbiStatus == http.StatusForbidden) {
-				// Clear cached WBI key if rotated upstream before falling back.
-				p.wbiMu.Lock()
-				p.wbiMixinKey = ""
-				p.wbiExpiresAt = time.Time{}
-				p.wbiMu.Unlock()
+				p.invalidateWBIMixinKey()
 			}
 		}
 
-		// 2. Fallback to unsigned `/x/player/playurl` with DASH flags (also preserves offline test compatibility).
+		// 2. Fallback to unsigned `/x/player/playurl` with DASH flags (preserves offline test compatibility).
 		dashResp, dashStatus, err := fetchOnce(p.apiBaseURL + "/x/player/playurl?" + dashQ.Encode())
+		if err != nil {
+			return nil, nil, err
+		}
+		if dashStatus >= 200 && dashStatus < 300 && dashResp.Code == 0 && hasPlayableStream(dashResp.Data) {
+			return dashResp.Data, dashResp, nil
+		}
+		return nil, dashResp, nil
+	}
+
+	if wantDASH {
+		pd, dashResp, err := fetchDASHWithQN(initialQN)
 		if err != nil {
 			return nil, err
 		}
-		if dashStatus >= 200 && dashStatus < 300 && dashResp.Code == 0 && hasUsableStream(dashResp.Data) {
-			return dashResp.Data, nil
+		if pd != nil {
+			// On-demand second playurl(qn=targetQN) supplement for re-transcoded videos whose initial
+			// high-qn DASH response omits lower advertised eligible tiers.
+			if explicitQN && targetQN > 0 && targetQN != initialQN &&
+				targetQN <= highestDashVideoID(pd) && !hasDashVideoQN(pd, targetQN) && isQNAdvertised(pd, targetQN) {
+				if sup, _, supErr := fetchDASHWithQN(targetQN); supErr == nil && sup != nil {
+					mergeSupplementPlayData(pd, sup)
+				}
+			}
+			return pd, nil
 		}
-		if dashResp.Code != 0 && preferFormat == "dash" {
+		if dashResp != nil && dashResp.Code != 0 && preferFormat == "dash" {
 			return nil, mapBiliAPIError(dashResp.Code, dashResp.Message)
 		}
 	}
 
 	// 3. Progressive MP4 (`fnval=1&platform=html5&high_quality=1`): primary path for guest requests and fallback for DASH.
-	progQ := buildBaseQuery(false)
+	progQ := buildBaseQuery(targetQN, false)
 	progResp, _, err := fetchOnce(p.apiBaseURL + "/x/player/playurl?" + progQ.Encode())
 	if err != nil {
 		return nil, err
@@ -402,93 +576,6 @@ func (p *Parser) fetchPlayData(
 		return nil, mapBiliAPIError(progResp.Code, progResp.Message)
 	}
 	return progResp.Data, nil
-}
-
-func (p *Parser) resolveTarget(ctx context.Context, req *registry.ParseRequest) (videoTarget, error) {
-	var t videoTarget
-	t.page = resolveExplicitPage(req)
-
-	// Extract any URL input first so invalid/unknown domains cannot bypass validation via extra params.
-	rawURL, hasInvalidSchemeURL := extractInputURL(req)
-	if hasInvalidSchemeURL {
-		return t, contract.ErrBadRequest("视频链接格式不正确")
-	}
-
-	// 1. Check explicit ID parameters (`bvid`, `aid`, `req.ID`).
-	if bvidParam := req.Param("bvid", ""); bvidParam != "" {
-		if bv := matchBVID(bvidParam); bv != "" {
-			t.bvid = bv
-		}
-	}
-	if aidParam := req.Param("aid", ""); aidParam != "" && rePositiveDigitsID.MatchString(aidParam) {
-		t.aid = aidParam
-	}
-	if t.bvid == "" && t.aid == "" && strings.TrimSpace(req.ID) != "" {
-		t.bvid, t.aid = parseBareIdentifier(req.ID)
-	}
-	if t.bvid != "" || t.aid != "" {
-		if rawURL != "" {
-			if _, err := shareurl.ParseForPlatform(rawURL, "bilibili"); err != nil {
-				return t, contract.ErrBadRequest("不支持的哔哩哔哩域名或链接格式")
-			}
-			if t.page <= 0 {
-				t.page = extractPageFromURL(rawURL)
-			}
-		}
-		return t, nil
-	}
-
-	// 2. If no URL was provided, check bare BV / av identifier passed directly in `url` or `RawText`.
-	if rawURL == "" {
-		for _, candidate := range []string{req.URL, req.RawText} {
-			bv, av := parseBareIdentifier(candidate)
-			if bv != "" || av != "" {
-				t.bvid = bv
-				t.aid = av
-				return t, nil
-			}
-		}
-		return t, contract.ErrBadRequest("请输入有效的哔哩哔哩视频链接或BV/av号")
-	}
-
-	// 3. Validate domain and expand registered short links (`b23.tv`, `bili2233.cn`, `bili.im`) via shareurl.Resolve.
-	// Note: `bili2233.cn` rejects HEAD with -404; shareurl.Resolve strictly uses cookie-free GET requests.
-	hasBiliVideoID := func(u *url.URL) bool {
-		if u == nil {
-			return false
-		}
-		bv, av := extractIDFromParsedURL(u)
-		return bv != "" || av != ""
-	}
-	res, resolveErr := shareurl.Resolve(ctx, p.client, rawURL, "bilibili", shareurl.ResolveOptions{
-		UserAgent: httpx.DesktopUA,
-		Accept:    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-		StopWhen:  hasBiliVideoID,
-	})
-	if resolveErr != nil {
-		if errors.Is(resolveErr, context.DeadlineExceeded) {
-			return t, contract.WrapError(contract.CodeGatewayTimeout, "哔哩哔哩短链解析超时", resolveErr)
-		}
-		if isBadShareURLError(resolveErr) {
-			return t, contract.WrapError(contract.CodeBadRequest, "不支持的哔哩哔哩链接或域名", resolveErr)
-		}
-		return t, contract.WrapError(contract.CodeInternalError, "哔哩哔哩短链解析失败", resolveErr)
-	}
-
-	if t.page <= 0 {
-		t.page = extractPageFromURL(res.FinalURL)
-		if t.page <= 0 {
-			t.page = extractPageFromURL(rawURL)
-		}
-	}
-
-	if res.Parsed != nil && res.Parsed.Parsed != nil {
-		t.bvid, t.aid = extractIDFromParsedURL(res.Parsed.Parsed)
-	}
-	if t.bvid == "" && t.aid == "" {
-		return t, contract.ErrBadRequest("无法从链接中识别有效的哔哩哔哩视频ID")
-	}
-	return t, nil
 }
 
 func extractInputURL(req *registry.ParseRequest) (rawURL string, invalidScheme bool) {
@@ -613,27 +700,35 @@ func resolveTargetQNWithExplicit(req *registry.ParseRequest, hasAuthCookie bool)
 	switch raw {
 	case "127", "8k":
 		return 127, true
-	case "126", "dolby":
+	case "126", "dolby", "dolby_vision", "dolby vision":
 		return 126, true
 	case "125", "hdr":
 		return 125, true
+	case "122", "4ksdr", "4k_sdr", "4k sdr", "4k-sdr":
+		return 122, true
 	case "120", "4k", "2160p":
 		return 120, true
 	case "116", "1080p60":
 		return 116, true
 	case "112", "1080p+", "high":
 		return 112, true
+	case "100", "ai", "ai_repair":
+		return 100, true
 	case "original":
 		// "original" asks for the highest unlocked tier rather than clamping to 112.
 		return 127, false
 	case "80", "1080p":
 		return 80, true
+	case "74", "720p60":
+		return 74, true
 	case "64", "720p":
 		return 64, true
 	case "32", "480p":
 		return 32, true
 	case "16", "360p":
 		return 16, true
+	case "6", "240p":
+		return 6, true
 	}
 	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 		return n, true
@@ -657,18 +752,35 @@ func normalizePreferredCodec(raw string) string {
 	}
 }
 
-// biliGetJSON performs a Bilibili API GET with ensured buvid3 cookie and automatically retries once
-// using real buvid3/buvid4 from `/x/frontend/finger/spi` if datacenter risk-control (412 / -352 / -412) triggers.
+// biliGetJSON performs a Bilibili API GET with ensured buvid3 (plus cached bili_ticket when available)
+// and automatically retries once using real buvid3/buvid4 from `/x/frontend/finger/spi` and best-effort
+// `bili_ticket` from `GenWebTicket` if datacenter risk-control (412 / -352 / -412) triggers.
 func (p *Parser) biliGetJSON(ctx context.Context, endpoint, baseCookie string, dst any) (usedCookie string, status int, err error) {
 	cookie := ensureBuvidCookie(baseCookie)
+	if tok := p.cachedBiliTicket(); tok != "" {
+		cookie = appendBiliTicketCookie(cookie, tok)
+	}
 	body, status, err := p.doBiliGet(ctx, endpoint, cookie)
 	if err != nil {
 		return cookie, status, err
 	}
 
 	if status == http.StatusPreconditionFailed || isBiliRiskBody(body) {
-		if realCookie := p.fetchRealBuvidCookie(ctx, cookie); realCookie != "" {
-			cookie = realCookie
+		retriedCookie := cookie
+		changed := false
+		if realCookie := p.fetchRealBuvidCookie(ctx, retriedCookie); realCookie != "" {
+			retriedCookie = realCookie
+			changed = true
+		}
+		if tok := p.EnsureBiliTicket(ctx, retriedCookie); tok != "" {
+			next := appendBiliTicketCookie(retriedCookie, tok)
+			if next != retriedCookie {
+				retriedCookie = next
+				changed = true
+			}
+		}
+		if changed {
+			cookie = retriedCookie
 			body, status, err = p.doBiliGet(ctx, endpoint, cookie)
 			if err != nil {
 				return cookie, status, err
@@ -793,22 +905,23 @@ type biliViewResponse struct {
 }
 
 type biliViewData struct {
-	Bvid      string         `json:"bvid"`
-	Aid       int64          `json:"aid"`
-	Videos    int            `json:"videos"`
-	Pic       string         `json:"pic"`
-	Title     string         `json:"title"`
-	Pubdate   int64          `json:"pubdate"`
-	Ctime     int64          `json:"ctime"`
-	Desc      string         `json:"desc"`
-	Duration  int64          `json:"duration"`
-	Cid       int64          `json:"cid"`
-	Dimension biliDimension  `json:"dimension"`
-	Owner     biliOwner      `json:"owner"`
-	Stat      *biliStat      `json:"stat"`
-	Pages     []biliPage     `json:"pages"`
-	SeasonID  int64          `json:"season_id"`
-	UgcSeason *biliUgcSeason `json:"ugc_season"`
+	Bvid        string         `json:"bvid"`
+	Aid         int64          `json:"aid"`
+	Videos      int            `json:"videos"`
+	Pic         string         `json:"pic"`
+	Title       string         `json:"title"`
+	Pubdate     int64          `json:"pubdate"`
+	Ctime       int64          `json:"ctime"`
+	Desc        string         `json:"desc"`
+	Duration    int64          `json:"duration"`
+	Cid         int64          `json:"cid"`
+	RedirectURL string         `json:"redirect_url"`
+	Dimension   biliDimension  `json:"dimension"`
+	Owner       biliOwner      `json:"owner"`
+	Stat        *biliStat      `json:"stat"`
+	Pages       []biliPage     `json:"pages"`
+	SeasonID    int64          `json:"season_id"`
+	UgcSeason   *biliUgcSeason `json:"ugc_season"`
 }
 
 type biliDimension struct {
@@ -871,13 +984,16 @@ type biliPlayResponse struct {
 }
 
 type biliPlayData struct {
-	Quality           int        `json:"quality"`
-	Format            string     `json:"format"`
-	Timelength        int64      `json:"timelength"`
-	AcceptQuality     []int      `json:"accept_quality"`
-	AcceptDescription []string   `json:"accept_description"`
-	Durl              []biliDurl `json:"durl"`
-	Dash              *biliDash  `json:"dash"`
+	Quality           int                 `json:"quality"`
+	Format            string              `json:"format"`
+	Timelength        int64               `json:"timelength"`
+	IsPreview         int                 `json:"is_preview"`
+	IsDRM             bool                `json:"is_drm"`
+	AcceptQuality     []int               `json:"accept_quality"`
+	AcceptDescription []string            `json:"accept_description"`
+	SupportFormats    []biliSupportFormat `json:"support_formats"`
+	Durl              []biliDurl          `json:"durl"`
+	Dash              *biliDash           `json:"dash"`
 }
 
 type biliDurl struct {
@@ -966,7 +1082,7 @@ type SeasonEpisodeMeta struct {
 }
 
 func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string) (*contract.MediaData, bool) {
-	primaryURL, qualityLabel, size, durationSec, backups, audioTracks, streamMode := extractPlayStreams(pd, selectedPage, targetQN, explicitQN, preferredCodec)
+	primaryURL, qualityLabel, size, durationSec, backups, dashVideos, audioTracks, streamMode := extractPlayStreams(pd, selectedPage.Dimension, targetQN, explicitQN, preferredCodec)
 	if primaryURL == "" {
 		return nil, false
 	}
@@ -1000,25 +1116,15 @@ func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, 
 	if media.CreateTime <= 0 {
 		media.CreateTime = vd.Ctime
 	}
-	if len(backups) > 0 {
-		media.VideoBackup = backups
-	}
-	if len(audioTracks) > 0 {
-		media.Music = contract.Music{
-			Title:  media.Title,
-			Author: media.Author.Name,
-			Cover:  media.Cover,
-			URL:    audioTracks[0].URL,
-		}
-		media.Extra["dash_audio"] = audioTracks
-	}
-	if streamMode != "" {
-		media.Extra["stream_mode"] = streamMode
-	}
+	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeUGC, targetQN, explicitQN)
 
 	// Populate rich `extra` metadata (multi-P episodes, UGC collection, IDs as strings, statistics).
-	if vd.Bvid != "" {
-		media.Extra["bvid"] = vd.Bvid
+	bvid := vd.Bvid
+	if bvid == "" && vd.Aid > 0 {
+		bvid = AIDToBVID(vd.Aid)
+	}
+	if bvid != "" {
+		media.Extra["bvid"] = bvid
 	}
 	if vd.Aid > 0 {
 		media.Extra["aid"] = strconv.FormatInt(vd.Aid, 10)
@@ -1057,12 +1163,8 @@ func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, 
 		}
 		media.Extra["pages"] = epList
 	}
-
-	if len(pd.AcceptQuality) > 0 {
-		media.Extra["accept_quality"] = pd.AcceptQuality
-	}
-	if len(pd.AcceptDescription) > 0 {
-		media.Extra["accept_description"] = pd.AcceptDescription
+	if eps := buildUGCEpisodes(vd); len(eps) > 0 {
+		media.Extra["episodes"] = eps
 	}
 
 	if vd.UgcSeason != nil && vd.UgcSeason.ID > 0 {
@@ -1084,79 +1186,304 @@ func buildBilibiliMedia(vd *biliViewData, selectedPage biliPage, pageIndex int, 
 	return media, true
 }
 
-func extractPlayStreams(pd *biliPlayData, page biliPage, targetQN int, explicitQN bool, preferredCodec string) (primaryURL, quality string, size int64, durationSec float64, backups []contract.VideoBackupItem, audioTracks []DashAudioMeta, streamMode string) {
+func buildBangumiMedia(sr *pgcSeasonResult, ep pgcEpisode, pageIndex, totalEpisodes int, unifiedEps []UnifiedEpisode, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string) (*contract.MediaData, bool) {
+	dim := biliDimension{Width: ep.Dimension.Width, Height: ep.Dimension.Height}
+	primaryURL, qualityLabel, size, durationSec, backups, dashVideos, audioTracks, streamMode := extractPlayStreams(pd, dim, targetQN, explicitQN, preferredCodec)
+	if primaryURL == "" {
+		return nil, false
+	}
+
+	media := contract.NewMediaData()
+	media.Type = contract.MediaTypeVideo
+	seriesTitle := firstNonEmpty(strings.TrimSpace(sr.SeasonTitle), strings.TrimSpace(sr.Title))
+	media.Title = firstNonEmpty(formatBangumiEpisodeTitle(ep), seriesTitle)
+	media.Desc = strings.TrimSpace(sr.Evaluate)
+	if sr.UpInfo != nil {
+		media.Author = contract.Author{
+			Name:   strings.TrimSpace(sr.UpInfo.Uname),
+			ID:     int64ToNonZeroString(sr.UpInfo.Mid),
+			Avatar: toHTTPS(sr.UpInfo.Avatar),
+		}
+	}
+	media.Cover = toHTTPS(firstNonEmpty(ep.Cover, sr.Cover))
+	media.URL = primaryURL
+	media.Quality = qualityLabel
+	media.Size = size
+	if durationSec > 0 {
+		media.Duration = contract.DurationSeconds(durationSec)
+	} else if ep.Duration > 0 {
+		epSec := float64(ep.Duration)
+		if epSec >= 10000 {
+			epSec = epSec / 1000.0
+		}
+		media.Duration = contract.DurationSeconds(epSec)
+	}
+	media.CreateTime = ep.PubTime
+
+	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeBangumi, targetQN, explicitQN)
+	if sr.SeasonID > 0 {
+		media.Extra["season_id"] = strconv.FormatInt(sr.SeasonID, 10)
+	}
+	if ep.ID > 0 {
+		media.Extra["ep_id"] = strconv.FormatInt(ep.ID, 10)
+	}
+	if ep.Bvid != "" {
+		media.Extra["bvid"] = ep.Bvid
+	} else if ep.Aid > 0 {
+		media.Extra["bvid"] = AIDToBVID(ep.Aid)
+	}
+	if ep.Aid > 0 {
+		media.Extra["aid"] = strconv.FormatInt(ep.Aid, 10)
+	}
+	if ep.Cid > 0 {
+		media.Extra["cid"] = strconv.FormatInt(ep.Cid, 10)
+	}
+	media.Extra["page"] = pageIndex
+	media.Extra["total_pages"] = max(1, totalEpisodes)
+	if seriesTitle != "" {
+		media.Extra["series_title"] = seriesTitle
+	}
+	if len(unifiedEps) > 0 {
+		media.Extra["episodes"] = unifiedEps
+	}
+	if sr.Stat != nil {
+		st := &biliStat{
+			View:     sr.Stat.Views,
+			Like:     sr.Stat.Likes,
+			Reply:    sr.Stat.Reply,
+			Favorite: sr.Stat.Favorites,
+			Coin:     sr.Stat.Coins,
+			Danmaku:  sr.Stat.Danmakus,
+			Share:    sr.Stat.Share,
+		}
+		if stats, ok := buildBiliStats(st); ok {
+			media.Extra["statistics"] = stats
+		}
+	}
+	return media, true
+}
+
+func buildCheeseMedia(cs *cheeseSeasonResult, ep cheeseEpisode, pageIndex int, unifiedEps []UnifiedEpisode, pd *biliPlayData, targetQN int, explicitQN bool, preferredCodec string) (*contract.MediaData, bool) {
+	primaryURL, qualityLabel, size, durationSec, backups, dashVideos, audioTracks, streamMode := extractPlayStreams(pd, biliDimension{}, targetQN, explicitQN, preferredCodec)
+	if primaryURL == "" {
+		return nil, false
+	}
+
+	media := contract.NewMediaData()
+	media.Type = contract.MediaTypeVideo
+	media.Title = firstNonEmpty(strings.TrimSpace(ep.Title), strings.TrimSpace(cs.Title))
+	media.Desc = strings.TrimSpace(cs.Subtitle)
+	if cs.UpInfo != nil {
+		media.Author = contract.Author{
+			Name:   strings.TrimSpace(cs.UpInfo.Uname),
+			ID:     int64ToNonZeroString(cs.UpInfo.Mid),
+			Avatar: toHTTPS(cs.UpInfo.Avatar),
+		}
+	}
+	media.Cover = toHTTPS(firstNonEmpty(ep.Cover, cs.Cover))
+	media.URL = primaryURL
+	media.Quality = qualityLabel
+	media.Size = size
+	if durationSec > 0 {
+		media.Duration = contract.DurationSeconds(durationSec)
+	} else if ep.Duration > 0 {
+		media.Duration = contract.DurationSeconds(float64(ep.Duration))
+	}
+	media.CreateTime = ep.ReleaseDate
+
+	attachCommonPlayExtras(media, pd, backups, dashVideos, audioTracks, streamMode, ContentTypeCheese, targetQN, explicitQN)
+	if cs.SeasonID > 0 {
+		media.Extra["season_id"] = strconv.FormatInt(cs.SeasonID, 10)
+	}
+	if ep.ID > 0 {
+		media.Extra["ep_id"] = strconv.FormatInt(ep.ID, 10)
+	}
+	if ep.Aid > 0 {
+		media.Extra["aid"] = strconv.FormatInt(ep.Aid, 10)
+		media.Extra["bvid"] = AIDToBVID(ep.Aid)
+	}
+	if ep.Cid > 0 {
+		media.Extra["cid"] = strconv.FormatInt(ep.Cid, 10)
+	}
+	media.Extra["page"] = pageIndex
+	media.Extra["total_pages"] = max(1, len(cs.Episodes))
+	if strings.TrimSpace(cs.Title) != "" {
+		media.Extra["series_title"] = strings.TrimSpace(cs.Title)
+	}
+	if len(unifiedEps) > 0 {
+		media.Extra["episodes"] = unifiedEps
+	}
+	if cs.Stat != nil && cs.Stat.Play != nil && *cs.Stat.Play >= 0 {
+		media.Extra["statistics"] = contract.Statistics{PlayCount: contract.Int64(*cs.Stat.Play)}
+	}
+	return media, true
+}
+
+func attachCommonPlayExtras(
+	media *contract.MediaData,
+	pd *biliPlayData,
+	backups []contract.VideoBackupItem,
+	dashVideos []DashVideoMeta,
+	audioTracks []DashAudioMeta,
+	streamMode string,
+	contentType ContentType,
+	targetQN int,
+	explicitQN bool,
+) {
+	if len(backups) > 0 {
+		media.VideoBackup = backups
+	}
+	if len(dashVideos) > 0 {
+		media.Extra["dash_video"] = dashVideos
+	}
+	if len(audioTracks) > 0 {
+		media.Music = contract.Music{
+			Title:  media.Title,
+			Author: media.Author.Name,
+			Cover:  media.Cover,
+			URL:    audioTracks[0].URL,
+		}
+		media.Extra["dash_audio"] = audioTracks
+	}
+	if streamMode != "" {
+		media.Extra["stream_mode"] = streamMode
+	}
+	media.Extra["content_type"] = string(contentType)
+
+	if len(pd.AcceptQuality) > 0 {
+		media.Extra["accept_quality"] = pd.AcceptQuality
+	}
+	if len(pd.AcceptDescription) > 0 {
+		media.Extra["accept_description"] = pd.AcceptDescription
+	}
+	qualities, codecs, isVIP := buildQualityDiscovery(pd, targetQN, explicitQN)
+	if len(qualities) > 0 {
+		media.Extra["available_qualities"] = qualities
+	}
+	if len(codecs) > 0 {
+		media.Extra["available_codecs"] = codecs
+	}
+	media.Extra["is_vip_required"] = isVIP
+}
+
+func extractDashVideoStreams(dash *biliDash, targetQN int, explicitQN bool, preferredCodec string) []DashVideoMeta {
+	if dash == nil || len(dash.Video) == 0 {
+		return nil
+	}
+	videos := slices.Clone(dash.Video)
+	slices.SortStableFunc(videos, func(a, b biliDashStream) int {
+		if explicitQN && targetQN > 0 {
+			ra, rb := dashQualityRank(a.ID, targetQN), dashQualityRank(b.ID, targetQN)
+			if c := cmp.Compare(ra, rb); c != 0 {
+				return c
+			}
+		}
+		if c := cmp.Compare(b.ID, a.ID); c != 0 {
+			return c
+		}
+		ca, cb := dashCodecRank(normalizeDashCodecWithID(a.Codecs, a.CodecID), preferredCodec), dashCodecRank(normalizeDashCodecWithID(b.Codecs, b.CodecID), preferredCodec)
+		if c := cmp.Compare(ca, cb); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.Bandwidth, a.Bandwidth)
+	})
+
+	seen := make(map[string]bool, len(videos))
+	out := make([]DashVideoMeta, 0, len(videos))
+	for _, v := range videos {
+		rawURLs := make([]string, 0, 2+len(v.BackupURL)+len(v.Backup2))
+		if u := strings.TrimSpace(v.BaseURL); u != "" {
+			rawURLs = append(rawURLs, u)
+		}
+		if u2 := strings.TrimSpace(v.BaseURL2); u2 != "" {
+			rawURLs = append(rawURLs, u2)
+		}
+		rawURLs = append(rawURLs, v.BackupURL...)
+		rawURLs = append(rawURLs, v.Backup2...)
+
+		filtered := FilterStreamURLs(rawURLs)
+		if len(filtered) == 0 {
+			continue
+		}
+		primary := filtered[0]
+		if seen[primary] {
+			continue
+		}
+		seen[primary] = true
+
+		var bks []string
+		if len(filtered) > 1 {
+			bks = filtered[1:]
+		}
+		codec := normalizeDashCodecWithID(v.Codecs, v.CodecID)
+		out = append(out, DashVideoMeta{
+			ID:        v.ID,
+			Label:     qnToLabel(v.ID),
+			URL:       primary,
+			BackupURL: bks,
+			Bandwidth: v.Bandwidth,
+			Width:     v.Width,
+			Height:    v.Height,
+			FrameRate: firstNonEmpty(v.FrameRate, v.FrameRate2),
+			Codec:     codec,
+			CodecID:   codecToID(codec, v.CodecID),
+			Format:    "m4s",
+		})
+	}
+	return out
+}
+
+func extractPlayStreams(pd *biliPlayData, dim biliDimension, targetQN int, explicitQN bool, preferredCodec string) (primaryURL, quality string, size int64, durationSec float64, backups []contract.VideoBackupItem, dashVideos []DashVideoMeta, audioTracks []DashAudioMeta, streamMode string) {
 	if pd == nil {
-		return "", "", 0, 0, nil, nil, ""
+		return "", "", 0, 0, nil, nil, nil, ""
 	}
 	quality = qnToLabel(pd.Quality)
 	fmtName := normalizeBiliFormat(pd.Format)
 
 	// DASH separated video + audio streams (supports 1080P / 1080P+ / 1080P60 / 4K / HDR / 8K)
 	if pd.Dash != nil && len(pd.Dash.Video) > 0 {
-		videos := slices.Clone(pd.Dash.Video)
-		slices.SortStableFunc(videos, func(a, b biliDashStream) int {
-			if explicitQN && targetQN > 0 {
-				ra, rb := dashQualityRank(a.ID, targetQN), dashQualityRank(b.ID, targetQN)
-				if c := cmp.Compare(ra, rb); c != 0 {
-					return c
-				}
-			}
-			if c := cmp.Compare(b.ID, a.ID); c != 0 {
-				return c
-			}
-			ca, cb := dashCodecRank(normalizeDashCodec(a.Codecs), preferredCodec), dashCodecRank(normalizeDashCodec(b.Codecs), preferredCodec)
-			if c := cmp.Compare(ca, cb); c != 0 {
-				return c
-			}
-			return cmp.Compare(b.Bandwidth, a.Bandwidth)
-		})
-
-		seen := make(map[string]bool)
-		for _, v := range videos {
-			u := toHTTPS(firstNonEmpty(v.BaseURL, v.BaseURL2))
-			if u == "" {
-				continue
-			}
-			qLabel := qnToLabel(v.ID)
-			codec := normalizeDashCodec(v.Codecs)
+		dashVideos = extractDashVideoStreams(pd.Dash, targetQN, explicitQN, preferredCodec)
+		for _, dv := range dashVideos {
 			if primaryURL == "" {
-				primaryURL = u
-				if qLabel != "" {
-					quality = qLabel
+				primaryURL = dv.URL
+				if dv.Label != "" {
+					quality = dv.Label
 				}
 				if pd.Dash.Duration > 0 {
 					durationSec = float64(pd.Dash.Duration)
 				}
 			}
-			if !seen[u] {
-				seen[u] = true
-				item := contract.VideoBackupItem{
-					Label:   qLabel,
-					Quality: qLabel,
-					URL:     u,
-					BitRate: v.Bandwidth,
-					Width:   v.Width,
-					Height:  v.Height,
-					Format:  "m4s",
-					Codec:   codec,
-				}
-				item.Normalize()
-				backups = append(backups, item)
+			item := contract.VideoBackupItem{
+				Label:   dv.Label,
+				Quality: dv.Label,
+				URL:     dv.URL,
+				BitRate: dv.Bandwidth,
+				Width:   dv.Width,
+				Height:  dv.Height,
+				Format:  "m4s",
+				Codec:   dv.Codec,
 			}
+			item.Normalize()
+			backups = append(backups, item)
 		}
 		if len(backups) <= 1 {
 			backups = nil
 		}
 		audioTracks = extractDashAudioTracks(pd.Dash)
 		if primaryURL != "" {
-			return primaryURL, quality, size, durationSec, backups, audioTracks, "dash"
+			return primaryURL, quality, size, durationSec, backups, dashVideos, audioTracks, "dash"
 		}
 	}
 
 	// Progressive MP4 / FLV (`durl`)
 	if len(pd.Durl) > 0 && strings.TrimSpace(pd.Durl[0].URL) != "" {
 		d0 := pd.Durl[0]
-		primaryURL = toHTTPS(d0.URL)
+		rawURLs := append([]string{d0.URL}, d0.BackupURL...)
+		filtered := FilterStreamURLs(rawURLs)
+		if len(filtered) == 0 {
+			return "", quality, 0, 0, nil, nil, nil, ""
+		}
+		primaryURL = filtered[0]
 		size = d0.Size
 		if d0.Length > 0 {
 			durationSec = float64(d0.Length) / 1000.0
@@ -1164,19 +1491,13 @@ func extractPlayStreams(pd *biliPlayData, page biliPage, targetQN int, explicitQ
 			durationSec = float64(pd.Timelength) / 1000.0
 		}
 
-		seen := map[string]bool{primaryURL: true}
-		for _, bu := range d0.BackupURL {
-			buHTTPS := toHTTPS(bu)
-			if buHTTPS == "" || seen[buHTTPS] {
-				continue
-			}
-			seen[buHTTPS] = true
+		for _, buHTTPS := range filtered[1:] {
 			item := contract.VideoBackupItem{
 				Label:   quality,
 				Quality: quality,
 				URL:     buHTTPS,
-				Width:   page.Dimension.Width,
-				Height:  page.Dimension.Height,
+				Width:   dim.Width,
+				Height:  dim.Height,
 				Format:  fmtName,
 				Codec:   "h264",
 				Size:    d0.Size,
@@ -1184,10 +1505,10 @@ func extractPlayStreams(pd *biliPlayData, page biliPage, targetQN int, explicitQ
 			item.Normalize()
 			backups = append(backups, item)
 		}
-		return primaryURL, quality, size, durationSec, backups, nil, "progressive"
+		return primaryURL, quality, size, durationSec, backups, nil, nil, "progressive"
 	}
 
-	return primaryURL, quality, size, durationSec, backups, nil, ""
+	return primaryURL, quality, size, durationSec, backups, nil, nil, ""
 }
 
 func dashQualityRank(id, targetQN int) int {
@@ -1236,11 +1557,12 @@ func extractDashAudioTracks(dash *biliDash) []DashAudioMeta {
 
 	// Prefer browser-compatible AAC (`mp4a.*`) over FLAC/Dolby as primary track, highest bitrate first.
 	audioCompatRank := func(s biliDashStream) int {
+		id := normalizeDashAudioID(s.ID)
 		c := strings.ToLower(strings.TrimSpace(s.Codecs))
-		if strings.Contains(c, "mp4a") || s.ID == 30280 || s.ID == 30232 || s.ID == 30216 {
+		if strings.Contains(c, "mp4a") || id == 30280 || id == 30232 || id == 30216 {
 			return 0
 		}
-		if strings.Contains(c, "flac") || s.ID == 30251 {
+		if strings.Contains(c, "flac") || id == 30251 {
 			return 1
 		}
 		return 2
@@ -1249,7 +1571,7 @@ func extractDashAudioTracks(dash *biliDash) []DashAudioMeta {
 		if c := cmp.Compare(audioCompatRank(a), audioCompatRank(b)); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(b.ID, a.ID); c != 0 {
+		if c := cmp.Compare(normalizeDashAudioID(b.ID), normalizeDashAudioID(a.ID)); c != 0 {
 			return c
 		}
 		return cmp.Compare(b.Bandwidth, a.Bandwidth)
@@ -1258,32 +1580,47 @@ func extractDashAudioTracks(dash *biliDash) []DashAudioMeta {
 	seen := make(map[string]bool, len(raw))
 	out := make([]DashAudioMeta, 0, len(raw))
 	for _, a := range raw {
-		u := toHTTPS(firstNonEmpty(a.BaseURL, a.BaseURL2))
-		if u == "" || seen[u] {
+		rawURLs := make([]string, 0, 2+len(a.BackupURL)+len(a.Backup2))
+		if u := strings.TrimSpace(a.BaseURL); u != "" {
+			rawURLs = append(rawURLs, u)
+		}
+		if u2 := strings.TrimSpace(a.BaseURL2); u2 != "" {
+			rawURLs = append(rawURLs, u2)
+		}
+		rawURLs = append(rawURLs, a.BackupURL...)
+		rawURLs = append(rawURLs, a.Backup2...)
+
+		filtered := FilterStreamURLs(rawURLs)
+		if len(filtered) == 0 {
+			continue
+		}
+		u := filtered[0]
+		if seen[u] {
 			continue
 		}
 		seen[u] = true
+
 		var bks []string
-		for _, bu := range append(slices.Clone(a.BackupURL), a.Backup2...) {
-			if bh := toHTTPS(bu); bh != "" && bh != u && !slices.Contains(bks, bh) {
-				bks = append(bks, bh)
-			}
+		if len(filtered) > 1 {
+			bks = filtered[1:]
 		}
+		normID := normalizeDashAudioID(a.ID)
+		codec := normalizeDashAudioCodec(a.Codecs)
 		out = append(out, DashAudioMeta{
-			ID:        a.ID,
-			Label:     dashAudioIDToLabel(a.ID),
+			ID:        normID,
+			Label:     dashAudioIDToLabel(normID),
 			URL:       u,
 			BackupURL: bks,
 			Bandwidth: a.Bandwidth,
-			Codec:     normalizeDashAudioCodec(a.Codecs),
-			Format:    "m4s",
+			Codec:     codec,
+			Format:    audioFormatForID(normID, codec),
 		})
 	}
 	return out
 }
 
 func dashAudioIDToLabel(id int) string {
-	switch id {
+	switch normalizeDashAudioID(id) {
 	case 30280:
 		return "192K AAC"
 	case 30232:
@@ -1390,12 +1727,16 @@ func qnToLabel(qn int) string {
 		return "Dolby"
 	case 125:
 		return "HDR"
+	case 122:
+		return "4K SDR"
 	case 120:
 		return "4K"
 	case 116:
 		return "1080p60"
 	case 112:
 		return "1080p+"
+	case 100:
+		return "AI"
 	case 80:
 		return "1080p"
 	case 74:
@@ -1434,7 +1775,7 @@ func normalizeBiliFormat(raw string) string {
 func normalizeDashCodec(codecs string) string {
 	lower := strings.ToLower(strings.TrimSpace(codecs))
 	switch {
-	case strings.Contains(lower, "hev") || strings.Contains(lower, "hvc") || strings.Contains(lower, "265"):
+	case strings.Contains(lower, "hev") || strings.Contains(lower, "hvc") || strings.Contains(lower, "dvh") || strings.Contains(lower, "265"):
 		return "h265"
 	case strings.Contains(lower, "av01") || strings.Contains(lower, "av1"):
 		return "av1"

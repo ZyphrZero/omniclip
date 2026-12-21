@@ -10,13 +10,13 @@
 
 1. **零依赖单二进制部署**：采用纯 Go 1.27 标准库将 13 个平台解析与防盗链流式代理统一收敛为单个原生可执行文件，无需 PHP-FPM、Nginx Rewrite、Composer 或 Python C 扩展。
 2. **进程内聚合路由与单一域名规则源**：`internal/shareurl` 统一维护 13 平台精确主机白名单（无裸关键词子串匹配、拒绝媒体 CDN 误路由）与凭据主域边界；`internal/registry` 直接在内存完成分享口令 URL 提取、聚合精确识别及单平台入口前置校验（未知域或跨平台域零出站请求直接返回 `400`），彻底消除跨进程自回环 HTTP 请求开销与 `Host` 头 SSRF 风险。
-3. **纯现代 RESTful API 与 OpenAPI 3.0.3 规范**：统一暴露 14 个现代 Go 接口（`/`、`/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 及 `/api/v1/*` 解析/批量/代理/Web 扫码认证路由），内置 `docs/openapi.yaml` 嵌入下发，可直接对接下游 API 网关与 Swagger UI / Apifox / Postman。
+3. **纯现代 RESTful API 与 OpenAPI 3.0.3 规范**：统一暴露 20 个现代 Go 接口（`/`、`/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 及 `/api/v1/*` 解析/批量/代理/Web 扫码认证/B 站高速下载路由），内置 `docs/openapi.yaml` 嵌入下发，可直接对接下游 API 网关与 Swagger UI / Apifox / Postman。
 4. **纵深安全防护与凭据隔离**：
    - 上游请求全面启用 **TLS 1.2+ 严格证书校验**、**32 KiB 响应头上限** 与 `io.LimitReader` 响应体上限（防 OOM 与 Gzip 解压炸弹）；带 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`，禁用隐式 `HTTP_PROXY` 环境变量以防绕过 SSRF Guard；
    - `internal/ssrf` 校验 URL 长度（`<= 8192`）、空白/控制字符/反斜杠、默认 `http:80`/`https:443` scheme-port 一致性及 `net/netip` IPv4/IPv6/IPv4-mapped IPv6 公网单播地址（拦截回环、私网、链路本地、CGNAT、阿里云/AWS 云元数据及八进制/十六进制/十进制混淆地址），并在 `DialContext` 层**逐跳锁定已验证公网 IP** 彻底防御 DNS Rebinding 与 302 跳转 SSRF；
    - `internal/shareurl.Resolve` 统一受控展开已登记短链（3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包二次校验、仅认 `301/302/303/307/308` 且拒绝多 `Location` 头、短链阶段零业务 Cookie 发送）；非短链无合法作品路径零网络请求拒绝；业务 Cookie 仅在命中 `shareurl.AllowsCredentials` 的 HTTPS 平台主域时发送（绝不发往 `v.kuaishou.com`、`v.m.chenzhongtech.com`、`xhslink.*`、`xhs.com` 等非主域）；
    - 内置可选常量时间 `X-API-Key` 鉴权、按 IP 令牌桶限流（自动清理过期桶防内存泄漏）、CORS `OPTIONS -> 204` 预检、Panic 自动恢复与 `log/slog` 结构化日志。
-5. **零缓冲 403 流式防盗链代理**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、`type=auto` 多平台自动匹配 `Referer`、跨 302 跳保持 `Referer`、`Range` / `206 Partial Content` 拖动播放、`HEAD` 探测与 `dl=1` 下载触发。
+5. **零缓冲 403 流式防盗链代理与 B 站服务端高速下载引擎**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、可选 DASH `audio_url`/`audioproxyurl` 纯 Go fMP4 无损混流、`filename` RFC 5987 安全下载命名、`type=auto` 多平台自动匹配 `Referer`、`Range`/`206` 拖动播放与 `HEAD` 探测；`internal/platforms/bilibili` 内置多线程 Range 分片断点续传下载队列（双模式：`ffmpeg` 全功能封装 / 零外部依赖纯 Go fMP4 无损降级）与附属资源（封面/字幕/弹幕/章节/NFO-JSON 元数据）提取。
 
 ### 项目包结构
 
@@ -40,7 +40,7 @@ omniclip/
 │       ├── jimeng/            #   即梦 AI（无水印视频 + 图集）
 │       ├── kuaishou/          #   快手（视频 + 图集）
 │       ├── xiaohongshu/       #   小红书（视频 + 原图图集 + Live Photo 实况 + Web 扫码登录 + 评论图片/实况提取）
-│       ├── bilibili/          #   哔哩哔哩（免登录开箱即用 + 可选 Cookie 高码率 + 分 P/合集元数据）
+│       ├── bilibili/          #   哔哩哔哩（UGC/番剧/课堂/空间/收藏夹/合集 + WBI/bili_ticket + 扫码登录 + 多线程断点续传高速下载引擎）
 │       ├── weibo/             #   微博（多画质组件接口 + 自动访客 Visitor 降级 + 图文/实况）
 │       ├── toutiao/           #   今日头条（多画质视频 + 微头条图集）
 │       ├── pipixia/           #   皮皮虾（无水印原视频 + 图集）
@@ -143,11 +143,27 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 | `XHS_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 小红书无头浏览器代理模式：`""`/`direct`、`system` 或显式代理 URL |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩 Web 扫码登录会话（`web_session.json`）本地持久化目录（原生官方接口，无需配置浏览器） |
 
+### 4. B 站服务端高速下载引擎配置（双模式：FFmpeg + 纯 Go fMP4 降级）
+
+> **双模式无损封装**：服务端检测到 `ffmpeg` 时支持 MP4/MKV 混流、MP3 转码、内嵌封面与章节元数据；未安装 `ffmpeg` 时自动降级为内置零外部依赖的**纯 Go fMP4 无损混流引擎**（支持 H.264/H.265/AV1 + AAC 输出标准 MP4；对 MKV / FLAC / Dolby / 内嵌封面等自动降级并附带任务警告）。服务端优雅停机时会自动冲刷分片续传偏移量并落盘 `.state/tasks.json`，重启后可无损续传。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端 B 站下载产物、附属资源与 `.state/` 隔离目录（严格防路径穿越与符号链接逃逸，已加入 `.gitignore`） |
+| `BILIBILI_DOWNLOAD_CONCURRENCY` | `2`（范围 `1..8`） | 同时活跃下载任务并发上限 |
+| `BILIBILI_DOWNLOAD_THREADS` | `4`（范围 `1..10`） | 单文件默认多线程 Range 分片并发数 |
+| `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（范围 `1..32`） | Range 分片块大小（MiB） |
+| `BILIBILI_DOWNLOAD_MERGE_CONCURRENCY` | `1`（范围 `1..4`） | 同时执行的 FFmpeg / fMP4 混流任务上限 |
+| `BILIBILI_DOWNLOAD_SPEED_LIMIT_KB` | `0`（不限速） | 默认单任务下载限速（KB/s，`0` 为不限速） |
+| `BILIBILI_DOWNLOAD_FILENAME_TEMPLATE` | 空（默认 `{title}<_P{page}_{part}>_{bvid}_{quality}`） | 默认 Bili23 风格输出文件名模板（支持 `<...>` 条件片段） |
+| `BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK` | `true` | 是否开启第二层官方 UPOS CDN 镜像回退（自动剔除 PCDN/MCDN 并具备节点熔断） |
+| `FFMPEG_PATH` | 空（自动从 `PATH` 探测） | 可选显式指定本机 `ffmpeg` 可执行文件路径 |
+
 ---
 
 ## 四、现代 REST API 路由完整清单
 
-### 1. 系统、解析、认证与代理路由（共 14 个端点）
+### 1. 系统、解析、认证、代理与下载路由（共 20 个端点）
 
 | 功能说明 | REST 路由 | 支持方法 |
 | --- | --- | --- |
@@ -163,6 +179,12 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o di
 | **轮询扫码状态并持久化会话** | `/api/v1/auth/{platform}/qrcode/status` | `GET`, `POST`, `OPTIONS` |
 | **查看当前脱敏登录会话摘要** | `/api/v1/auth/{platform}/session` | `GET`, `HEAD`, `OPTIONS` |
 | **退出并清除本地持久化会话** | `/api/v1/auth/{platform}/logout` | `POST`, `DELETE`, `OPTIONS` |
+| **查询 B 站高速下载引擎能力与默认配置** | `/api/v1/bilibili/downloads/config` | `GET`, `OPTIONS` |
+| **查询任务队列 / 提交单个或批量 B 站下载任务** | `/api/v1/bilibili/downloads` | `GET`, `POST`, `OPTIONS` |
+| **查询单个下载任务详情 / 删除任务与文件** | `/api/v1/bilibili/downloads/{id}` | `GET`, `DELETE`, `OPTIONS` |
+| **暂停任务（保留分片续传断点）** | `/api/v1/bilibili/downloads/{id}/pause` | `POST`, `OPTIONS` |
+| **恢复暂停或重试失败任务** | `/api/v1/bilibili/downloads/{id}/resume` | `POST`, `OPTIONS` |
+| **下载成品或附属资源（支持 Range/206、HEAD、RFC 5987）** | `/api/v1/bilibili/downloads/{id}/file` | `GET`, `HEAD`, `OPTIONS` |
 | **403 防盗链流式媒体代理** | `/api/v1/proxy` | `GET`, `HEAD`, `POST`, `OPTIONS` |
 
 ### 2. 13 大平台单平台路由与别名清单
@@ -211,9 +233,9 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 
 ### 2. 平台专属可选参数示例
 
-- **哔哩哔哩指定分 P（`p` 或 `page`）**：
+- **哔哩哔哩多内容类型解析（UGC 视频/多 P、`?p=N`、番剧 `ep`/`ss`/`md`、课堂 `cheese`、UP 空间、收藏夹 `ml`、合集/系列）与画质/编码/流模式控制（`quality`/`qn`、`codec=h264|h265|av1`、`format=auto|dash|mp4`）**：
   ```bash
-  curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2"
+  curl "http://127.0.0.1:8080/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1xx411c7mD&p=2&codec=h264&format=dash"
   ```
 - **网易云音乐指定音质（`level` 或 `quality`：`standard` / `exhigh` / `lossless` / `hires` / `sky` / `jyeffect` / `jymaster`）**：
   ```bash
@@ -247,7 +269,8 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 - `proxyurl`：Base64 编码直链（兼容 URL 标准 Base64 及 `+` 转空格，亦兼容明文直链）；
 - `type`：`auto`（默认，按目标 CDN 域名自动匹配平台 `Referer`）或显式指定 `douyin` / `weibo` / `bilibili`（`bili`） / `xiaohongshu`（`xhs`） / `rednote` / `kuaishou`（`ks`） / `toutiao` / `pipixia` / `zuiyou` / `netease`（`wyy`） / `doubao` / `jimeng`；
 - `mediatype`：可选媒体类型提示（`image` / `video` / `audio`），用于向下游设置精准 `Accept` 请求头并在上游缺少 `Content-Type` 或 `HEAD` 探测时辅助判断媒体类别；
-- `dl`（或 `download`）：传 `1` / `true` 时添加 `Content-Disposition: attachment` 触发浏览器下载；默认不传或 `0` / `false` 时支持浏览器内联播放与 `Range` 进度条拖动。
+- `dl`（或 `download`）：传 `1` / `true` 时添加 `Content-Disposition: attachment` 触发浏览器下载；可配合可选 `filename` 参数指定经安全净化后的下载文件名（输出 ASCII 回退与 RFC 5987 `filename*=UTF-8''...`）；
+- `audio_url`（或 Base64 `audioproxyurl`）：可选 DASH 配套音频流直链，提供时自动以纯 Go 标准库无损流式混流为完整双轨有声 `video/mp4`。
 
 ```bash
 # 1. 自动识别平台 Referer 并支持 Range 分段流式播放
@@ -325,7 +348,41 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
 - **`data.extra.comments`（`[]CommentItem`）**：结构化评论树，含 `comment_id`、`user_id`、`user_name`、`avatar`（`https://`）、`content`、`like_count`、`create_time`、`publish_time`（东八区）、`ip_location`、`reply_to_id`（二级回复所回复目标评论 ID）、`media_ids`（关联 `media_items[i].id`）及二级回复 `sub_comments`。
 - **`data.extra.comment_status`（`CommentStatus`）**：汇总提取状态 `{requested, loaded, has_more, picture_count, live_photo_count, comment_count, source, error_reason?}`（`source` 为 `"web_comment_api"`、`"comments_data"`，或无浏览器环境自动降级的 `"iesdouyin_v2_fallback"`；正常完成时省略 `error_reason`，仅在失败或风控截断时输出具体原因，如 `"login_required"`、`"captcha_required"`、`"timeout"`、`"browser_error"`、`"invalid_response"`）。
 
-### 6. 标准响应结构（3.0 规范）
+### 6. B 站服务端多线程高速下载队列（`/api/v1/bilibili/downloads/*`）
+
+支持 UGC 视频/多 P、番剧（`ep`/`ss`/`md`）、课堂（`cheese`）、UP 空间、收藏夹（`ml`）与合集/系列；内置 Range 多线程分片、3 级容错重试与 CDN 镜像回退、ETag/MD5 校验、断点续传、可选附属资源（封面、SRT/ASS/JSON 字幕、XML/ASS 弹幕、章节、NFO/JSON 元数据）以及 Web 工作台「B 站高速下载」标签页（`/ui?tab=downloads`）。未配置 `API_KEY` 时写操作受跨站 `Origin` / `Sec-Fetch-Site` 保护，且 Cookie 仅存内存绝不落盘或回显。
+
+```bash
+# 1. 查询引擎能力（FFmpeg vs 纯 Go fMP4 模式）与默认配置
+curl "http://127.0.0.1:8080/api/v1/bilibili/downloads/config"
+
+# 2. 提交下载任务（支持单条 url 或批量 urls，最多 50 条）
+curl -X POST "http://127.0.0.1:8080/api/v1/bilibili/downloads" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+    "quality": "1080p",
+    "codec": "h264",
+    "mode": "video_audio",
+    "container": "mp4",
+    "threads": 4,
+    "extras": {"cover": true, "subtitles": true, "subtitle_format": "srt", "metadata": true, "metadata_format": "nfo"}
+  }'
+
+# 3. 查询任务队列（支持 ?status=all|active|queued|paused|completed|failed）
+curl "http://127.0.0.1:8080/api/v1/bilibili/downloads?status=active"
+
+# 4. 暂停、恢复（可空 body 或附带新 Cookie）与删除（?delete_files=true|false，默认 true）
+curl -X POST "http://127.0.0.1:8080/api/v1/bilibili/downloads/<TASK_ID>/pause"
+curl -X POST "http://127.0.0.1:8080/api/v1/bilibili/downloads/<TASK_ID>/resume"
+curl -X DELETE "http://127.0.0.1:8080/api/v1/bilibili/downloads/<TASK_ID>?delete_files=true"
+
+# 5. 下载成品或附属资源（支持 Range/206、HEAD、?inline=1、?asset=<name> 及 ?key=<API_KEY>）
+curl -OJ "http://127.0.0.1:8080/api/v1/bilibili/downloads/<TASK_ID>/file"
+curl -OJ "http://127.0.0.1:8080/api/v1/bilibili/downloads/<TASK_ID>/file?asset=<ASSET_NAME>"
+```
+
+### 7. 标准响应结构（3.0 规范）
 
 - **业务成功**：HTTP `200`，`{"code": 200, "msg": "解析成功", "data": { ...16 个标准基础字段 + 可选 video_backup... }}`
 - **业务失败**：HTTP `200`（代理非法请求返回 HTTP `400`），`data` **严格固定为空数组 `[]`**：

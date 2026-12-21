@@ -21,6 +21,7 @@ import (
 	"github.com/ZyphrZero/omniclip/docs"
 	"github.com/ZyphrZero/omniclip/internal/contract"
 	"github.com/ZyphrZero/omniclip/internal/httpx"
+	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
 	"github.com/ZyphrZero/omniclip/internal/proxy"
 	"github.com/ZyphrZero/omniclip/internal/registry"
 	"github.com/ZyphrZero/omniclip/internal/shareurl"
@@ -40,21 +41,26 @@ const (
 
 // Dependencies bundles components injected into Server.
 type Dependencies struct {
-	Config       Config
-	Registry     *registry.Registry
-	ProxyHandler *proxy.Handler
-	Logger       *slog.Logger
+	Config                  Config
+	Registry                *registry.Registry
+	ProxyHandler            *proxy.Handler
+	BilibiliDownloadManager *bilibili.DownloadManager
+	Logger                  *slog.Logger
 }
 
 // Server wraps the HTTP mux and middleware chain.
 type Server struct {
-	cfg             Config
-	reg             *registry.Registry
-	proxy           *proxy.Handler
-	logger          *slog.Logger
-	limiter         *RateLimiter
-	qrCreateLimiter *RateLimiter
-	handler         http.Handler
+	cfg                   Config
+	reg                   *registry.Registry
+	proxy                 *proxy.Handler
+	biliDownloadsMu       sync.RWMutex
+	biliDownloads         *bilibili.DownloadManager
+	closeOnce             sync.Once
+	logger                *slog.Logger
+	limiter               *RateLimiter
+	qrCreateLimiter       *RateLimiter
+	downloadCreateLimiter *RateLimiter
+	handler               http.Handler
 }
 
 // New constructs an HTTP Server mounting the modern Go REST endpoints.
@@ -99,21 +105,35 @@ func New(deps Dependencies) (*Server, error) {
 		proxyHandler = proxy.NewHandler(proxy.Config{
 			Guard:         guard,
 			StreamTimeout: cfg.ProxyTimeout,
+			Logger:        logger,
 		})
 	}
 
+	biliDownloads := deps.BilibiliDownloadManager
+	if biliDownloads == nil && strings.TrimSpace(cfg.BilibiliDownloadDir) != "" {
+		dm, err := NewBilibiliDownloadManager(reg, cfg, logger)
+		if err != nil {
+			return nil, err
+		}
+		biliDownloads = dm
+	}
+
 	var qrCreateLimiter *RateLimiter
+	var downloadCreateLimiter *RateLimiter
 	if cfg.RateLimitRPS > 0 {
 		qrCreateLimiter = NewRateLimiter(authQRCreateRateLimitRPS, authQRCreateRateLimitBurst)
+		downloadCreateLimiter = NewRateLimiter(downloadCreateRateLimitRPS, downloadCreateRateLimitBurst)
 	}
 
 	s := &Server{
-		cfg:             cfg,
-		reg:             reg,
-		proxy:           proxyHandler,
-		logger:          logger,
-		limiter:         NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
-		qrCreateLimiter: qrCreateLimiter,
+		cfg:                   cfg,
+		reg:                   reg,
+		proxy:                 proxyHandler,
+		biliDownloads:         biliDownloads,
+		logger:                logger,
+		limiter:               NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
+		qrCreateLimiter:       qrCreateLimiter,
+		downloadCreateLimiter: downloadCreateLimiter,
 	}
 	s.handler = s.withMiddlewares(s.buildMux())
 	return s, nil
@@ -124,12 +144,28 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// Close releases background resources held by registered platform parsers (such as active QR login browsers).
+// Close releases background resources held by the Bilibili download manager (flushing active chunk
+// offsets cleanly) and registered platform parsers (such as active QR login browsers).
 func (s *Server) Close() error {
-	if s == nil || s.reg == nil {
+	if s == nil {
 		return nil
 	}
-	return s.reg.Close()
+	var closeErr error
+	s.closeOnce.Do(func() {
+		var errs []error
+		if dm := s.BilibiliDownloadManager(); dm != nil {
+			if err := dm.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if s.reg != nil {
+			if err := s.reg.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		closeErr = errors.Join(errs...)
+	})
+	return closeErr
 }
 
 func (s *Server) buildMux() *http.ServeMux {
@@ -153,6 +189,14 @@ func (s *Server) buildMux() *http.ServeMux {
 	mux.HandleFunc("/api/v1/auth/{platform}/session", s.handleAuthSession)
 	mux.HandleFunc("/api/v1/auth/{platform}/logout", s.handleAuthLogout)
 
+	// Bilibili server-side multi-threaded download endpoints
+	mux.HandleFunc("/api/v1/bilibili/downloads/config", s.handleBilibiliDownloadConfig)
+	mux.HandleFunc("/api/v1/bilibili/downloads", s.handleBilibiliDownloads)
+	mux.HandleFunc("/api/v1/bilibili/downloads/{id}", s.handleBilibiliDownloadByID)
+	mux.HandleFunc("/api/v1/bilibili/downloads/{id}/pause", s.handleBilibiliDownloadPause)
+	mux.HandleFunc("/api/v1/bilibili/downloads/{id}/resume", s.handleBilibiliDownloadResume)
+	mux.HandleFunc("/api/v1/bilibili/downloads/{id}/file", s.handleBilibiliDownloadFile)
+
 	// Streaming anti-hotlink proxy endpoint
 	mux.Handle("/api/v1/proxy", s.proxy)
 
@@ -175,6 +219,12 @@ func (s *Server) buildMux() *http.ServeMux {
 					"/api/v1/auth/{platform}/qrcode/image",
 					"/api/v1/auth/{platform}/session",
 					"/api/v1/auth/{platform}/logout",
+					"/api/v1/bilibili/downloads/config",
+					"/api/v1/bilibili/downloads",
+					"/api/v1/bilibili/downloads/{id}",
+					"/api/v1/bilibili/downloads/{id}/pause",
+					"/api/v1/bilibili/downloads/{id}/resume",
+					"/api/v1/bilibili/downloads/{id}/file",
 					"/api/v1/proxy",
 					"/api/v1/platforms",
 					"/openapi.yaml",
@@ -387,14 +437,16 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			)
 		}()
 
-		// 2. CORS headers & Auth cross-site guard
-		if isAuthPath(r.URL.Path) && s.cfg.APIKey == "" {
-			// Without API_KEY, do not emit wildcard CORS on /api/v1/auth/* and reject cross-site
-			// browser requests (e.g. malicious webpage <img src=".../qrcode/create"> GET DoS or XHR reads).
-			setNoStoreHeaders(rec)
-			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-				writeJSON(rec, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站访问认证接口，请同源调用或配置 API_KEY"))
-				return
+		// 2. CORS headers & sensitive-route cross-site guard
+		if (isAuthPath(r.URL.Path) || isBilibiliDownloadPath(r.URL.Path)) && s.cfg.APIKey == "" {
+			// Without API_KEY, do not emit wildcard CORS on /api/v1/auth/* or /api/v1/bilibili/downloads/*,
+			// and reject cross-site browser requests on auth endpoints.
+			if isAuthPath(r.URL.Path) {
+				setNoStoreHeaders(rec)
+				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+					writeJSON(rec, http.StatusForbidden, contract.Fail(contract.CodeUnauthorized, "禁止跨站访问认证接口，请同源调用或配置 API_KEY"))
+					return
+				}
 			}
 			if r.Method == http.MethodOptions {
 				rec.WriteHeader(http.StatusNoContent)
@@ -404,6 +456,9 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			rec.Header().Set("Access-Control-Allow-Origin", "*")
 			rec.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
 			rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Platform-Cookie, X-Rednote-Cookie, X-Tt-Token-Supplement, Range, If-Range")
+			if isBilibiliDownloadPath(r.URL.Path) {
+				rec.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, Content-Disposition")
+			}
 			if r.Method == http.MethodOptions {
 				rec.WriteHeader(http.StatusNoContent)
 				return
@@ -1028,7 +1083,7 @@ func (s *Server) decodeBatchRequest(r *http.Request) (*batchParseRequest, error)
 	// Clean control/meta keys before forwarding shared params to sub-requests
 	forwarded := make(map[string]string)
 	for _, allowedKey := range []string{
-		"codec", "image_format", "include_comments", "comment_max_pages", "comment_all", "paginate_comments",
+		"codec", "format", "stream_mode", "image_format", "include_comments", "comment_max_pages", "comment_all", "paginate_comments",
 		"resolve_red_id", "probe_size", "rednote_cookie", "token_supplement", "level", "qn",
 	} {
 		if v := strings.TrimSpace(params[allowedKey]); v != "" {
@@ -1181,7 +1236,7 @@ var knownOuterParamKeys = map[string]bool{
 	"bvid": true, "aid": true, "sec_uid": true, "quality": true, "level": true, "qn": true,
 	"page": true, "p": true, "count": true, "cookie": true, "rednote_cookie": true, "x-rednote-cookie": true,
 	"token_supplement": true, "x-tt-token-supplement": true, "initial_state": true, "comments_data": true,
-	"codec": true, "image_format": true, "include_comments": true, "comment_max_pages": true,
+	"codec": true, "format": true, "stream_mode": true, "image_format": true, "include_comments": true, "comment_max_pages": true,
 	"comment_all": true, "paginate_comments": true, "resolve_red_id": true, "probe_size": true,
 	"mode": true, "key": true,
 }

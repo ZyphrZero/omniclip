@@ -1,0 +1,746 @@
+// Unified Video Parsing JSON Format 3.0 contracts, platform types, advanced options,
+// Bilibili high-speed download DTOs, and QR authentication session types.
+
+export type PlatformId =
+  | 'douyin'
+  | 'douyinhome'
+  | 'xiaohongshu'
+  | 'bilibili'
+  | 'kuaishou'
+  | 'weibo'
+  | 'doubao'
+  | 'jimeng'
+  | 'netease'
+  | 'toutiao'
+  | 'pipixia'
+  | 'pipigx'
+  | 'zuiyou'
+
+export type SingleRoutePlatform = 'auto' | Exclude<PlatformId, 'douyinhome'>
+
+export type QRAuthPlatform = 'douyin' | 'xiaohongshu' | 'bilibili'
+
+export type StudioTab = 'single' | 'batch' | 'downloads' | 'douyinhome' | 'auth'
+
+export type ThemeMode = 'dark' | 'light'
+
+export type ServerHealthStatus = 'connecting' | 'online' | 'auth_required' | 'offline'
+
+// ==================== Unified JSON Format 3.0 Envelope ====================
+
+export type StandardStatusCode = 200 | 400 | 401 | 404 | 429 | 500 | 504
+
+export interface ApiEnvelope<T = unknown> {
+  code: number
+  msg: string
+  data: T
+  pagination?: DouyinHomePagination
+  [key: string]: unknown
+}
+
+export interface ApiResult<T = unknown> {
+  ok: boolean
+  httpStatus: number
+  code: number
+  msg: string
+  data: T
+  raw: ApiEnvelope<T>
+  isServerApiKeyUnauthorized: boolean
+}
+
+// ==================== Unified JSON Format 3.0 MediaData ====================
+
+export type MediaType = 'video' | 'image' | 'live'
+
+export interface MediaAuthor {
+  name: string
+  id: string
+  avatar: string
+}
+
+export interface LivePhotoItem {
+  image: string
+  video: string
+}
+
+export interface VideoBackupItem {
+  id?: number
+  label: string
+  quality: string
+  url: string
+  bit_rate?: number
+  bandwidth?: number
+  width: number
+  height: number
+  frame_rate?: string
+  format: string
+  codec: string
+  quality_type?: number
+  gear_name?: string
+  size: number
+  size_label: string
+}
+
+export interface MediaMusic {
+  title?: string
+  author?: string
+  url?: string
+  cover?: string
+}
+
+export interface MediaStatistics {
+  play_count?: number | null
+  digg_count?: number | null
+  comment_count?: number | null
+  collect_count?: number | null
+  share_count?: number | null
+  interact_count?: number | null
+  interact_rate?: number | null
+  finish_rate?: number | null
+}
+
+export interface MediaCopywriting {
+  tags?: string[]
+  [key: string]: unknown
+}
+
+// ==================== Comments & Comment Media ====================
+
+export interface CommentMediaCandidate {
+  url: string
+  width?: number
+  height?: number
+  format?: string
+}
+
+export interface CommentMediaItem {
+  id: string
+  type?: string
+  original_url?: string
+  preview_url?: string
+  image_candidates?: CommentMediaCandidate[]
+  video_candidates?: CommentMediaCandidate[]
+}
+
+export interface CommentItem {
+  id?: string
+  user_name?: string
+  user_id?: string
+  avatar?: string
+  content?: string
+  publish_time?: string
+  create_time?: number
+  like_count?: number
+  ip_location?: string
+  media_ids?: string[]
+  sub_comments?: CommentItem[]
+}
+
+export interface CommentStatus {
+  source?: string
+  total?: number
+  fetched_pages?: number
+  has_more?: boolean
+  picture_count?: number
+  live_photo_count?: number
+  error_reason?: string
+}
+
+// ==================== Bilibili Extra & Episode Types ====================
+
+export type BilibiliContentType =
+  | 'ugc'
+  | 'bangumi'
+  | 'cheese'
+  | 'space'
+  | 'favlist'
+  | 'season'
+  | 'series'
+  | (string & {})
+
+export interface BilibiliDashVideoStream {
+  id?: number
+  qn?: number
+  label?: string
+  quality?: string
+  url: string
+  bandwidth?: number
+  bit_rate?: number
+  width?: number
+  height?: number
+  frame_rate?: string
+  codec?: string
+  format?: string
+  size?: number
+  size_label?: string
+}
+
+export interface BilibiliDashAudioStream {
+  id: number
+  label?: string
+  url: string
+  bandwidth?: number
+  codec?: string
+  format?: string
+}
+
+export interface BilibiliAvailableQuality {
+  qn: number
+  label: string
+  need_login?: boolean
+  need_vip?: boolean
+  unlocked?: boolean
+}
+
+export interface BilibiliPageItem {
+  index?: number
+  page: number
+  cid?: number | string
+  title?: string
+  part?: string
+  duration?: number
+  duration_format?: string
+}
+
+export interface BilibiliEpisodeItem {
+  index?: number
+  content_type?: BilibiliContentType
+  section?: string
+  title?: string
+  part?: string
+  bvid?: string
+  aid?: number | string
+  cid?: number | string
+  ep_id?: number | string
+  page?: number
+  duration?: number
+  duration_format?: string
+  cover?: string
+  url?: string
+  badge?: string
+  author?: string
+}
+
+export interface NormalizedBilibiliEpisode {
+  index: number
+  contentType: BilibiliContentType
+  section: string
+  title: string
+  part: string
+  bvid: string
+  aid: number | string
+  cid: number | string
+  epId: number | string
+  page: number
+  durationFormat: string
+  cover: string
+  url: string
+  badge: string
+  author: string
+}
+
+export interface BilibiliCollectionInfo {
+  type?: string
+  id?: number | string
+  mid?: number | string
+  title?: string
+  total?: number
+  page?: number
+  page_size?: number
+  has_more?: boolean
+  [key: string]: unknown
+}
+
+export interface BilibiliSeasonInfo {
+  title?: string
+  episodes?: BilibiliEpisodeItem[]
+  [key: string]: unknown
+}
+
+export interface MediaExtra {
+  // Common 3.0 extensions
+  statistics?: MediaStatistics
+  copywriting?: MediaCopywriting
+
+  // Comments & comment media (Douyin / Xiaohongshu)
+  comments?: CommentItem[]
+  comment_status?: CommentStatus
+  media_items?: CommentMediaItem[]
+
+  // NetEase Cloud Music extensions
+  album?: string
+  br?: number
+  encode_type?: string
+  level?: string
+  level_label?: string
+  lyric?: string
+  tlyric?: string
+  is_trial?: boolean
+
+  // Bilibili extensions
+  content_type?: BilibiliContentType
+  bvid?: string
+  aid?: number
+  cid?: number
+  ep_id?: number
+  season_id?: number
+  media_id?: number
+  page?: number
+  total_pages?: number
+  part?: string
+  stream_mode?: 'dash' | 'mp4' | string
+  is_vip_required?: boolean
+  webpage_url?: string
+  series_title?: string
+  dash_video?: BilibiliDashVideoStream[]
+  dash_audio?: BilibiliDashAudioStream[]
+  available_qualities?: BilibiliAvailableQuality[]
+  episodes?: BilibiliEpisodeItem[]
+  pages?: BilibiliPageItem[]
+  season?: BilibiliSeasonInfo
+  collection?: BilibiliCollectionInfo
+  has_more?: boolean
+  total_count?: number
+  current_page?: number
+  page_size?: number
+
+  [key: string]: unknown
+}
+
+export interface MediaData {
+  type: MediaType
+  title: string
+  desc: string
+  author: MediaAuthor
+  cover: string
+  url: string | null
+  quality: string
+  duration: number | null
+  size: number
+  size_label: string
+  create_time: number
+  publish_time: string
+  images: string[]
+  live_photo: LivePhotoItem[]
+  video_backup?: VideoBackupItem[]
+  music: MediaMusic
+  extra: MediaExtra
+}
+
+// ==================== Single Parse Advanced Options & Session History ====================
+
+export type VideoQualityOption =
+  | 'auto'
+  | '8k'
+  | 'dolby'
+  | 'hdr'
+  | '4k'
+  | '1080p60'
+  | '1080p+'
+  | '1080p'
+  | '720p'
+  | '480p'
+  | '360p'
+  | 'original'
+
+export type VideoCodecOption = '' | 'h264' | 'h265' | 'av1'
+
+export type BilibiliStreamFormatOption = 'auto' | 'dash' | 'mp4'
+
+export type XiaohongshuImageFormatOption = '' | 'png' | 'webp' | 'jpg'
+
+export type NeteaseLevelOption =
+  | ''
+  | 'standard'
+  | 'exhigh'
+  | 'lossless'
+  | 'hires'
+  | 'sky'
+  | 'jyeffect'
+  | 'jymaster'
+
+export type DoubaoModeOption = '' | 'video' | 'duihua'
+
+export interface AdvancedParseOptions {
+  quality: VideoQualityOption | string
+  codec: VideoCodecOption | string
+  format: BilibiliStreamFormatOption | string
+  p: string
+  image_format: XiaohongshuImageFormatOption | string
+  probe_size: boolean
+  include_comments: boolean
+  comment_max_pages: string
+  level: NeteaseLevelOption | string
+  mode: DoubaoModeOption | string
+  initial_state: string
+  comments_data: string
+}
+
+export interface SessionHistoryEntry {
+  id: string
+  title: string
+  media: MediaData
+  raw: ApiEnvelope<MediaData>
+  platform: PlatformId | 'auto'
+  input: string
+  timestamp: number
+}
+
+// ==================== Server Info, Batch & Douyin Home ====================
+
+export interface RootServiceInfo {
+  service: string
+  version: string
+  endpoints: string[]
+}
+
+export interface HealthzInfo {
+  status: string
+  platforms: number
+  timestamp: string
+}
+
+export interface RegisteredPlatformInfo {
+  name: PlatformId | string
+  label: string
+  aliases?: string[]
+  domains?: string[]
+  requires_cookie?: boolean
+  supported_types?: string[]
+}
+
+export interface PlatformsDiscoveryData {
+  count: number
+  platforms: RegisteredPlatformInfo[]
+}
+
+export interface BatchExtractItem {
+  index: number
+  raw: string
+  url: string
+  platform: PlatformId | string
+  is_short: boolean
+}
+
+export interface BatchExtractData {
+  count: number
+  items: BatchExtractItem[]
+}
+
+export interface BatchParseItemResult {
+  index: number
+  input_url: string
+  platform: PlatformId | string
+  code: number
+  msg: string
+  data: MediaData | unknown[]
+}
+
+export interface BatchParseData {
+  total: number
+  succeeded: number
+  failed: number
+  items: BatchParseItemResult[]
+}
+
+export interface DouyinHomePagination {
+  sec_uid?: string
+  max_cursor?: number | string
+  has_more?: boolean
+  count?: number
+}
+
+export interface DouyinHomeRequestParams {
+  url?: string
+  id?: string
+  sec_uid?: string
+  max_cursor?: string | number
+  count?: number
+}
+
+// ==================== Web QR Authentication Types ====================
+
+export interface AuthSessionUser {
+  user_id?: string
+  nickname?: string
+  avatar?: string
+}
+
+export interface AuthSessionInfo {
+  platform?: QRAuthPlatform | string
+  logged_in: boolean
+  browser_available?: boolean
+  persisted?: boolean
+  updated_at?: string
+  user?: AuthSessionUser | null
+  primary_scope?: string
+  scopes?: string[]
+  cookie_names?: string[]
+  site?: string
+}
+
+export interface QRCodeCreateData {
+  session_id: string
+  qr_id?: string
+  status?: string
+  qr_image?: string
+  image_url?: string
+  qr_url?: string
+  expires_in?: number
+  created_at?: string
+  site?: string
+  message?: string
+}
+
+export type QRCodePollStatus =
+  | 'waiting'
+  | 'scanned'
+  | 'confirmed'
+  | 'expired'
+  | 'verification_required'
+  | 'network_restricted'
+  | (string & {})
+
+export interface QRCodeStatusData {
+  session_id?: string
+  status: QRCodePollStatus
+  message?: string
+  expires_in?: number
+  logged_in?: boolean
+  session?: AuthSessionInfo
+}
+
+export interface AuthReturnContext {
+  returnTab?: StudioTab
+  onLoginSuccess?: () => void
+}
+
+export interface OpenAuthOptions extends AuthReturnContext {
+  autoStartQR?: boolean
+}
+
+// ==================== Bilibili High-Speed Download Types ====================
+
+export type BilibiliDownloadMode = 'video_audio' | 'video_only' | 'audio_only'
+
+export type BilibiliDownloadContainer = 'mp4' | 'mkv'
+
+export type BilibiliDownloadAudioFormat = 'original' | 'mp3'
+
+export type BilibiliSubtitleFormat = 'srt' | 'ass' | 'json'
+
+export type BilibiliDanmakuFormat = 'xml' | 'ass'
+
+export type BilibiliMetadataFormat = 'nfo' | 'json'
+
+export type BilibiliDownloadMuxer = 'ffmpeg' | 'fmp4' | 'direct' | (string & {})
+
+export type BilibiliDownloadStatus =
+  | 'queued'
+  | 'resolving'
+  | 'downloading'
+  | 'merging'
+  | 'assets'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+
+export type BilibiliDownloadStage =
+  | 'queued'
+  | 'resolving'
+  | 'video'
+  | 'audio'
+  | 'merging'
+  | 'assets'
+  | 'done'
+  | 'paused'
+  | 'failed'
+
+export type BilibiliDownloadFilter = 'all' | 'active' | 'paused' | 'completed' | 'failed'
+
+export interface BilibiliDownloadExtras {
+  cover: boolean
+  embed_cover: boolean
+  subtitles: boolean
+  subtitle_format: BilibiliSubtitleFormat
+  danmaku: boolean
+  danmaku_format: BilibiliDanmakuFormat
+  chapters: boolean
+  metadata: boolean
+  metadata_format: BilibiliMetadataFormat
+}
+
+export interface BilibiliDownloadPrefs {
+  mode: BilibiliDownloadMode
+  container: BilibiliDownloadContainer
+  audio_format: BilibiliDownloadAudioFormat
+  threads: number
+  speed_limit_kb: number
+  filename_template: string
+  cdn_mirror_fallback: boolean
+  quick_collapsed: boolean
+  extras: BilibiliDownloadExtras
+}
+
+export interface BilibiliDownloadConfig {
+  enabled: boolean
+  ffmpeg_available: boolean
+  ffmpeg_version: string
+  mux_mode: string
+  default_threads: number
+  max_threads: number
+  chunk_size_mb: number
+  max_concurrency: number
+  merge_concurrency: number
+  speed_limit_kb: number
+  default_filename_template: string
+  cdn_mirror_fallback: boolean
+}
+
+export interface CreateBilibiliDownloadPayload {
+  url?: string
+  urls?: string[]
+  quality?: string
+  qn?: number
+  codec?: string
+  audio_id?: number
+  mode?: BilibiliDownloadMode | string
+  container?: BilibiliDownloadContainer | string
+  audio_format?: BilibiliDownloadAudioFormat | string
+  filename_template?: string
+  threads?: number
+  speed_limit_kb?: number
+  cdn_mirror_fallback?: boolean
+  prefer_mirror?: boolean
+  extras?: Partial<BilibiliDownloadExtras>
+}
+
+export interface BilibiliDownloadAssetFile {
+  kind: string
+  name: string
+  size: number
+}
+
+export interface BilibiliDownloadSummary {
+  total: number
+  queued: number
+  active: number
+  paused: number
+  completed: number
+  failed: number
+}
+
+export interface BilibiliDownloadTask {
+  id: string
+  url: string
+  content_type: string
+  title: string
+  part: string
+  author: string
+  bvid: string
+  aid: number
+  cid: number
+  ep_id: number
+  page: number
+  total_pages: number
+  cover_url: string
+  status: BilibiliDownloadStatus
+  stage: BilibiliDownloadStage
+  mode: BilibiliDownloadMode | string
+  container: BilibiliDownloadContainer | string
+  audio_format: BilibiliDownloadAudioFormat | string
+  quality: string
+  qn: number
+  codec: string
+  audio_id: number
+  muxer: BilibiliDownloadMuxer
+  threads: number
+  speed_limit_kb: number
+  filename_template: string
+  total_bytes: number
+  downloaded_bytes: number
+  progress: number
+  speed_bytes_per_sec: number
+  eta_seconds: number
+  cdn_host: string
+  output_file: string
+  output_size: number
+  file_ready: boolean
+  assets: BilibiliDownloadAssetFile[]
+  warnings: string[]
+  error: string
+  created_at: string
+  updated_at: string
+  completed_at: string
+}
+
+export interface BilibiliDownloadListData {
+  summary: BilibiliDownloadSummary
+  tasks: BilibiliDownloadTask[]
+}
+
+export interface BilibiliDownloadCreateData {
+  task: BilibiliDownloadTask | null
+  tasks: BilibiliDownloadTask[]
+}
+
+export interface BilibiliDownloadDeleteData {
+  id: string
+  deleted: boolean
+  files_removed: boolean
+}
+
+export interface BilibiliEnqueuePrefill {
+  urls: string[]
+  quality?: string
+  codec?: string
+  qn?: number
+  audio_id?: number
+  autoSubmit?: boolean
+  timestamp: number
+}
+
+// ==================== Credentials, Modals & Lightbox ====================
+
+export interface SessionCredentials {
+  apiKey: string
+  platformCookie: string
+  rednoteCookie: string
+  tokenSupplement: string
+}
+
+export interface ProxyUrlOptions {
+  audioUrl?: string
+  platform?: PlatformId | 'auto' | string
+  mediaType?: 'video' | 'image' | 'audio' | string
+  download?: boolean
+  filename?: string
+}
+
+export interface WorkDetailModalOptions {
+  platform?: PlatformId | 'auto' | string
+  sourceUrl?: string
+  rawResponse?: unknown
+  returnTab?: StudioTab
+  onReparseWithParams?: (params: Record<string, string>) => void
+}
+
+export interface WorkDetailModalState extends WorkDetailModalOptions {
+  open: boolean
+  media: MediaData | null
+}
+
+export interface LightboxMediaItem {
+  image: string
+  video: string
+}
+
+export type LightboxInputItem = string | { image?: string | null; video?: string | null }
+
+export interface LightboxModalState {
+  open: boolean
+  items: LightboxMediaItem[]
+  index: number
+  platform: PlatformId | 'auto' | string
+  liveOn: boolean
+}

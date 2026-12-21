@@ -19,7 +19,7 @@ const htmlCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe
 var ErrAssetNotFound = fs.ErrNotExist
 
 // ReadAsset returns the raw bytes and deterministic Content-Type of an embedded static asset
-// relative to `static/` (for example `"index.html"`, `"css/styles.css"`, `"js/app.js"`).
+// relative to `static/` (for example `"index.html"`, `"favicon.svg"`, `"assets/index.js"`).
 func ReadAsset(relPath string) ([]byte, string, error) {
 	cleaned := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(relPath)), "/")
 	if cleaned == "" || cleaned == "." {
@@ -65,7 +65,7 @@ func ServeIndex(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ServeStaticAsset serves non-HTML static assets relative to `/ui/` (e.g. `css/styles.css`, `js/app.js`, `favicon.svg`).
+// ServeStaticAsset serves non-HTML static assets relative to `/ui/` (e.g. `assets/index.css`, `assets/index.js`, `favicon.svg`).
 // `index.html` is deliberately excluded here so `/ui` remains the single canonical HTML page entrypoint.
 func ServeStaticAsset(w http.ResponseWriter, r *http.Request, relPath string) bool {
 	trimmed := strings.TrimPrefix(strings.TrimSpace(relPath), "/")
@@ -105,12 +105,24 @@ func contentTypeForExt(ext string) string {
 		return "text/javascript; charset=utf-8"
 	case ".svg":
 		return "image/svg+xml"
-	case ".json":
+	case ".json", ".map":
 		return "application/json; charset=utf-8"
 	case ".png":
 		return "image/png"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
 	case ".ico":
 		return "image/x-icon"
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".ttf":
+		return "font/ttf"
+	case ".wasm":
+		return "application/wasm"
 	default:
 		return "application/octet-stream"
 	}

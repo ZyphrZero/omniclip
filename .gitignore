@@ -17,3 +17,9 @@
 
 # 服务端本地下载目录隔离（禁止入库）
 .downloads/
+
+# Web Studio 前端构建与依赖缓存隔离（保留 internal/webui/static/ 入库供 go:embed）
+web/node_modules/
+web/.vite/
+web/dist/
+web/.tmp-dist/

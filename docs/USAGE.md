@@ -17,6 +17,7 @@
    - `internal/shareurl.Resolve` 统一受控展开已登记短链（3～4 跳上限、独立 5 秒预算、环路检测、逐跳同平台与拆包二次校验、仅认 `301/302/303/307/308` 且拒绝多 `Location` 头、短链阶段零业务 Cookie 发送）；非短链无合法作品路径零网络请求拒绝；业务 Cookie 仅在命中 `shareurl.AllowsCredentials` 的 HTTPS 平台主域时发送（绝不发往 `v.kuaishou.com`、`v.m.chenzhongtech.com`、`xhslink.*`、`xhs.com` 等非主域）；
    - 内置可选常量时间 `X-API-Key` 鉴权、按 IP 令牌桶限流（自动清理过期桶防内存泄漏）、CORS `OPTIONS -> 204` 预检、Panic 自动恢复与 `log/slog` 结构化日志。
 5. **零缓冲 403 流式防盗链代理与 B 站服务端高速下载引擎**：`internal/proxy` 支持明文 `url` 与 Base64 `proxyurl`、可选 DASH `audio_url`/`audioproxyurl` 纯 Go fMP4 无损混流、`filename` RFC 5987 安全下载命名、`type=auto` 多平台自动匹配 `Referer`、`Range`/`206` 拖动播放与 `HEAD` 探测；`internal/platforms/bilibili` 内置多线程 Range 分片断点续传下载队列（双模式：`ffmpeg` 全功能封装 / 零外部依赖纯 Go fMP4 无损降级）与附属资源（封面/字幕/弹幕/章节/NFO-JSON 元数据）提取。
+6. **现代化内嵌 Web 工作台（`/ui`）**：`web/` 目录采用 React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui 构建前端工作台，编译产物直接输出至 `internal/webui/static/`（`base: '/ui/'`，严格遵循 `script-src 'self'` CSP，零内联脚本、零外部 CDN 依赖），由 `internal/webui` 通过 `//go:embed static` 内嵌至单二进制中，`go.mod` 始终保持零第三方 Go 依赖且无 `go.sum`。
 
 ### 项目包结构
 
@@ -32,7 +33,7 @@ omniclip/
 │   ├── registry/              # 统一 Parser / Matcher 接口、无裸词聚合分发与单平台前置域名校验闸门
 │   ├── proxy/                 # 零缓冲流式 403 防盗链代理（支持 Range/206、HEAD、auto Referer）
 │   ├── server/                # HTTP 中间件链、现代 /api/v1/* REST 路由与 OpenAPI 规范端点
-│   ├── webui/                 # 内嵌 Web 工作台（go:embed 静态资源，入口 /ui）
+│   ├── webui/                 # 内嵌 Web 工作台（//go:embed static，严格 CSP，唯一 HTML 入口 /ui）
 │   └── platforms/             # 13 大平台独立解析包（均配备离线 httptest 单元测试）
 │       ├── douyin/            #   抖音（免 Cookie 视频/图集/实况 + 原画 302 + 多码率备份 + Web 扫码登录 + 评论普通图/实况提取）
 │       ├── douyinhome/        #   抖音主页批量作品解析
@@ -47,6 +48,11 @@ omniclip/
 │       ├── pipigx/            #   皮皮搞笑（视频 + 图文）
 │       ├── zuiyou/            #   最右（视频 + 图文 + 语音元数据）
 │       └── netease/           #   网易云音乐（纯标准库 AES-ECB/MD5 eapi + 3 路并发详情/歌词/音质）
+├── web/                       # Web 工作台前端源码（React + TypeScript + Vite 8 + oxlint + shadcn/ui，构建输出至 internal/webui/static/）
+│   ├── public/                #   静态图标资源（favicon.svg）
+│   ├── src/                   #   React 组件、shadcn/ui 基础库、3.0 API SDK 与各业务模块
+│   ├── package.json           #   前端脚本（dev / lint / typecheck / build）
+│   └── vite.config.ts         #   Vite 8 配置（base: '/ui/'，outDir: '../internal/webui/static'）
 └── docs/
     ├── openapi.yaml
     ├── embed.go
@@ -85,6 +91,18 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o d
 # macOS Apple Silicon (arm64)
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/omniclip ./cmd/omniclip
 ```
+
+### 4. 构建与嵌入 Web 工作台前端（修改 `web/` 源码时）
+
+仓库 `internal/webui/static/` 已包含预构建静态产物，仅编译或运行 Go 服务端时无需安装 Node.js。当修改 `web/` 下的前端源码（React + TypeScript + Vite 8 + oxlint + shadcn/ui）后，执行以下命令完成静态检查、类型校验并将静态包直接输出至 `internal/webui/static/`：
+
+```bash
+cd web && npm install && npm run lint && npm run build
+```
+
+- `npm run lint` 运行 `oxlint` 校验前端代码；`npm run build` 依次执行 `tsc --noEmit` 与 `vite build`，将产物输出到 `internal/webui/static/`（清空旧静态资源并生成 `/ui/assets/*`、`index.html` 与 `favicon.svg`）。
+- 本地前端热更新联调可先启动 Go 后端（默认 `:8080`），再在 `web/` 下执行 `npm run dev`（默认 `http://127.0.0.1:5173/ui/`，自动代理 `/api` 与 `/healthz` 至 `http://127.0.0.1:8080`）。
+- 前端构建完成后，`internal/webui` 继续通过 `//go:embed static` 将静态资源内嵌到单二进制中，执行 `CGO_ENABLED=0 go build` 即可产出零第三方 Go 依赖（`go.mod` 不变、无 `go.sum`）的独立可执行文件。
 
 ---
 

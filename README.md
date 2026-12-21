@@ -84,7 +84,13 @@ go run ./cmd/omniclip
 
 启动后打开 <http://127.0.0.1:8080/ui> 即可使用 Web 工作台。
 
-编译为单个可执行文件（前端资源会通过 `go:embed` 自动打包进去）：
+`internal/webui/static/` 已内置预构建好的前端静态产物；若修改了 `web/` 下的前端源码，可重新检查并构建前端资源（自动编译输出至 `internal/webui/static/`）：
+
+```bash
+cd web && npm install && npm run lint && npm run build
+```
+
+编译为单个可执行文件（`internal/webui/static/` 通过 `//go:embed` 自动打包进二进制，`go.mod` 保持零第三方 Go 依赖且无 `go.sum`）：
 
 ```bash
 # Linux amd64
@@ -111,7 +117,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 ## Web 工作台
 
-内置工作台入口为 `/ui`，页面本身无需 API Key 即可打开，如果服务端启用了鉴权，可以在页面里输入密钥（仅保存在当前标签页）。
+内置工作台入口为 `/ui`，页面本身无需 API Key 即可打开，如果服务端启用了鉴权，可以在页面里输入密钥（仅保存在当前标签页）。前端源码位于 `web/`（React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui），构建产物输出至 `internal/webui/static/` 并通过 `//go:embed` 内嵌至单二进制中，严格遵循 `script-src 'self'` CSP（无内联脚本、无外部 CDN 依赖）。
 
 | 模块 | 功能 |
 | --- | --- |
@@ -257,9 +263,10 @@ omniclip/
 │   ├── platforms/         # 13 个平台解析实现（均有离线单元测试）
 │   ├── proxy/             # 防盗链流式代理
 │   ├── server/            # 中间件与 REST 路由
-│   ├── webui/             # 内嵌 Web 工作台（入口 /ui）
+│   ├── webui/             # 内嵌 Web 工作台（go:embed static/，入口 /ui）
 │   ├── ssrf/              # SSRF 防护
 │   └── httpx/             # HTTP 客户端封装
+├── web/                   # Web 工作台前端源码（React + TypeScript + Vite 8 + oxlint + shadcn/ui，构建输出至 internal/webui/static/）
 ├── docs/                  # 使用手册、OpenAPI 规范、JSON 3.0 规范
 └── download_whitelist.txt # 可选的代理 CDN 白名单
 ```

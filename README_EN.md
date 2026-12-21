@@ -84,7 +84,13 @@ go run ./cmd/omniclip
 
 Then open <http://127.0.0.1:8080/ui> to use the web studio.
 
-Build a single executable (frontend assets are bundled automatically via `go:embed`):
+Pre-built frontend assets are already checked into `internal/webui/static/`. If you modify the Web Studio source under `web/`, lint and rebuild the static bundle directly into `internal/webui/static/`:
+
+```bash
+cd web && npm install && npm run lint && npm run build
+```
+
+Build a single static executable (`internal/webui/static/` is bundled via `//go:embed`, keeping zero third-party Go dependencies in `go.mod` and no `go.sum`):
 
 ```bash
 # Linux amd64
@@ -111,7 +117,7 @@ On `SIGINT` / `SIGTERM` the server cancels in-flight HTTP request contexts, drai
 
 ## Web Studio
 
-The built-in studio lives at `/ui`. The page itself opens without an API key; if server-side auth is enabled, enter the key in the page (it is kept only in the current browser tab).
+The built-in studio lives at `/ui`. The page itself opens without an API key; if server-side auth is enabled, enter the key in the page (it is kept only in the current browser tab). Its source lives in `web/` (React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui) and compiles directly into `internal/webui/static/` for `//go:embed`, enforcing a strict `script-src 'self'` CSP with no inline scripts or external CDN requests.
 
 | Module | What it does |
 | --- | --- |
@@ -257,9 +263,10 @@ omniclip/
 │   ├── platforms/         # 13 platform parsers (all with offline unit tests)
 │   ├── proxy/             # Anti-hotlink streaming proxy
 │   ├── server/            # Middleware and REST routes
-│   ├── webui/             # Embedded web studio (served at /ui)
+│   ├── webui/             # Embedded web studio (go:embed static/, served at /ui)
 │   ├── ssrf/              # SSRF protection
 │   └── httpx/             # HTTP client helpers
+├── web/                   # Web Studio frontend source (React + TypeScript + Vite 8 + oxlint + shadcn/ui -> internal/webui/static/)
 ├── docs/                  # Usage guide, OpenAPI spec, JSON 3.0 spec
 └── download_whitelist.txt # Optional proxy CDN whitelist
 ```

@@ -2,8 +2,6 @@ import {
   CheckCircle2,
   ChevronRight,
   Cpu,
-  KeyRound,
-  ShieldCheck,
   Tv2,
 } from 'lucide-react'
 
@@ -310,26 +308,6 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
                 </span>
               </button>
             </>
-          )}
-
-          {route.view === 'settings' && (
-            <button
-              type="button"
-              onClick={() => navigate('settings', 'credentials')}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.75 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
-            >
-              {hasCredentials ? (
-                <>
-                  <ShieldCheck className="size-3.5 text-[var(--success)]" />
-                  <span>会话凭证已配置 (sessionStorage)</span>
-                </>
-              ) : (
-                <>
-                  <KeyRound className="size-3.5 text-[var(--text-muted)]" />
-                  <span>凭证仅限当前标签页会话</span>
-                </>
-              )}
-            </button>
           )}
         </div>
       </div>

@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowRight, Eye, EyeOff, KeyRound, Lock } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff, KeyRound } from 'lucide-react'
 
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -66,15 +65,9 @@ function ApiKeyPromptForm({
       </DialogHeader>
 
       <div className="flex flex-col gap-3.5 px-5 py-4.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="accent">
-            <Lock className="size-3" />
-            <span>仅限当前标签页 sessionStorage</span>
-          </Badge>
-          <span className="text-xs text-[var(--text-muted)]">
-            关闭浏览器标签页后自动清除
-          </span>
-        </div>
+        <p className="m-0 text-xs text-[var(--text-muted)]">
+          仅在当前标签页内有效，关闭浏览器标签页后自动清除。
+        </p>
 
         <div className="flex flex-col gap-1.75">
           <div className="flex items-center justify-between gap-2">

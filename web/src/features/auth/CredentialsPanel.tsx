@@ -5,7 +5,6 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  Lock,
   QrCode,
   RefreshCw,
   RotateCcw,
@@ -186,20 +185,10 @@ export function CredentialsPanel() {
       aria-label="访问密钥与 Cookie"
       className="flex flex-col gap-4.5"
     >
-      {/* Compact Security Boundary Summary Bar */}
+      {/* Compact Summary Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.25">
         <div className="flex min-w-0 flex-1 basis-[380px] flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="accent">
-              <Lock className="size-3" />
-              <span>仅限当前标签页 sessionStorage</span>
-            </Badge>
-
-            <Badge variant="success">
-              <ShieldCheck className="size-3" />
-              <span>主域严格隔离 shareurl.AllowsCredentials</span>
-            </Badge>
-
             <Badge variant={hasCredentials ? 'success' : 'neutral'}>
               {hasCredentials ? (
                 <>
@@ -215,16 +204,7 @@ export function CredentialsPanel() {
           </div>
 
           <p className="m-0 text-xs leading-relaxed text-[var(--text-secondary)]">
-            此页所有密钥与请求头凭证仅保存在当前浏览器标签页的{' '}
-            <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[0.71rem]">
-              sessionStorage
-            </code>{' '}
-            中（绝不写入{' '}
-            <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[0.71rem]">
-              localStorage
-            </code>{' '}
-            或磁盘），关闭标签页即自动销毁；服务端对短链重定向域强制剥离所有平台
-            Cookie。
+            此页所有密钥与请求头凭证仅在当前浏览器标签页内有效，关闭标签页后自动清除，不会持久化保存到本地。
           </p>
         </div>
 
@@ -274,7 +254,7 @@ export function CredentialsPanel() {
       )}
 
       <form onSubmit={handleSaveAndSync} className="flex flex-col gap-4.5">
-        <div className="grid grid-cols-1 gap-4.5 lg:grid-cols-12">
+        <div className="grid grid-cols-1 items-start gap-4.5 lg:grid-cols-12">
           {/* Left Column (5 cols): Server API Key & Isolation Guarantee */}
           <Card className="flex flex-col gap-4 p-5.5 lg:col-span-5">
             <div className="flex items-start justify-between gap-3">
@@ -363,37 +343,6 @@ export function CredentialsPanel() {
                 </code>{' '}
                 在线播放与文件下载自动附加同源鉴权参数，绝不发往任何外部站点。
               </p>
-            </div>
-
-            {/* Security Architecture Checklist */}
-            <div className="mt-auto flex flex-col gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5 text-xs text-[var(--text-secondary)]">
-              <strong className="flex items-center gap-1.5 text-[var(--text-primary)]">
-                <ShieldCheck className="size-3.75 text-[var(--success)]" />
-                <span>安全边界保障</span>
-              </strong>
-              <ul className="m-0 flex list-disc flex-col gap-1 pl-4 leading-relaxed text-[var(--text-muted)]">
-                <li>
-                  会话隔离：仅写入当前标签页{' '}
-                  <code className="text-[var(--text-secondary)]">
-                    sessionStorage
-                  </code>
-                  ，新标签页与持久存储零残留。
-                </li>
-                <li>
-                  主域白名单：平台 Cookie 严格经由{' '}
-                  <code className="text-[var(--text-secondary)]">
-                    shareurl.AllowsCredentials
-                  </code>{' '}
-                  校验，禁止向 <code className="text-[var(--text-secondary)]">b23.tv</code>、
-                  <code className="text-[var(--text-secondary)]">v.douyin.com</code>、
-                  <code className="text-[var(--text-secondary)]">xhslink.com</code>{' '}
-                  等短链跳板泄露。
-                </li>
-                <li>
-                  日志脱敏：服务端响应、错误消息与结构化日志均不会回显任何密钥或
-                  Cookie 内容。
-                </li>
-              </ul>
             </div>
           </Card>
 

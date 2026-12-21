@@ -717,7 +717,7 @@ export function DouyinHomePanel() {
             })
           }
           className={cn(
-            'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.75 py-1 text-xs font-semibold transition-all hover:brightness-108',
+            'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.75 py-1 text-xs font-semibold transition-all hover:brightness-108 md:hidden',
             isDouyinLoggedIn
               ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
               : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',

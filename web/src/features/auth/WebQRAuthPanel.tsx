@@ -12,7 +12,6 @@ import {
   Monitor,
   QrCode,
   RefreshCw,
-  ShieldCheck,
   Smartphone,
   Zap,
 } from 'lucide-react'
@@ -805,11 +804,6 @@ export function WebQRAuthPanel() {
               <span>已激活 {loggedInCount} / 3 个持久化会话</span>
             </Badge>
 
-            <Badge variant="secondary">
-              <ShieldCheck className="size-3 text-[var(--accent-text)]" />
-              <span>0600 本地权限隔离 · 不暴露 Cookie 明文</span>
-            </Badge>
-
             {QR_AUTH_PLATFORMS.map((platKey) => {
               const def = AUTH_PLATFORM_DEFS[platKey]
               const active = Boolean(authSessions[platKey]?.logged_in)
@@ -1121,19 +1115,13 @@ export function WebQRAuthPanel() {
                         <div className="truncate text-[0.88rem] font-bold text-[var(--text-primary)]">
                           {accountNick}
                         </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.7rem] text-[var(--text-muted)]">
-                          {info.user?.user_id && (
+                        {info.user?.user_id && (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.7rem] text-[var(--text-muted)]">
                             <span className="font-mono">
                               ID {info.user.user_id}
                             </span>
-                          )}
-                          {info.persisted && (
-                            <span className="inline-flex items-center gap-0.75 rounded bg-[var(--bg-surface-solid)] px-1.5 py-px text-[0.65rem] font-medium text-[var(--success)]">
-                              <ShieldCheck className="size-2.75" />
-                              0600 持久化
-                            </span>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -1463,10 +1451,6 @@ export function WebQRAuthPanel() {
                         </span>
                       </>
                     )}
-                  </span>
-
-                  <span className="text-[0.71rem] text-[var(--text-muted)]">
-                    0600 主域隔离持久化
                   </span>
                 </div>
 

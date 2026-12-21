@@ -264,16 +264,11 @@ export function BiliDefaultsPanel() {
               <Cpu className="size-4.5" />
             </span>
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="m-0 text-[1rem] leading-snug font-bold">
-                  服务端 B 站下载引擎能力诊断
-                </h2>
-                <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[0.7rem] text-[var(--text-muted)]">
-                  GET /api/v1/bilibili/downloads/config
-                </code>
-              </div>
+              <h2 className="m-0 text-[1rem] leading-snug font-bold">
+                服务端 B 站下载引擎能力诊断
+              </h2>
               <p className="mt-0.5 mb-0 text-xs text-[var(--text-muted)]">
-                只读探针：实时反映后端环境变量与宿主环境混流器能力
+                实时反映服务端下载配置与混流能力
               </p>
             </div>
           </div>
@@ -340,7 +335,7 @@ export function BiliDefaultsPanel() {
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
             <span className="text-[0.7rem] text-[var(--text-muted)]">
-              落盘引擎 (enabled)
+              落盘引擎
             </span>
             <strong
               className={cn(
@@ -350,7 +345,7 @@ export function BiliDefaultsPanel() {
                   : 'text-[var(--warning)]',
               )}
             >
-              {biliDownloadConfig.enabled ? '已启用' : '已禁用 (off)'}
+              {biliDownloadConfig.enabled ? '已启用' : '已禁用'}
             </strong>
           </div>
 
@@ -373,7 +368,7 @@ export function BiliDefaultsPanel() {
 
           <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
             <span className="text-[0.7rem] text-[var(--text-muted)]">
-              混流模式 (mux_mode)
+              混流模式
             </span>
             <strong className="font-mono text-[0.86rem] font-bold uppercase text-[var(--text-primary)]">
               {biliDownloadConfig.mux_mode || 'fmp4'}
@@ -402,7 +397,7 @@ export function BiliDefaultsPanel() {
 
           <div className="flex flex-col gap-1 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.25 py-2.75">
             <span className="text-[0.7rem] text-[var(--text-muted)]">
-              分片块大小 (chunk_size)
+              分片块大小
             </span>
             <strong className="text-[0.86rem] font-bold text-[var(--text-primary)] tabular-nums">
               {biliDownloadConfig.chunk_size_mb} MiB
@@ -418,10 +413,6 @@ export function BiliDefaultsPanel() {
             <Badge variant="bili">
               <SlidersHorizontal className="size-3" />
               <span>B 站下载全局默认规则</span>
-            </Badge>
-
-            <Badge variant="secondary">
-              <span>本地偏好持久化 (sv_studio_bili_dl_prefs_v1)</span>
             </Badge>
 
             {enabledExtrasCount > 0 && (
@@ -943,7 +934,7 @@ export function BiliDefaultsPanel() {
             <div className="flex flex-col gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[var(--text-primary)]">
-                  实时渲染预览（与后端 Go 模板引擎 1:1 一致）
+                  实时渲染预览
                 </span>
                 <Badge variant="neutral" className="px-2 py-0 text-[0.67rem]">
                   自动清理非法路径字符

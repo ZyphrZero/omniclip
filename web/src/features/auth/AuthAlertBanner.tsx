@@ -24,11 +24,7 @@ export function AuthAlertBanner() {
         <div className="min-w-0 flex-1">
           <AlertTitle>当前服务端已启用 API Key 访问鉴权</AlertTitle>
           <AlertDescription className="mt-0.5">
-            输入访问密钥后即可使用全部功能（仅保存在当前浏览器标签页{' '}
-            <code className="rounded bg-[var(--bg-subtle)] px-1 py-0.5 text-[0.7rem]">
-              sessionStorage
-            </code>{' '}
-            中，关闭即自动销毁）。
+            输入访问密钥后即可使用全部功能（仅在当前浏览器标签页内有效，关闭后自动清除）。
           </AlertDescription>
         </div>
       </div>

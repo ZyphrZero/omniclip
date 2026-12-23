@@ -19,7 +19,7 @@ import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { onCredentialsChange, saveCredentials } from '@/lib/api'
+import { onCredentialsChange } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
 import { showToast } from '@/lib/platforms'
 import type { SessionCredentials } from '@/lib/types'
@@ -61,8 +61,8 @@ export function CredentialsPanel() {
     credentials,
     hasCredentials,
     authRequired,
-    setAuthRequired,
     navigate,
+    updateCredentials,
     resetCredentials,
     refreshServerMetadata,
     refreshAllAuthSessions,
@@ -135,15 +135,7 @@ export function CredentialsPanel() {
     if (saving) return
     setSaving(true)
     try {
-      saveCredentials(draft)
-      setAuthRequired(false)
-      await Promise.all([
-        refreshServerMetadata(),
-        refreshAllAuthSessions(),
-        refreshBilibiliDownloadConfig(),
-        refreshBilibiliDownloadSummary(),
-      ])
-      showToast('凭证已暂存至当前标签页并完成服务状态同步', 'success')
+      await updateCredentials(draft)
     } finally {
       setSaving(false)
     }

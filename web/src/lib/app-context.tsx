@@ -20,6 +20,8 @@ import {
 } from '@/components/ui/toast'
 import {
   clearCredentials,
+  clearStoredApiKey,
+  disposeMediaWithin,
   getAuthSession,
   getBilibiliDownloadConfig,
   getHealthz,
@@ -31,8 +33,10 @@ import {
   normalizeAuthPlatform,
   onCredentialsChange,
   onUnauthorized,
+  probeServerAccess,
   saveCredentials,
   submitBilibiliDownloadChunked,
+  verifyApiKeyWithServer,
 } from './api'
 import {
   DEFAULT_BILI_DOWNLOAD_CONFIG,
@@ -45,6 +49,7 @@ import {
   serializeRouteToUrl,
 } from './platforms'
 import type {
+  AuthGateStatus,
   AuthReturnContext,
   AuthSessionInfo,
   BilibiliDownloadConfig,
@@ -148,14 +153,20 @@ export interface AppContextValue {
   ) => void
   navigateRoute: (nextRoute: StudioRoute, options?: NavigateOptions) => void
 
-  // Session credentials (`sessionStorage`-only) & 401 API Key modal interrupt vs inline credentials view
+  // Session credentials (`sessionStorage`-only), fail-closed full-screen gate & 401 API Key modal
   credentials: SessionCredentials
   hasCredentials: boolean
+  authGateStatus: AuthGateStatus
+  authGateError: string
+  serverAuthEnabled: boolean
+  unlockWithApiKey: (rawApiKey: string) => Promise<boolean>
+  lockWorkspace: () => void
+  retryBootstrapCheck: () => Promise<void>
   apiKeyPromptOpen: boolean
   openApiKeyPrompt: () => void
   closeApiKeyPrompt: () => void
   openCredentialsSettings: () => void
-  updateCredentials: (creds: Partial<SessionCredentials>) => Promise<void>
+  updateCredentials: (creds: Partial<SessionCredentials>) => Promise<boolean>
   resetCredentials: () => void
   authRequired: boolean
   setAuthRequired: (required: boolean) => void
@@ -375,10 +386,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [navigate, navigateRoute])
 
-  // 3. Session credentials (`sessionStorage`-only) & 401 API Key modal interrupt
+  // 3. Session credentials (`sessionStorage`-only), fail-closed full-screen gate & 401 modal
   const [credentials, setCredentials] = useState<SessionCredentials>(() =>
     loadCredentials(),
   )
+  const [authGateStatus, setAuthGateStatus] =
+    useState<AuthGateStatus>('checking')
+  const [authGateError, setAuthGateError] = useState('')
+  const [serverAuthEnabled, setServerAuthEnabled] = useState(false)
   const [apiKeyPromptOpen, setApiKeyPromptOpen] = useState(false)
   const [authRequired, setAuthRequired] = useState(false)
 
@@ -391,17 +406,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   >([])
 
   useEffect(() => {
-    const unsubCreds = onCredentialsChange((next) => {
+    return onCredentialsChange((next) => {
       setCredentials(next)
     })
-    const unsubUnauth = onUnauthorized(() => {
-      setAuthRequired(true)
-      setHealthStatus('auth_required')
-    })
-    return () => {
-      unsubCreds()
-      unsubUnauth()
-    }
   }, [])
 
   const refreshServerMetadata = useCallback(async () => {
@@ -880,6 +887,175 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setLightbox((prev) => ({ ...prev, liveOn: !prev.liveOn }))
   }, [])
 
+  // Runtime 401 revocation / session tamper guard: immediately lock & unmount workspace
+  useEffect(() => {
+    return onUnauthorized((msg) => {
+      disposeMediaWithin(document)
+      clearStoredApiKey()
+      setApiKeyPromptOpen(false)
+      closeWorkDetail()
+      closeLightbox()
+      setServerAuthEnabled(true)
+      setAuthRequired(true)
+      setHealthStatus('auth_required')
+      setAuthGateError(msg || '访问密钥已失效或不正确，请重新验证')
+      setAuthGateStatus('locked')
+    })
+  }, [closeLightbox, closeWorkDetail])
+
+  // Fail-closed bootstrap check: NEVER unlock or mount workspace until server returns 200 on `/api/v1/platforms`
+  const retryBootstrapCheck = useCallback(async () => {
+    setAuthGateStatus('checking')
+    setAuthGateError('')
+    setHealthStatus('connecting')
+
+    try {
+      const healthRes = await getHealthz()
+      if (!healthRes.ok) {
+        setHealthStatus('offline')
+        setAuthGateError('服务端健康检查未通过，请确认服务状态后重试')
+        setAuthGateStatus('offline')
+        return
+      }
+      if (typeof healthRes.data?.platforms === 'number') {
+        setPlatformCount(healthRes.data.platforms)
+      }
+    } catch {
+      setHealthStatus('offline')
+      setAuthGateError('无法连接到 OmniClip 服务端，请检查服务是否已启动或网络连通性')
+      setAuthGateStatus('offline')
+      return
+    }
+
+    const hadStoredKey = Boolean(loadCredentials().apiKey)
+    try {
+      const platRes = await probeServerAccess()
+      if (platRes.ok && Array.isArray(platRes.data?.platforms)) {
+        setRegisteredPlatforms(platRes.data.platforms)
+        setPlatformCount(platRes.data.count || platRes.data.platforms.length)
+        setHealthStatus('online')
+        setAuthRequired(false)
+        setAuthGateError('')
+        if (hadStoredKey) {
+          setServerAuthEnabled(true)
+        }
+        setAuthGateStatus('unlocked')
+        void refreshAllAuthSessions()
+        return
+      }
+
+      if (platRes.isServerApiKeyUnauthorized || platRes.code === 401) {
+        if (hadStoredKey) {
+          clearStoredApiKey()
+          setAuthGateError('当前标签页暂存的访问密钥已失效或不正确，请重新输入')
+        } else {
+          setAuthGateError('')
+        }
+        setServerAuthEnabled(true)
+        setAuthRequired(true)
+        setHealthStatus('auth_required')
+        setAuthGateStatus('locked')
+        return
+      }
+
+      if (platRes.code === 429) {
+        setServerAuthEnabled(true)
+        setAuthRequired(true)
+        setHealthStatus('auth_required')
+        setAuthGateError(platRes.msg || '认证失败次数过多，请稍后重试')
+        setAuthGateStatus('locked')
+        return
+      }
+
+      setHealthStatus('offline')
+      setAuthGateError(platRes.msg || '服务端返回异常响应，请稍后重试')
+      setAuthGateStatus('offline')
+    } catch {
+      setHealthStatus('offline')
+      setAuthGateError('校验访问权限时网络中断，请稍后重试')
+      setAuthGateStatus('offline')
+    }
+  }, [refreshAllAuthSessions])
+
+  // Server-verified unlock: candidate key is ONLY persisted and unlocked after server confirms HTTP 200 / code 200
+  const unlockWithApiKey = useCallback(
+    async (rawApiKey: string): Promise<boolean> => {
+      const candidate = String(rawApiKey || '').trim()
+      if (!candidate) {
+        setAuthGateError('请输入服务端配置的 API_KEY 访问密钥')
+        return false
+      }
+      setAuthGateError('')
+
+      try {
+        const res = await verifyApiKeyWithServer(candidate)
+        if (res.ok && Array.isArray(res.data?.platforms)) {
+          const saved = saveCredentials({
+            ...loadCredentials(),
+            apiKey: candidate,
+          })
+          setCredentials(saved)
+          setServerAuthEnabled(true)
+          setAuthRequired(false)
+          setAuthGateError('')
+          setHealthStatus('online')
+          setRegisteredPlatforms(res.data.platforms)
+          setPlatformCount(res.data.count || res.data.platforms.length)
+          setApiKeyPromptOpen(false)
+          setAuthGateStatus('unlocked')
+          void refreshAllAuthSessions()
+          showToast('访问密钥验证通过，已解锁工作台', 'success')
+          return true
+        }
+
+        if (res.code === 429) {
+          setAuthGateError(res.msg || '认证失败次数过多，请稍后重试')
+          return false
+        }
+
+        setAuthGateError(res.msg || '访问密钥无效，请核对服务端 API_KEY 后重试')
+        return false
+      } catch (err) {
+        setAuthGateError(
+          err instanceof Error && err.message
+            ? err.message
+            : '密钥校验请求失败，请检查网络连接后重试',
+        )
+        return false
+      }
+    },
+    [refreshAllAuthSessions],
+  )
+
+  const lockWorkspace = useCallback(() => {
+    disposeMediaWithin(document)
+    const empty = clearCredentials()
+    setCredentials(empty)
+    setApiKeyPromptOpen(false)
+    closeWorkDetail()
+    closeLightbox()
+    setAuthGateError('')
+    setAuthRequired(true)
+    setHealthStatus('auth_required')
+    setAuthGateStatus('locked')
+    void (async () => {
+      try {
+        const probe = await probeServerAccess()
+        if (probe.ok && Array.isArray(probe.data?.platforms)) {
+          setServerAuthEnabled(false)
+          setAuthRequired(false)
+          setHealthStatus('online')
+          setAuthGateStatus('unlocked')
+          showToast('当前服务端未启用 API_KEY，已清除会话凭证', 'info')
+          return
+        }
+      } catch {
+        // remain fail-closed locked on probe error
+      }
+      showToast('已清除会话密钥并锁定工作台', 'info')
+    })()
+  }, [closeLightbox, closeWorkDetail])
+
   // 401 API Key modal prompt vs inline `settings/credentials` sub-workspace
   const openApiKeyPrompt = useCallback(() => {
     setCredentials(loadCredentials())
@@ -896,50 +1072,130 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [closeWorkDetail, navigate])
 
   const updateCredentials = useCallback(
-    async (next: Partial<SessionCredentials>) => {
-      const saved = saveCredentials(next)
-      setCredentials(saved)
-      setApiKeyPromptOpen(false)
-      setAuthRequired(false)
-      showToast('访问密钥与请求凭证已在当前会话生效', 'success')
-      await Promise.all([
-        refreshServerMetadata(),
-        refreshAllAuthSessions(),
-        refreshBilibiliDownloadSummary(),
-      ])
+    async (next: Partial<SessionCredentials>): Promise<boolean> => {
+      const merged: SessionCredentials = {
+        ...loadCredentials(),
+        ...next,
+      }
+      const nextKey = String(merged.apiKey || '').trim()
+
+      try {
+        const verifyRes = await verifyApiKeyWithServer(nextKey)
+        if (!verifyRes.ok) {
+          if (verifyRes.code === 429) {
+            showToast(
+              verifyRes.msg || '认证失败次数过多，请稍后重试',
+              'error',
+            )
+            return false
+          }
+          if (verifyRes.isServerApiKeyUnauthorized || verifyRes.code === 401) {
+            showToast(
+              verifyRes.msg || '访问密钥无效，未保存更改',
+              'error',
+            )
+            if (!nextKey) {
+              lockWorkspace()
+            }
+            return false
+          }
+          showToast(verifyRes.msg || '服务校验未通过，请稍后重试', 'error')
+          return false
+        }
+
+        const saved = saveCredentials(merged)
+        setCredentials(saved)
+        setApiKeyPromptOpen(false)
+        setAuthRequired(false)
+        setAuthGateError('')
+        setAuthGateStatus('unlocked')
+        setHealthStatus('online')
+        if (nextKey) {
+          setServerAuthEnabled(true)
+        }
+        if (Array.isArray(verifyRes.data?.platforms)) {
+          setRegisteredPlatforms(verifyRes.data.platforms)
+          setPlatformCount(
+            verifyRes.data.count || verifyRes.data.platforms.length,
+          )
+        }
+        showToast('访问密钥与请求凭证验证通过并已在当前会话生效', 'success')
+        await Promise.all([
+          refreshAllAuthSessions(),
+          refreshBilibiliDownloadConfig(),
+          refreshBilibiliDownloadSummary(),
+        ])
+        return true
+      } catch (err) {
+        showToast(
+          err instanceof Error && err.message
+            ? err.message
+            : '网络异常，无法校验访问密钥',
+          'error',
+        )
+        return false
+      }
     },
     [
+      lockWorkspace,
       refreshAllAuthSessions,
+      refreshBilibiliDownloadConfig,
       refreshBilibiliDownloadSummary,
-      refreshServerMetadata,
     ],
   )
 
   const resetCredentials = useCallback(() => {
+    disposeMediaWithin(document)
     const empty = clearCredentials()
     setCredentials(empty)
     showToast('已清除当前标签页暂存的所有密钥与凭证', 'info')
-  }, [])
+    void (async () => {
+      try {
+        const res = await probeServerAccess()
+        if (
+          res.isServerApiKeyUnauthorized ||
+          res.code === 401 ||
+          res.code === 429
+        ) {
+          setApiKeyPromptOpen(false)
+          closeWorkDetail()
+          closeLightbox()
+          setServerAuthEnabled(true)
+          setAuthRequired(true)
+          setHealthStatus('auth_required')
+          setAuthGateError('')
+          setAuthGateStatus('locked')
+        }
+      } catch {
+        // ignore transient network check error during reset
+      }
+    })()
+  }, [closeLightbox, closeWorkDetail])
 
   const bootstrappedRef = useRef(false)
 
-  // Initial server bootstrap probe (`BilibiliWorkspace` handles initial Bilibili config + queue fetch on mount)
+  // Initial fail-closed server auth probe (workspace stays unmounted until unlocked)
   useEffect(() => {
     if (bootstrappedRef.current) return
     bootstrappedRef.current = true
     queueMicrotask(() => {
-      void refreshServerMetadata()
-      void refreshAllAuthSessions()
+      void retryBootstrapCheck()
     })
-  }, [refreshAllAuthSessions, refreshServerMetadata])
+  }, [retryBootstrapCheck])
 
-  // Refresh auth sessions automatically when opening `settings/sessions`
+  // Refresh auth sessions automatically when opening `settings/sessions` (only while unlocked)
   useEffect(() => {
-    if (route.view !== 'settings' || route.sub !== 'sessions') return
+    if (
+      authGateStatus !== 'unlocked' ||
+      route.view !== 'settings' ||
+      route.sub !== 'sessions'
+    ) {
+      return
+    }
     queueMicrotask(() => {
       void refreshAllAuthSessions()
     })
-  }, [route.sub, route.view, refreshAllAuthSessions])
+  }, [authGateStatus, route.sub, route.view, refreshAllAuthSessions])
 
   useEffect(() => {
     return () => {
@@ -998,6 +1254,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
       credentials,
       hasCredentials: hasCreds,
+      authGateStatus,
+      authGateError,
+      serverAuthEnabled,
+      unlockWithApiKey,
+      lockWorkspace,
+      retryBootstrapCheck,
       apiKeyPromptOpen,
       openApiKeyPrompt,
       closeApiKeyPrompt,
@@ -1080,6 +1342,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       navigateRoute,
       credentials,
       hasCreds,
+      authGateStatus,
+      authGateError,
+      serverAuthEnabled,
+      unlockWithApiKey,
+      lockWorkspace,
+      retryBootstrapCheck,
       apiKeyPromptOpen,
       openApiKeyPrompt,
       closeApiKeyPrompt,

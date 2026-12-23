@@ -82,6 +82,35 @@ func (rl *RateLimiter) Allow(ip string, now time.Time) bool {
 	return true
 }
 
+// IsLimited reports whether ip currently has fewer than 1 token available without consuming any token.
+// Useful for blocking brute-force attempts before evaluating secrets while leaving valid callers unaffected.
+func (rl *RateLimiter) IsLimited(ip string, now time.Time) bool {
+	if rl == nil || rl.rps <= 0 {
+		return false
+	}
+	if ip == "" {
+		ip = "unknown"
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	b, exists := rl.buckets[ip]
+	if !exists {
+		return false
+	}
+
+	elapsed := now.Sub(b.lastSeen).Seconds()
+	if elapsed > 0 {
+		b.tokens += elapsed * rl.rps
+		if b.tokens > rl.burst {
+			b.tokens = rl.burst
+		}
+		b.lastSeen = now
+	}
+	return b.tokens < 1.0
+}
+
 func extractClientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {

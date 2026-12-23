@@ -60,6 +60,8 @@ export type ServerHealthStatus =
   | 'auth_required'
   | 'offline'
 
+export type AuthGateStatus = 'checking' | 'locked' | 'unlocked' | 'offline'
+
 // ==================== Unified JSON Format 3.0 Envelope ====================
 
 export type StandardStatusCode = 200 | 400 | 401 | 404 | 429 | 500 | 504

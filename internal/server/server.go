@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,8 @@ const (
 	minExpandableTimeout       = 15 * time.Second
 	authQRCreateRateLimitRPS   = 0.2
 	authQRCreateRateLimitBurst = 3
+	authFailRateLimitRPS       = 0.5
+	authFailRateLimitBurst     = 10
 )
 
 // Dependencies bundles components injected into Server.
@@ -59,6 +62,7 @@ type Server struct {
 	closeOnce             sync.Once
 	logger                *slog.Logger
 	limiter               *RateLimiter
+	authFailLimiter       *RateLimiter
 	qrCreateLimiter       *RateLimiter
 	downloadCreateLimiter *RateLimiter
 	handler               http.Handler
@@ -119,9 +123,13 @@ func New(deps Dependencies) (*Server, error) {
 		biliDownloads = dm
 	}
 
+	var authFailLimiter *RateLimiter
 	var qrCreateLimiter *RateLimiter
 	var downloadCreateLimiter *RateLimiter
 	if cfg.RateLimitRPS > 0 {
+		if cfg.APIKey != "" {
+			authFailLimiter = NewRateLimiter(authFailRateLimitRPS, authFailRateLimitBurst)
+		}
 		qrCreateLimiter = NewRateLimiter(authQRCreateRateLimitRPS, authQRCreateRateLimitBurst)
 		downloadCreateLimiter = NewRateLimiter(downloadCreateRateLimitRPS, downloadCreateRateLimitBurst)
 	}
@@ -133,6 +141,7 @@ func New(deps Dependencies) (*Server, error) {
 		biliDownloads:         biliDownloads,
 		logger:                logger,
 		limiter:               NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
+		authFailLimiter:       authFailLimiter,
 		qrCreateLimiter:       qrCreateLimiter,
 		downloadCreateLimiter: downloadCreateLimiter,
 	}
@@ -534,10 +543,33 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			return
 		}
 
-		// 4. Optional X-API-Key authentication (constant-time comparison; OpenAPI spec and `/ui` static shell remain publicly readable)
-		if s.cfg.APIKey != "" && !isPublicOpenAPIPath(r.URL.Path) && !isPublicWebUIPath(r.URL.Path) && !verifyAPIKey(r, s.cfg.APIKey) {
-			writeJSON(rec, http.StatusOK, contract.Fail(contract.CodeUnauthorized, "访问密钥缺失或无效"))
-			return
+		// 4. Optional X-API-Key authentication (SHA-256 constant-time comparison + per-IP brute-force throttle;
+		// OpenAPI spec and `/ui` static shell remain publicly readable so the browser can render the unlock gate).
+		if s.cfg.APIKey != "" && !isPublicOpenAPIPath(r.URL.Path) && !isPublicWebUIPath(r.URL.Path) {
+			if s.authFailLimiter != nil && s.authFailLimiter.IsLimited(clientIP, start) {
+				setNoStoreHeaders(rec)
+				rec.Header().Set("Retry-After", "5")
+				if r.Method == http.MethodHead {
+					rec.Header().Set("Content-Type", "application/json; charset=utf-8")
+					rec.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				writeJSON(rec, http.StatusOK, contract.Fail(contract.CodeTooManyRequests, "认证失败次数过多，请稍后重试"))
+				return
+			}
+			if !verifyAPIKey(r, s.cfg.APIKey) {
+				setNoStoreHeaders(rec)
+				if s.authFailLimiter != nil {
+					_ = s.authFailLimiter.Allow(clientIP, start)
+				}
+				if r.Method == http.MethodHead {
+					rec.Header().Set("Content-Type", "application/json; charset=utf-8")
+					rec.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				writeJSON(rec, http.StatusOK, contract.Fail(contract.CodeUnauthorized, "访问密钥缺失或无效"))
+				return
+			}
 		}
 
 		next.ServeHTTP(rec, r)
@@ -545,6 +577,9 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 }
 
 func verifyAPIKey(r *http.Request, expected string) bool {
+	if expected == "" {
+		return false
+	}
 	candidate := strings.TrimSpace(r.Header.Get("X-API-Key"))
 	if candidate == "" {
 		if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -554,10 +589,12 @@ func verifyAPIKey(r *http.Request, expected string) bool {
 	if candidate == "" {
 		candidate = strings.TrimSpace(r.URL.Query().Get("key"))
 	}
-	if len(candidate) == 0 || len(candidate) != len(expected) {
+	if candidate == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(candidate), []byte(expected)) == 1
+	candSum := sha256.Sum256([]byte(candidate))
+	expSum := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(candSum[:], expSum[:]) == 1
 }
 
 func decodeParseRequest(r *http.Request) (*registry.ParseRequest, error) {

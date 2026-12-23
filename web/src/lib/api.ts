@@ -137,6 +137,17 @@ export function clearCredentials(): SessionCredentials {
   return clean
 }
 
+export function clearStoredApiKey(): SessionCredentials {
+  const current = loadCredentials()
+  if (!current.apiKey) {
+    return current
+  }
+  return saveCredentials({
+    ...current,
+    apiKey: '',
+  })
+}
+
 export function hasConfiguredCredentials(
   creds: SessionCredentials = loadCredentials(),
 ): boolean {
@@ -324,6 +335,10 @@ export interface ApiRequestOptions {
   query?: Record<string, string | number | boolean | null | undefined>
   body?: unknown
   includePlatformCreds?: boolean
+  /** Overrides sessionStorage apiKey for explicit verification without mutating stored credentials. */
+  overrideApiKey?: string | null
+  /** Suppresses global unauthorized listeners (used during controlled bootstrap / candidate key verification). */
+  suppressUnauthorizedEvent?: boolean
   signal?: AbortSignal
 }
 
@@ -339,8 +354,12 @@ export async function apiRequest<T = unknown>(
   const creds = loadCredentials()
   const headers = new Headers(options.headers || {})
 
-  if (creds.apiKey) {
-    headers.set('X-API-Key', creds.apiKey)
+  const effectiveApiKey =
+    options.overrideApiKey !== undefined
+      ? String(options.overrideApiKey || '').trim()
+      : creds.apiKey
+  if (effectiveApiKey) {
+    headers.set('X-API-Key', effectiveApiKey)
   }
   if (options.includePlatformCreds !== false) {
     if (creds.platformCookie) {
@@ -402,7 +421,7 @@ export async function apiRequest<T = unknown>(
         payload.msg === '访问密钥缺失或无效' ||
         String(payload.msg || '').startsWith('禁止跨站访问认证接口')))
 
-  if (isServerApiKeyUnauthorized) {
+  if (isServerApiKeyUnauthorized && !options.suppressUnauthorizedEvent) {
     notifyUnauthorized(payload.msg || '访问密钥缺失或无效')
   }
 
@@ -439,6 +458,28 @@ export function getPlatforms(signal?: AbortSignal) {
   return apiRequest<PlatformsDiscoveryData>('/api/v1/platforms', {
     method: 'GET',
     includePlatformCreds: false,
+    signal,
+  })
+}
+
+export function probeServerAccess(signal?: AbortSignal) {
+  return apiRequest<PlatformsDiscoveryData>('/api/v1/platforms', {
+    method: 'GET',
+    includePlatformCreds: false,
+    suppressUnauthorizedEvent: true,
+    signal,
+  })
+}
+
+export function verifyApiKeyWithServer(
+  candidateKey: string,
+  signal?: AbortSignal,
+) {
+  return apiRequest<PlatformsDiscoveryData>('/api/v1/platforms', {
+    method: 'GET',
+    includePlatformCreds: false,
+    overrideApiKey: candidateKey.trim(),
+    suppressUnauthorizedEvent: true,
     signal,
   })
 }

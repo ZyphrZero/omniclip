@@ -151,7 +151,6 @@ export function ApiKeyPromptDialog() {
     closeApiKeyPrompt,
     openCredentialsSettings,
     updateCredentials,
-    refreshBilibiliDownloadConfig,
   } = useApp()
 
   return (
@@ -177,7 +176,6 @@ export function ApiKeyPromptDialog() {
                 ...credentials,
                 apiKey: nextApiKey,
               })
-              await refreshBilibiliDownloadConfig()
             }}
           />
         )}

@@ -6,6 +6,7 @@ import {
   KeyRound,
   Layers,
   ListVideo,
+  Lock,
   Moon,
   QrCode,
   ShieldCheck,
@@ -221,6 +222,8 @@ export function AppSidebar({
     navigate,
     hasCredentials,
     authRequired,
+    serverAuthEnabled,
+    lockWorkspace,
     healthStatus,
     platformCount,
     anyAuthLoggedIn,
@@ -530,7 +533,7 @@ export function AppSidebar({
         })}
       </nav>
 
-      {/* Sidebar Footer: Server Health Pill + Theme Toggle */}
+      {/* Sidebar Footer: Server Health Pill + Optional Lock + Theme Toggle */}
       <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] pt-3">
         <div
           title="后端健康状态与已注册平台数量"
@@ -545,6 +548,20 @@ export function AppSidebar({
           />
           <span className="truncate">{health.label}</span>
         </div>
+
+        {serverAuthEnabled && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={lockWorkspace}
+            aria-label="锁定工作台并清除访问密钥"
+            title="锁定工作台并清除当前标签页密钥"
+            className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+          >
+            <Lock className="size-4" />
+          </Button>
+        )}
 
         <Button
           type="button"

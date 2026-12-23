@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1339,5 +1340,163 @@ func TestSecurityE2E_BilibiliDownloadCrossSiteAuthAndPathJail(t *testing.T) {
 	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"deleted":true`) || delRec.Header().Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatalf("authenticated cross-site DELETE failed: HTTP %d acao=%q body=%s",
 			delRec.Code, delRec.Header().Get("Access-Control-Allow-Origin"), delRec.Body.String())
+	}
+}
+
+func TestSecurityE2E_APIKeyBypassVectorsAndBruteForceThrottle(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstreamSrv.Close)
+
+	reg := NewDefaultRegistry(httpxtest.NewHostRewriteClient(upstreamSrv))
+	srv, err := New(Dependencies{
+		Config: Config{
+			APIKey:         "StrongGateSecret!2026",
+			RateLimitRPS:   100,
+			RateLimitBurst: 100,
+		},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	h := srv.Handler()
+
+	// 1. Every protected route and path-normalization/traversal bypass attempt MUST fail with 401,
+	//    Cache-Control: no-store, strict data:[], and ZERO upstream/handler execution.
+	bypassCases := []struct {
+		name   string
+		method string
+		target string
+		body   string
+	}{
+		{"root", http.MethodGet, "/", ""},
+		{"platforms", http.MethodGet, "/api/v1/platforms", ""},
+		{"parse_get", http.MethodGet, "/api/v1/parse?url=https://www.bilibili.com/video/BV1mqyAzSEcp", ""},
+		{"parse_post", http.MethodPost, "/api/v1/parse", `{"url":"https://www.bilibili.com/video/BV1mqyAzSEcp"}`},
+		{"parse_platform", http.MethodGet, "/api/v1/parse/bilibili?url=https://www.bilibili.com/video/BV1mqyAzSEcp", ""},
+		{"parse_batch", http.MethodPost, "/api/v1/parse/batch", `{"urls":["https://www.bilibili.com/video/BV1mqyAzSEcp"]}`},
+		{"proxy_get", http.MethodGet, "/api/v1/proxy?url=https://example.com/a.mp4", ""},
+		{"auth_session", http.MethodGet, "/api/v1/auth/bilibili/session", ""},
+		{"auth_qr_create", http.MethodPost, "/api/v1/auth/bilibili/qrcode/create", "{}"},
+		{"bili_dl_config", http.MethodGet, "/api/v1/bilibili/downloads/config", ""},
+		{"bili_dl_list", http.MethodGet, "/api/v1/bilibili/downloads", ""},
+		{"traversal_from_ui_raw", http.MethodGet, "/ui/../api/v1/platforms", ""},
+		{"traversal_from_ui_encoded", http.MethodGet, "/ui/%2e%2e/api/v1/platforms", ""},
+		{"traversal_double_slash_ui", http.MethodGet, "//ui/../api/v1/proxy?url=https://example.com/a.mp4", ""},
+		{"traversal_from_openapi", http.MethodGet, "/openapi.yaml/../api/v1/platforms", ""},
+		{"traversal_from_api_openapi", http.MethodGet, "/api/v1/openapi.yaml/../platforms", ""},
+		{"traversal_from_healthz", http.MethodGet, "/healthz/../api/v1/platforms", ""},
+		{"healthz_trailing_slash", http.MethodGet, "/healthz/", ""},
+		{"uppercase_healthz", http.MethodGet, "/HEALTHZ", ""},
+		{"uppercase_ui", http.MethodGet, "/UI", ""},
+		{"wrong_key_header_short", http.MethodGet, "/api/v1/platforms", ""},
+		{"wrong_key_prefix", http.MethodGet, "/api/v1/platforms?key=StrongGateSecret", ""},
+	}
+
+	for i, tc := range bypassCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
+			// Distinct client IP per vector so this sub-suite tests auth rejection rather than brute-force throttle.
+			req.RemoteAddr = "198.51.100." + strconv.Itoa(i+1) + ":12345"
+			if tc.name == "wrong_key_header_short" {
+				req.Header.Set("X-API-Key", "x")
+			}
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			var env wireEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("%s invalid JSON response: %v (HTTP %d body=%s)", tc.name, err, rec.Code, rec.Body.String())
+			}
+			if env.Code != contract.CodeUnauthorized || strings.TrimSpace(string(env.Data)) != "[]" {
+				t.Fatalf("%s expected code=401 data=[], got HTTP %d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+				t.Errorf("%s expected Cache-Control no-store on 401, got %q", tc.name, cc)
+			}
+		})
+	}
+
+	// 2. HEAD probes on protected endpoints without API_KEY must return HTTP 401 with empty body and no-store (never HTTP 200).
+	for i, target := range []string{"/", "/api/v1/platforms", "/api/v1/proxy?url=https://example.com/a.mp4", "/api/v1/auth/bilibili/session"} {
+		req := httptest.NewRequest(http.MethodHead, target, nil)
+		req.RemoteAddr = "203.0.113." + strconv.Itoa(i+1) + ":54321"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s without API_KEY got HTTP %d len=%d, want 401 and empty body", target, rec.Code, rec.Body.Len())
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+			t.Errorf("HEAD %s expected Cache-Control no-store, got %q", target, cc)
+		}
+	}
+
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("unauthenticated bypass vectors triggered %d upstream hits, want 0", hits)
+	}
+
+	// 3. Online brute-force protection: after 10 failed auth attempts from one IP, the 11th request
+	//    is blocked with code:429 + Retry-After + no-store EVEN IF it carries the correct API_KEY
+	//    (preventing key-verification oracle probing while throttled), while another IP still succeeds.
+	attackerIP := "192.0.2.99:40000"
+	for attempt := 1; attempt <= authFailRateLimitBurst; attempt++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/platforms", nil)
+		req.RemoteAddr = attackerIP
+		req.Header.Set("X-API-Key", "wrong-guess-"+strconv.Itoa(attempt))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var env wireEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Code != contract.CodeUnauthorized {
+			t.Fatalf("brute-force attempt %d got HTTP %d body=%s, want code=401", attempt, rec.Code, rec.Body.String())
+		}
+	}
+
+	lockedReq := httptest.NewRequest(http.MethodGet, "/api/v1/platforms", nil)
+	lockedReq.RemoteAddr = attackerIP
+	lockedReq.Header.Set("X-API-Key", "StrongGateSecret!2026")
+	lockedRec := httptest.NewRecorder()
+	h.ServeHTTP(lockedRec, lockedReq)
+	var lockedEnv wireEnvelope
+	if err := json.Unmarshal(lockedRec.Body.Bytes(), &lockedEnv); err != nil {
+		t.Fatalf("unmarshal throttled response: %v", err)
+	}
+	if lockedEnv.Code != contract.CodeTooManyRequests || strings.TrimSpace(string(lockedEnv.Data)) != "[]" {
+		t.Fatalf("11th request from throttled attacker IP expected code=429 data=[], got %s", lockedRec.Body.String())
+	}
+	if ra := lockedRec.Header().Get("Retry-After"); ra == "" {
+		t.Errorf("expected Retry-After header on auth brute-force 429 response")
+	}
+	if cc := lockedRec.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Errorf("expected Cache-Control no-store on auth brute-force 429 response, got %q", cc)
+	}
+
+	// Throttled HEAD also returns HTTP 429 with empty body.
+	lockedHeadReq := httptest.NewRequest(http.MethodHead, "/api/v1/platforms", nil)
+	lockedHeadReq.RemoteAddr = attackerIP
+	lockedHeadReq.Header.Set("X-API-Key", "StrongGateSecret!2026")
+	lockedHeadRec := httptest.NewRecorder()
+	h.ServeHTTP(lockedHeadRec, lockedHeadReq)
+	if lockedHeadRec.Code != http.StatusTooManyRequests || lockedHeadRec.Body.Len() != 0 {
+		t.Fatalf("throttled HEAD expected HTTP 429 empty body, got HTTP %d len=%d", lockedHeadRec.Code, lockedHeadRec.Body.Len())
+	}
+
+	// An unthrottled client IP with the valid API_KEY still passes normally.
+	legitReq := httptest.NewRequest(http.MethodGet, "/api/v1/platforms", nil)
+	legitReq.RemoteAddr = "192.0.2.10:40001"
+	legitReq.Header.Set("X-API-Key", "StrongGateSecret!2026")
+	legitRec := httptest.NewRecorder()
+	h.ServeHTTP(legitRec, legitReq)
+	var legitEnv wireEnvelope
+	if err := json.Unmarshal(legitRec.Body.Bytes(), &legitEnv); err != nil || legitEnv.Code != contract.CodeOK {
+		t.Fatalf("legit IP with valid API_KEY failed: HTTP %d body=%s", legitRec.Code, legitRec.Body.String())
 	}
 }

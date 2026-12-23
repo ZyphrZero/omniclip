@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { KeyRound, Menu, Moon, Sun } from 'lucide-react'
+import { KeyRound, Lock, Menu, Moon, Sun } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -34,6 +34,8 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
     navigate,
     hasCredentials,
     authRequired,
+    serverAuthEnabled,
+    lockWorkspace,
     openApiKeyPrompt,
     openCredentialsSettings,
     healthStatus,
@@ -147,6 +149,20 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                     />
                   ) : null}
                 </Button>
+
+                {serverAuthEnabled && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={lockWorkspace}
+                    aria-label="锁定工作台并清除访问密钥"
+                    title="锁定工作台并清除当前标签页密钥"
+                    className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+                  >
+                    <Lock className="size-4" />
+                  </Button>
+                )}
 
                 <Button
                   type="button"

@@ -5,6 +5,7 @@ import { Toaster } from '@/components/ui/toast'
 import {
   ApiKeyPromptDialog,
   AuthAlertBanner,
+  AuthGateScreen,
   SettingsWorkspace,
 } from '@/features/auth'
 import { BatchParsePanel } from '@/features/batch'
@@ -95,7 +96,7 @@ const renderBatchMediaCard: RenderMediaCardFn = createParseMediaRenderer({
   sub: 'batch',
 })
 
-function StudioWorkspace() {
+function UnlockedStudioWorkspace() {
   const { route } = useApp()
   const prevRouteRef = useRef<StudioRoute>(route)
   const panelRefs = useRef<WorkspacePanelRefs>({
@@ -206,6 +207,22 @@ function StudioWorkspace() {
       <Toaster />
     </>
   )
+}
+
+function StudioWorkspace() {
+  const { authGateStatus } = useApp()
+
+  // Fail-closed gate: keep the entire workspace completely unmounted until server auth passes
+  if (authGateStatus !== 'unlocked') {
+    return (
+      <>
+        <AuthGateScreen />
+        <Toaster />
+      </>
+    )
+  }
+
+  return <UnlockedStudioWorkspace />
 }
 
 export function App() {

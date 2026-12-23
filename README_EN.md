@@ -10,6 +10,9 @@
     <a href="./docs/Unified-Video-Parsing-JSON-Format-3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
   </p>
   <p>
+    <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip&project-name=omniclip&repository-name=omniclip&env=API_KEY&envDescription=Access%20key%20%28API_KEY%29%20to%20protect%20parsing%20APIs%2C%20streaming%20proxy%2C%20and%20Web%20Studio.%20Optional%20platform%20cookies%20%28e.g.%20BILIBILI_COOKIE%2C%20DOUYIN_COOKIE%29%20can%20be%20added%20later%20in%20Project%20Settings.&envLink=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip%2Fblob%2Fmain%2FREADME_EN.md%23configuration"><img src="https://vercel.com/button" alt="Deploy with Vercel" /></a>
+  </p>
+  <p>
     <a href="./README.md">简体中文</a> · <strong>English</strong>
   </p>
 </div>
@@ -22,6 +25,7 @@
 - [Features](#features)
 - [Supported Platforms](#supported-platforms)
 - [Quick Start](#quick-start)
+  - [One-Click Deploy to Vercel](#one-click-deploy-to-vercel)
 - [Web Studio](#web-studio)
 - [Configuration](#configuration)
 - [API at a Glance](#api-at-a-glance)
@@ -115,6 +119,16 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 On `SIGINT` / `SIGTERM` the server cancels in-flight HTTP request contexts, drains active connections, flushes Bilibili download chunk offsets to disk, and exits cleanly.
 
+### One-Click Deploy to Vercel
+
+Click the button below to clone and deploy OmniClip to Vercel using the Go Framework Preset ([`vercel.json`](./vercel.json) + [`cmd/server/main.go`](./cmd/server/main.go), with the `/ui` Web Studio embedded inside the binary):
+
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip&project-name=omniclip&repository-name=omniclip&env=API_KEY&envDescription=Access%20key%20%28API_KEY%29%20to%20protect%20parsing%20APIs%2C%20streaming%20proxy%2C%20and%20Web%20Studio.%20Optional%20platform%20cookies%20%28e.g.%20BILIBILI_COOKIE%2C%20DOUYIN_COOKIE%29%20can%20be%20added%20later%20in%20Project%20Settings.&envLink=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip%2Fblob%2Fmain%2FREADME_EN.md%23configuration)
+
+1. **Configure your access secret (`API_KEY`)**: The Vercel deploy wizard prompts for `API_KEY` so your public deployment is protected from unauthorized API and proxy abuse. Optional platform credentials (`BILIBILI_COOKIE`, `DOUYIN_COOKIE`, `XIAOHONGSHU_COOKIE`, `NETEASE_COOKIE`, etc.) can be added anytime under **Project Settings → Environment Variables** (see [`.env.example`](./.env.example)).
+2. **Open Web Studio or call the API**: After deployment, open `https://<your-project>.vercel.app/ui` and enter your `API_KEY` in the Studio. API callers authenticate with `X-API-Key`, `Authorization: Bearer <API_KEY>`, or `?key=<API_KEY>`; `/healthz` and `/openapi.yaml` stay public.
+3. **Automatic Vercel adaptation & limits**: When `VERCEL=1` is present, OmniClip automatically enables `TRUST_PROXY_HEADERS=true` (so per-IP rate limiting uses Vercel's real client IP headers), disables the disk-backed Bilibili download engine by default (for Vercel's read-only deployment filesystem; `/api/v1/proxy` streaming downloads still work), and points temporary session directories to `/tmp`. Because Vercel serverless instances have no local Chrome and `/tmp` is ephemeral across cold starts, Douyin/Xiaohongshu CDP QR login is unavailable on Vercel—configure platform cookies via Vercel environment variables instead.
+
 ## Web Studio
 
 The built-in studio lives at `/ui`. The page itself opens without an API key; if server-side auth is enabled, enter the key in the page (it is kept only in the current browser tab). Its source lives in `web/` (React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui) and compiles directly into `internal/webui/static/` for `//go:embed`, enforcing a strict `script-src 'self'` CSP with no inline scripts or external CDN requests.
@@ -149,7 +163,7 @@ Everything is configured through environment variables, and all of them are opti
 | `PROXY_TIMEOUT_SEC` | `300` | Maximum duration of one proxied transfer |
 | `MAX_PARSE_BODY_BYTES` | `4194304` | Request body limit for parse and Bilibili download create/resume endpoints (4 MiB) |
 | `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | Per-IP global rate limit; `RATE_LIMIT_RPS=0` disables it (when enabled, QR creation and Bilibili download creation also enforce dedicated `0.2 RPS/burst 3` and `1 RPS/burst 10` limiters) |
-| `TRUST_PROXY_HEADERS` | `false` | Set to `true` behind a trusted reverse proxy to honor `X-Forwarded-For` |
+| `TRUST_PROXY_HEADERS` | `false` (`true` on Vercel) | Set to `true` behind a trusted reverse proxy to honor `X-Forwarded-For`; defaults to `true` automatically on Vercel (override with `false` if needed) |
 | `PROXY_WHITELIST_FILE` | empty | Proxy target domain whitelist file, e.g. `./download_whitelist.txt` |
 | `PROXY_ALLOWED_SUFFIXES` | empty | Comma-separated allowed proxy domain suffixes |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | Log level and format (`json` / `text`) |
@@ -185,7 +199,7 @@ Supports dual-mode muxing: when `ffmpeg` is available it enables full-featured M
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | Jailed directory for downloaded media, companion assets and `.state/` metadata (set explicitly to `""` or `off`/`false`/`none`/`disabled` to disable) |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` (disabled on Vercel) | Jailed directory for downloaded media, companion assets and `.state/` metadata (set explicitly to `""` or `off`/`false`/`none`/`disabled` to disable; automatically disabled on Vercel unless explicitly set) |
 | `BILIBILI_DOWNLOAD_CONCURRENCY` | `2` (`1..8`) | Maximum concurrent active download tasks |
 | `BILIBILI_DOWNLOAD_THREADS` | `4` (`1..10`) | Default Range download worker threads per file |
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4` (`1..32`) | Range chunk size in MiB |
@@ -258,7 +272,9 @@ On business errors `data` is always an empty array, e.g. `{"code":400,"msg":"请
 
 ```text
 omniclip/
-├── cmd/omniclip/          # Entry point: config, platform registration, HTTP server, graceful shutdown
+├── cmd/
+│   ├── omniclip/          # Local / single-binary entrypoint
+│   └── server/            # Vercel Go Framework Preset entrypoint
 ├── internal/
 │   ├── contract/          # Unified JSON Format 3.0 contract
 │   ├── registry/          # Parser registry and aggregated dispatch
@@ -271,6 +287,8 @@ omniclip/
 │   └── httpx/             # HTTP client helpers
 ├── web/                   # Web Studio frontend source (React + TypeScript + Vite 8 + oxlint + shadcn/ui -> internal/webui/static/)
 ├── docs/                  # Usage guide, OpenAPI spec, JSON 3.0 spec
+├── vercel.json            # Vercel Go runtime deployment config
+├── .env.example           # Example environment variables (API_KEY & optional platform cookies)
 └── download_whitelist.txt # Optional proxy CDN whitelist
 ```
 

@@ -10,6 +10,9 @@
     <a href="./docs/视频解析统一JSON格式3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
   </p>
   <p>
+    <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip&project-name=omniclip&repository-name=omniclip&env=API_KEY&envDescription=%E8%AE%BE%E7%BD%AE%E6%9C%8D%E5%8A%A1%E8%AE%BF%E9%97%AE%E5%AF%86%E9%92%A5%20API_KEY%EF%BC%88%E7%94%A8%E4%BA%8E%E4%BF%9D%E6%8A%A4%E8%A7%A3%E6%9E%90%20API%E3%80%81%E6%B5%81%E5%BC%8F%E4%BB%A3%E7%90%86%E4%B8%8E%20Web%20%E5%B7%A5%E4%BD%9C%E5%8F%B0%EF%BC%9B%E5%A6%82%E9%9C%80%E5%B9%B3%E5%8F%B0%E7%99%BB%E5%BD%95%E6%80%81%EF%BC%8C%E5%8F%AF%E5%9C%A8%E9%83%A8%E7%BD%B2%E5%90%8E%E4%BA%8E%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E4%B8%AD%E8%A1%A5%E5%85%85%20BILIBILI_COOKIE%E3%80%81DOUYIN_COOKIE%20%E7%AD%89%EF%BC%89&envLink=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip%2Fblob%2Fmain%2Fdocs%2FUSAGE.md"><img src="https://vercel.com/button" alt="Deploy with Vercel" /></a>
+  </p>
+  <p>
     <strong>简体中文</strong> · <a href="./README_EN.md">English</a>
   </p>
 </div>
@@ -22,6 +25,7 @@
 - [核心特性](#核心特性)
 - [支持平台](#支持平台)
 - [快速开始](#快速开始)
+  - [一键部署到 Vercel](#一键部署到-vercel)
 - [Web 工作台](#web-工作台)
 - [配置](#配置)
 - [API 速览](#api-速览)
@@ -115,6 +119,16 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 服务收到 `SIGINT` / `SIGTERM` 时会立即取消进行中的 HTTP 请求上下文、排空连接，并将 B 站下载分片续传断点冲刷落盘后干净退出。
 
+### 一键部署到 Vercel
+
+点击下方按钮即可将 OmniClip 一键克隆并部署到 Vercel（使用根目录 [`vercel.json`](./vercel.json) 的 Go Framework Preset 与 [`cmd/server/main.go`](./cmd/server/main.go) 入口，自动打包内嵌 Web 工作台 `/ui`）：
+
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip&project-name=omniclip&repository-name=omniclip&env=API_KEY&envDescription=%E8%AE%BE%E7%BD%AE%E6%9C%8D%E5%8A%A1%E8%AE%BF%E9%97%AE%E5%AF%86%E9%92%A5%20API_KEY%EF%BC%88%E7%94%A8%E4%BA%8E%E4%BF%9D%E6%8A%A4%E8%A7%A3%E6%9E%90%20API%E3%80%81%E6%B5%81%E5%BC%8F%E4%BB%A3%E7%90%86%E4%B8%8E%20Web%20%E5%B7%A5%E4%BD%9C%E5%8F%B0%EF%BC%9B%E5%A6%82%E9%9C%80%E5%B9%B3%E5%8F%B0%E7%99%BB%E5%BD%95%E6%80%81%EF%BC%8C%E5%8F%AF%E5%9C%A8%E9%83%A8%E7%BD%B2%E5%90%8E%E4%BA%8E%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E4%B8%AD%E8%A1%A5%E5%85%85%20BILIBILI_COOKIE%E3%80%81DOUYIN_COOKIE%20%E7%AD%89%EF%BC%89&envLink=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip%2Fblob%2Fmain%2Fdocs%2FUSAGE.md)
+
+1. **配置访问密钥（`API_KEY`）**：部署向导会提示填写 `API_KEY` 环境变量，用于保护公开部署后的 `/api/v1/*` 解析与流式代理接口，防止被外部滥用。如需解锁平台高画质或登录态，可在 Vercel 项目 **Settings → Environment Variables** 中按需补充 `BILIBILI_COOKIE`、`DOUYIN_COOKIE`、`XIAOHONGSHU_COOKIE`、`NETEASE_COOKIE` 等变量（参考 [`.env.example`](./.env.example)）。
+2. **访问 Web 工作台与 API**：部署完成后打开 `https://<你的域名>.vercel.app/ui` 并在页面中输入刚刚配置的 `API_KEY` 即可使用；调用 API 时通过 `X-API-Key` 请求头、`Authorization: Bearer <API_KEY>` 或 `?key=<API_KEY>` 鉴权，健康探针 `/healthz` 与 `/openapi.yaml` 保持免鉴权。
+3. **Vercel 环境自动适配与限制**：检测到 Vercel 运行时（`VERCEL=1`）时，服务会自动信任反向代理头（`TRUST_PROXY_HEADERS=true` 以按真实访客 IP 限流）、默认关闭 B 站落盘下载引擎（适配只读文件系统，仍可使用 `/api/v1/proxy` 流式代理下载），并将临时会话目录指向 `/tmp`（Serverless 环境无本机 Chrome，抖音/小红书扫码登录不可用，且 `/tmp` 跨冷启动不持久化，建议直接通过环境变量配置平台 Cookie）。
+
 ## Web 工作台
 
 内置工作台入口为 `/ui`，页面本身无需 API Key 即可打开，如果服务端启用了鉴权，可以在页面里输入密钥（仅保存在当前标签页）。前端源码位于 `web/`（React + TypeScript + Vite 8 + Tailwind CSS + oxlint + shadcn/ui），构建产物输出至 `internal/webui/static/` 并通过 `//go:embed` 内嵌至单二进制中，严格遵循 `script-src 'self'` CSP（无内联脚本、无外部 CDN 依赖）。
@@ -149,7 +163,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | `PROXY_TIMEOUT_SEC` | `300` | 单次代理传输最长时间 |
 | `MAX_PARSE_BODY_BYTES` | `4194304` | 解析接口及 B 站下载创建/恢复接口请求体上限（4 MiB） |
 | `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` | `30` / `60` | 按 IP 全局限流，`RATE_LIMIT_RPS=0` 关闭（开启时扫码创建与 B 站下载创建额外受 `0.2 RPS/Burst 3` 与 `1 RPS/Burst 10` 独立限流保护） |
-| `TRUST_PROXY_HEADERS` | `false` | 部署在可信反向代理后时设为 `true`，读取 `X-Forwarded-For` |
+| `TRUST_PROXY_HEADERS` | `false`（Vercel 自动 `true`） | 部署在可信反向代理后时设为 `true`，读取 `X-Forwarded-For`；检测到 Vercel 运行时默认开启（可显式设为 `false` 覆盖） |
 | `PROXY_WHITELIST_FILE` | 空 | 代理目标域名白名单文件，例如 `./download_whitelist.txt` |
 | `PROXY_ALLOWED_SUFFIXES` | 空 | 逗号分隔的代理允许域名后缀 |
 | `LOG_LEVEL` / `LOG_FORMAT` | `info` / `json` | 日志级别与格式（`json` / `text`） |
@@ -185,7 +199,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端下载成品、附属文件与 `.state/` 隔离目录（显式设为 `""` 或 `off`/`false`/`none`/`disabled` 可禁用下载引擎） |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili`（Vercel 默认关闭） | 服务端下载成品、附属文件与 `.state/` 隔离目录（显式设为 `""` 或 `off`/`false`/`none`/`disabled` 可禁用下载引擎；Vercel 只读环境未显式配置时自动禁用） |
 | `BILIBILI_DOWNLOAD_CONCURRENCY` | `2`（`1..8`） | 最大并发下载任务数 |
 | `BILIBILI_DOWNLOAD_THREADS` | `4`（`1..10`） | 单文件默认 Range 多线程数 |
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（`1..32`） | Range 分片大小（MiB） |
@@ -258,7 +272,9 @@ curl "http://127.0.0.1:8080/api/v1/parse/netease?url=https://music.163.com/song?
 
 ```text
 omniclip/
-├── cmd/omniclip/          # 程序入口：配置加载、平台注册、HTTP 服务与优雅停机
+├── cmd/
+│   ├── omniclip/          # 本地 / 单二进制主入口
+│   └── server/            # Vercel Go Framework Preset 标准入口
 ├── internal/
 │   ├── contract/          # 统一 JSON 格式 3.0 契约
 │   ├── registry/          # 解析器注册与聚合分发
@@ -271,6 +287,8 @@ omniclip/
 │   └── httpx/             # HTTP 客户端封装
 ├── web/                   # Web 工作台前端源码（React + TypeScript + Vite 8 + oxlint + shadcn/ui，构建输出至 internal/webui/static/）
 ├── docs/                  # 使用手册、OpenAPI 规范、JSON 3.0 规范
+├── vercel.json            # Vercel Go 运行时一键部署配置
+├── .env.example           # 环境变量配置示例（含 API_KEY 与平台可选凭证）
 └── download_whitelist.txt # 可选的代理 CDN 白名单
 ```
 

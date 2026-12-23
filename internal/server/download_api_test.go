@@ -193,6 +193,7 @@ func unsetEnvForTest(t *testing.T, keys ...string) {
 func TestConfigFromEnvBilibiliDownloadSettings(t *testing.T) {
 	// 1. Default values when genuinely unset in the environment.
 	unsetEnvForTest(t,
+		"VERCEL",
 		"LISTEN_ADDR",
 		"ADDR",
 		"PORT",

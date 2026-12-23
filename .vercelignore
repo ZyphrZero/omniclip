@@ -1,0 +1,16 @@
+# Exclude local IDE, build, and runtime state files from Vercel uploads
+.git
+.idea
+.workbuddy
+.workbuddy-ai
+.codegraph
+.sessions
+.downloads
+dist
+*.exe
+*.test
+*.out
+*web_session*.json
+
+# Pre-built Web Studio static assets are already embedded via internal/webui/static/
+web

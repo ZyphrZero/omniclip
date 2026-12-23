@@ -5,6 +5,7 @@ package server
 import (
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -34,7 +35,7 @@ type Config struct {
 	RateLimitRPS float64
 	// RateLimitBurst sets per-IP maximum token burst (env: RATE_LIMIT_BURST, default 60).
 	RateLimitBurst int
-	// TrustProxyHeaders controls whether X-Forwarded-For / X-Real-IP are trusted for client IP extraction (env: TRUST_PROXY_HEADERS, default false).
+	// TrustProxyHeaders controls whether X-Forwarded-For / X-Real-IP are trusted for client IP extraction (env: TRUST_PROXY_HEADERS, default false; defaults to true on Vercel).
 	TrustProxyHeaders bool
 	// ProxyWhitelistFile optionally points to download_whitelist.txt to restrict proxy target domains (env: PROXY_WHITELIST_FILE).
 	ProxyWhitelistFile string
@@ -55,7 +56,8 @@ type Config struct {
 	// BilibiliSessionDir overrides the restricted local directory for persisted Bilibili Web sessions (env: BILIBILI_SESSION_DIR).
 	BilibiliSessionDir string
 	// BilibiliDownloadDir sets the jailed root directory for server-side Bilibili downloads
-	// (env: BILIBILI_DOWNLOAD_DIR, default ".downloads/bilibili"; set to "" or "off"/"false"/"none"/"disabled" to disable).
+	// (env: BILIBILI_DOWNLOAD_DIR, default ".downloads/bilibili"; disabled by default on Vercel read-only filesystems;
+	// set to "" or "off"/"false"/"none"/"disabled" to disable).
 	BilibiliDownloadDir string
 	// BilibiliDownloadConcurrency bounds simultaneous active Bilibili download tasks (env: BILIBILI_DOWNLOAD_CONCURRENCY, default 2, clamp 1..8).
 	BilibiliDownloadConcurrency int
@@ -93,6 +95,8 @@ func ConfigFromEnv() Config {
 		}
 	}
 
+	onVercel := isVercelRuntime()
+
 	parseTimeout := envDurationSeconds("PARSE_TIMEOUT_SEC", 25*time.Second)
 	authTimeout := envDurationSeconds("AUTH_TIMEOUT_SEC", 30*time.Second)
 	proxyTimeout := envDurationSeconds("PROXY_TIMEOUT_SEC", 300*time.Second)
@@ -102,7 +106,7 @@ func ConfigFromEnv() Config {
 	}
 	rps := envFloat("RATE_LIMIT_RPS", 30.0)
 	burst := envInt("RATE_LIMIT_BURST", 60)
-	trustProxy := envBool("TRUST_PROXY_HEADERS", false)
+	trustProxy := envBool("TRUST_PROXY_HEADERS", onVercel)
 
 	var suffixes []string
 	if rawSuffixes := strings.TrimSpace(os.Getenv("PROXY_ALLOWED_SUFFIXES")); rawSuffixes != "" {
@@ -114,12 +118,32 @@ func ConfigFromEnv() Config {
 	}
 
 	biliDownloadDir := bilibili.DefaultDownloadDir
+	if onVercel {
+		// Vercel deployment directories are read-only; disable disk-backed downloads unless explicitly configured.
+		biliDownloadDir = ""
+	}
 	if rawDir, ok := os.LookupEnv("BILIBILI_DOWNLOAD_DIR"); ok {
 		trimmedDir := strings.TrimSpace(rawDir)
 		if isBilibiliDownloadDisabledToken(trimmedDir) {
 			biliDownloadDir = ""
 		} else {
 			biliDownloadDir = trimmedDir
+		}
+	}
+
+	xhsSessionDir := strings.TrimSpace(os.Getenv("XHS_SESSION_DIR"))
+	douyinSessionDir := strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR"))
+	bilibiliSessionDir := strings.TrimSpace(os.Getenv("BILIBILI_SESSION_DIR"))
+	if onVercel {
+		// Vercel only guarantees writable ephemeral storage under os.TempDir() (/tmp).
+		if xhsSessionDir == "" {
+			xhsSessionDir = filepath.Join(os.TempDir(), "omniclip_sessions", "xiaohongshu")
+		}
+		if douyinSessionDir == "" {
+			douyinSessionDir = filepath.Join(os.TempDir(), "omniclip_sessions", "douyin")
+		}
+		if bilibiliSessionDir == "" {
+			bilibiliSessionDir = filepath.Join(os.TempDir(), "omniclip_sessions", "bilibili")
 		}
 	}
 	biliDownloadConcurrency := clampInt(
@@ -160,13 +184,13 @@ func ConfigFromEnv() Config {
 		TrustProxyHeaders:                 trustProxy,
 		ProxyWhitelistFile:                strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
 		ProxyAllowedSuffixes:              suffixes,
-		XHSSessionDir:                     strings.TrimSpace(os.Getenv("XHS_SESSION_DIR")),
+		XHSSessionDir:                     xhsSessionDir,
 		XHSBrowserBin:                     strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")),
 		XHSBrowserProxy:                   strings.TrimSpace(os.Getenv("XHS_BROWSER_PROXY")),
-		DouyinSessionDir:                  strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR")),
+		DouyinSessionDir:                  douyinSessionDir,
 		DouyinBrowserBin:                  strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
 		DouyinBrowserProxy:                strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
-		BilibiliSessionDir:                strings.TrimSpace(os.Getenv("BILIBILI_SESSION_DIR")),
+		BilibiliSessionDir:                bilibiliSessionDir,
 		BilibiliDownloadDir:               biliDownloadDir,
 		BilibiliDownloadConcurrency:       biliDownloadConcurrency,
 		BilibiliDownloadThreads:           biliDownloadThreads,
@@ -267,6 +291,10 @@ func isBilibiliDownloadDisabledToken(trimmed string) bool {
 	default:
 		return false
 	}
+}
+
+func isVercelRuntime() bool {
+	return envBool("VERCEL", false)
 }
 
 func envBool(key string, fallback bool) bool {

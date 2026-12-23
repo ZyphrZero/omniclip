@@ -27,7 +27,9 @@
 
 ```text
 omniclip/
-├── cmd/omniclip/              # 单二进制主程序入口（装配 13 平台、代理与优雅停机服务）
+├── cmd/
+│   ├── omniclip/              # 单二进制主程序入口（装配 13 平台、代理与优雅停机服务）
+│   └── server/                # Vercel Go Framework Preset 标准入口（监听 PORT）
 ├── internal/
 │   ├── contract/              # 3.0 JSON 契约（16 固定基础字段、失败 data:[]、东八区时间、文件大小格式化）
 │   ├── ssrf/                  # net/netip 公网地址校验、scheme-port 绑定、非法字符/混淆 IP 拦截、IP 锁定 DialContext
@@ -57,11 +59,13 @@ omniclip/
 │   ├── src/                   #   React 三大功能域 / 九子工作区组件、shadcn/ui 基础库与 3.0 API SDK
 │   ├── package.json           #   前端脚本（dev / lint / typecheck / build）
 │   └── vite.config.ts         #   Vite 8 配置（base: '/ui/'，outDir: '../internal/webui/static'）
-└── docs/
-    ├── openapi.yaml
-    ├── embed.go
-    ├── USAGE.md
-    └── 视频解析统一JSON格式3.0.md
+├── docs/
+│   ├── openapi.yaml
+│   ├── embed.go
+│   ├── USAGE.md
+│   └── 视频解析统一JSON格式3.0.md
+├── vercel.json                # Vercel Go 运行时配置（framework: go）
+└── .env.example               # 环境变量模板（含 API_KEY 与平台可选凭证）
 ```
 
 ---
@@ -108,6 +112,21 @@ cd web && npm install && npm run lint && npm run build
 - 本地前端热更新联调可先启动 Go 后端（默认 `:8080`），再在 `web/` 下执行 `npm run dev`（默认 `http://127.0.0.1:5173/ui/`，自动代理 `/api` 与 `/healthz` 至 `http://127.0.0.1:8080`）。
 - 前端构建完成后，`internal/webui` 继续通过 `//go:embed static` 将静态资源内嵌到单二进制中，执行 `CGO_ENABLED=0 go build` 即可产出零第三方 Go 依赖（`go.mod` 不变、无 `go.sum`）的独立可执行文件。
 
+### 5. 一键部署到 Vercel（通过环境变量配置 `API_KEY` 密钥）
+
+仓库根目录已提供 [`vercel.json`](../vercel.json)（声明 `"framework": "go"`）与 Vercel Go Framework Preset 标准入口 [`cmd/server/main.go`](../cmd/server/main.go)（自动读取 `PORT` 并内嵌 `/ui` 前端工作台与 `docs/openapi.yaml`），可通过下方按钮一键克隆并部署：
+
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip&project-name=omniclip&repository-name=omniclip&env=API_KEY&envDescription=%E8%AE%BE%E7%BD%AE%E6%9C%8D%E5%8A%A1%E8%AE%BF%E9%97%AE%E5%AF%86%E9%92%A5%20API_KEY%EF%BC%88%E7%94%A8%E4%BA%8E%E4%BF%9D%E6%8A%A4%E8%A7%A3%E6%9E%90%20API%E3%80%81%E6%B5%81%E5%BC%8F%E4%BB%A3%E7%90%86%E4%B8%8E%20Web%20%E5%B7%A5%E4%BD%9C%E5%8F%B0%EF%BC%9B%E5%A6%82%E9%9C%80%E5%B9%B3%E5%8F%B0%E7%99%BB%E5%BD%95%E6%80%81%EF%BC%8C%E5%8F%AF%E5%9C%A8%E9%83%A8%E7%BD%B2%E5%90%8E%E4%BA%8E%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E4%B8%AD%E8%A1%A5%E5%85%85%20BILIBILI_COOKIE%E3%80%81DOUYIN_COOKIE%20%E7%AD%89%EF%BC%89&envLink=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip%2Fblob%2Fmain%2Fdocs%2FUSAGE.md)
+
+- **配置访问密钥**：一键部署向导会引导填写 `API_KEY` 环境变量（也可在 Vercel 控制台 **Settings → Environment Variables** 随时修改并重新部署）。部署完成后：
+  - 打开 `https://<你的域名>.vercel.app/ui` 进入 Web 工作台，按提示输入 `API_KEY` 即可解锁全部解析与代理能力；
+  - API 请求通过 `X-API-Key: <API_KEY>`、`Authorization: Bearer <API_KEY>` 或 `?key=<API_KEY>` 鉴权；`/healthz` 与 `/openapi.yaml` 保持免鉴权。
+- **配置可选平台凭证与代理白名单**：如需在 Vercel 上使用登录态能力（B 站 1080P+/4K、抖音主页/评论、网易云无损、豆包直接视频分享等），可在项目环境变量中直接添加 `BILIBILI_COOKIE`、`DOUYIN_COOKIE`、`XIAOHONGSHU_COOKIE`、`REDNOTE_COOKIE`、`NETEASE_COOKIE`、`DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` 等（模板见 [`.env.example`](../.env.example)）。如需限制代理目标域名，建议使用 `PROXY_ALLOWED_SUFFIXES` 环境变量。
+- **Vercel 运行时自动适配说明（`VERCEL=1`）**：
+  - `TRUST_PROXY_HEADERS` 默认切换为 `true`（读取 Vercel 边缘覆写的 `X-Forwarded-For` / `X-Real-IP` 以按真实访客 IP 限流，显式设为 `false` 可覆盖）；
+  - `BILIBILI_DOWNLOAD_DIR` 默认关闭（避免在只读部署目录创建 `.downloads/bilibili` 导致冷启动失败；仍可通过 `/api/v1/proxy` 流式代理与纯 Go DASH 混流下载）；
+  - 扫码会话默认目录自动回落至 `<TempDir>/omniclip_sessions/<platform>`（Vercel 无本机 Chrome，不支持抖音/小红书 CDP 扫码；`/tmp` 跨实例冷启动不持久化，建议优先使用环境变量 Cookie）。
+
 ---
 
 ## 三、环境变量配置清单
@@ -127,7 +146,7 @@ cd web && npm install && npm run lint && npm run build
 | `MAX_PARSE_BODY_BYTES` | `4194304`（4 MiB） | 解析端点以及 B 站下载任务创建/恢复端点（`POST /api/v1/bilibili/downloads`、`POST /api/v1/bilibili/downloads/{id}/resume`）请求体字节上限（兼容客户端预提取的 `initial_state` 与多页离线 `comments_data` JSON；超限时返回 400 并提示通过该环境变量调整） |
 | `RATE_LIMIT_RPS` | `30` | 单客户端 IP 每秒令牌补充速率（设为 `0` 关闭限流；开启时 `/api/v1/auth/*/qrcode/create` 额外施加独立的 `0.2 RPS / Burst 3` 限流，`POST /api/v1/bilibili/downloads` 额外施加独立的 `1 RPS / Burst 10` 限流） |
 | `RATE_LIMIT_BURST` | `60` | 单客户端 IP 突发令牌桶容量；超限返回 `{"code":429,"msg":"...","data":[]}` |
-| `TRUST_PROXY_HEADERS` | `false` | 部署在受信任反向代理（Nginx/Cloudflare）后时设为 `true`，才信任 `X-Forwarded-For` / `X-Real-IP` 提取真实客户端 IP |
+| `TRUST_PROXY_HEADERS` | `false`（Vercel 默认 `true`） | 部署在受信任反向代理（Nginx/Cloudflare）后时设为 `true`，才信任 `X-Forwarded-For` / `X-Real-IP` 提取真实客户端 IP；在 Vercel 运行时（`VERCEL=1`）下默认开启，显式设为 `false` 可覆盖 |
 | `PROXY_WHITELIST_FILE` | 空（允许所有公网 80/443 域名） | 可选代理目标白名单文件路径（可直接指向仓库自带的 `download_whitelist.txt`） |
 | `PROXY_ALLOWED_SUFFIXES` | 空 | 可选逗号分隔的代理允许域名后缀，例如 `douyinvod.com,douyinpic.com,byteimg.com,ibytedtos.com,zjcdn.com,weibocdn.com,sinaimg.cn,bilivideo.com,xhscdn.com,rednotecdn.com` |
 | `LOG_LEVEL` | `info` | 结构化日志级别：`debug` / `info` / `warn` / `error` |
@@ -171,7 +190,7 @@ cd web && npm install && npm run lint && npm run build
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili` | 服务端 B 站下载产物、附属资源与 `.state/` 隔离目录（严格防路径穿越与符号链接逃逸，已加入 `.gitignore`；显式设为空串 `""` 或 `off`/`false`/`none`/`disabled` 可完全禁用服务端落盘下载，适合只读容器环境） |
+| `BILIBILI_DOWNLOAD_DIR` | `.downloads/bilibili`（Vercel 默认关闭） | 服务端 B 站下载产物、附属资源与 `.state/` 隔离目录（严格防路径穿越与符号链接逃逸，已加入 `.gitignore`；显式设为空串 `""` 或 `off`/`false`/`none`/`disabled` 可完全禁用服务端落盘下载，适合只读容器环境；Vercel 运行时未显式设置时自动禁用） |
 | `BILIBILI_DOWNLOAD_CONCURRENCY` | `2`（范围 `1..8`） | 同时活跃下载任务并发上限 |
 | `BILIBILI_DOWNLOAD_THREADS` | `4`（范围 `1..10`） | 单文件默认多线程 Range 分片并发数 |
 | `BILIBILI_DOWNLOAD_CHUNK_MB` | `4`（范围 `1..32`） | Range 分片块大小（MiB） |

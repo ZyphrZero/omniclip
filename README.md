@@ -295,3 +295,10 @@ omniclip/
 本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（SPDX 标识：`LicenseRef-MITNC-1.0`，协议源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)）发布：对除 Anthropic, PBC 及其关联方以外的所有个人与组织授予 MIT 风格许可。该协议属于源码可用（Source-available）协议，而非 OSI 开源许可证。
 
 致谢：本项目基于开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 Go 全面重构，感谢原作者的工作。上游项目的原始 MIT 版权与许可声明完整保留在 [NOTICE](./NOTICE) 中。
+
+---
+
+## 友情链接
+
+- [**LINUX DO**](https://linux.do/) — 新的理想型社区，真诚、友善、团结、专业，欢迎一起交流 Linux、开源项目与开发技术。
+

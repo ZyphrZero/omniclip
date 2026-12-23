@@ -3,7 +3,7 @@
   "framework": "go",
   "build": {
     "env": {
-      "GO_BUILD_FLAGS": "-ldflags '-s -w'"
+      "GO_BUILD_FLAGS": "-buildvcs=false -trimpath -ldflags '-s -w'"
     }
   }
 }

@@ -130,8 +130,12 @@ func TestVercelManifestAndEntrypointPresence(t *testing.T) {
 	if manifest.Framework != "go" {
 		t.Errorf("vercel.json framework = %q, want go", manifest.Framework)
 	}
-	if strings.TrimSpace(manifest.Build.Env["GO_BUILD_FLAGS"]) == "" {
+	buildFlags := strings.TrimSpace(manifest.Build.Env["GO_BUILD_FLAGS"])
+	if buildFlags == "" {
 		t.Errorf("vercel.json build.env.GO_BUILD_FLAGS should be configured")
+	}
+	if !strings.Contains(buildFlags, "-buildvcs=false") {
+		t.Errorf("vercel.json build.env.GO_BUILD_FLAGS = %q, must include -buildvcs=false to avoid Vercel git VCS stamping error (exit status 128)", buildFlags)
 	}
 
 	entrypointPath := filepath.Join("..", "..", "cmd", "server", "main.go")

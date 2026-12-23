@@ -149,7 +149,7 @@ Dark and light themes are supported. Deep-link to any sub-workspace via `/ui?vie
 
 ## Configuration
 
-Everything is configured through environment variables, and all of them are optional.
+Everything is configured through environment variables, and all of them are optional. For local runs, copy [`.env.example`](./.env.example) to `.env` in the working directory—OmniClip automatically loads `.env` at startup without overriding already-set OS, shell, or Vercel environment variables (`.env` / `.env.*` are excluded in `.gitignore` and `.vercelignore`).
 
 ### Server
 

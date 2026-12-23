@@ -131,7 +131,7 @@ cd web && npm install && npm run lint && npm run build
 
 ## 三、环境变量配置清单
 
-> **安全准则**：严禁在代码或配置文件中硬编码真实 Cookie 或密钥，所有凭证均通过环境变量或请求头动态注入。
+> **安全准则**：严禁在代码或配置文件中硬编码真实 Cookie 或密钥，所有凭证均通过环境变量或请求头动态注入。本地运行可直接复制 [`.env.example`](../.env.example) 为当前工作目录的 `.env`，服务启动时会自动读取且**不会覆盖**已设置的系统 / 终端 / Vercel 环境变量（`.env`、`.env.*` 已纳入 `.gitignore` 与 `.vercelignore`）。
 
 ### 1. 服务与中间件配置
 

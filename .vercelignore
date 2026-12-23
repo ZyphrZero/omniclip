@@ -11,6 +11,9 @@ dist
 *.test
 *.out
 *web_session*.json
+.env
+.env.*
+!.env.example
 
 # Pre-built Web Studio static assets are already embedded via internal/webui/static/
 web

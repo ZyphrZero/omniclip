@@ -25,8 +25,15 @@ func RunServer(ctx context.Context, onListen func(addr string)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	dotenvLoaded, dotenvErr := LoadDotEnv(".env")
+
 	logger := BuildLogger()
 	slog.SetDefault(logger)
+	if dotenvErr != nil {
+		logger.Warn("failed to load local .env file", slog.Any("error", dotenvErr))
+	} else if dotenvLoaded > 0 {
+		logger.Info("loaded environment variables from local .env", slog.Int("count", dotenvLoaded))
+	}
 
 	cfg := ConfigFromEnv()
 	httpClient := httpx.NewDefaultClient()

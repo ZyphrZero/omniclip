@@ -149,7 +149,7 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 
 ## 配置
 
-所有配置都通过环境变量完成，均为可选项。
+所有配置都通过环境变量完成，均为可选项。本地运行时可将 [`.env.example`](./.env.example) 复制为当前工作目录下的 `.env`，程序启动时会自动加载（**不会覆盖**系统、终端或 Vercel 平台已设置的环境变量；`.env` / `.env.*` 已加入 `.gitignore` 与 `.vercelignore` 防泄露）。
 
 ### 服务
 

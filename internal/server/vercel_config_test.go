@@ -120,6 +120,16 @@ func TestVercelManifestAndEntrypointPresence(t *testing.T) {
 		Build     struct {
 			Env map[string]string `json:"env"`
 		} `json:"build"`
+		Redirects []struct {
+			Source      string `json:"source"`
+			Destination string `json:"destination"`
+			Permanent   bool   `json:"permanent"`
+			Has         []struct {
+				Type  string `json:"type"`
+				Key   string `json:"key"`
+				Value string `json:"value"`
+			} `json:"has"`
+		} `json:"redirects"`
 	}
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("parse vercel.json: %v", err)
@@ -136,6 +146,16 @@ func TestVercelManifestAndEntrypointPresence(t *testing.T) {
 	}
 	if !strings.Contains(buildFlags, "-buildvcs=false") {
 		t.Errorf("vercel.json build.env.GO_BUILD_FLAGS = %q, must include -buildvcs=false to avoid Vercel git VCS stamping error (exit status 128)", buildFlags)
+	}
+	if len(manifest.Redirects) != 1 {
+		t.Fatalf("vercel.json redirects count = %d, want 1", len(manifest.Redirects))
+	}
+	redir := manifest.Redirects[0]
+	if redir.Source != "/" || redir.Destination != "/ui" || redir.Permanent {
+		t.Errorf("vercel.json redirect = %+v, want source=/ destination=/ui permanent=false", redir)
+	}
+	if len(redir.Has) != 1 || redir.Has[0].Type != "header" || redir.Has[0].Key != "accept" || redir.Has[0].Value != ".*text/html.*" {
+		t.Errorf("vercel.json redirect has = %+v, want browser accept text/html header guard", redir.Has)
 	}
 
 	entrypointPath := filepath.Join("..", "..", "cmd", "server", "main.go")

@@ -5,5 +5,19 @@
     "env": {
       "GO_BUILD_FLAGS": "-buildvcs=false -trimpath -ldflags '-s -w'"
     }
-  }
+  },
+  "redirects": [
+    {
+      "source": "/",
+      "has": [
+        {
+          "type": "header",
+          "key": "accept",
+          "value": ".*text/html.*"
+        }
+      ],
+      "destination": "/ui",
+      "permanent": false
+    }
+  ]
 }

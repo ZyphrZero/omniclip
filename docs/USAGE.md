@@ -119,8 +119,8 @@ cd web && npm install && npm run lint && npm run build
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip&project-name=omniclip&repository-name=omniclip&env=API_KEY&envDescription=%E8%AE%BE%E7%BD%AE%E6%9C%8D%E5%8A%A1%E8%AE%BF%E9%97%AE%E5%AF%86%E9%92%A5%20API_KEY%EF%BC%88%E7%94%A8%E4%BA%8E%E4%BF%9D%E6%8A%A4%E8%A7%A3%E6%9E%90%20API%E3%80%81%E6%B5%81%E5%BC%8F%E4%BB%A3%E7%90%86%E4%B8%8E%20Web%20%E5%B7%A5%E4%BD%9C%E5%8F%B0%EF%BC%9B%E5%A6%82%E9%9C%80%E5%B9%B3%E5%8F%B0%E7%99%BB%E5%BD%95%E6%80%81%EF%BC%8C%E5%8F%AF%E5%9C%A8%E9%83%A8%E7%BD%B2%E5%90%8E%E4%BA%8E%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E4%B8%AD%E8%A1%A5%E5%85%85%20BILIBILI_COOKIE%E3%80%81DOUYIN_COOKIE%20%E7%AD%89%EF%BC%89&envLink=https%3A%2F%2Fgithub.com%2FZyphrZero%2Fomniclip%2Fblob%2Fmain%2Fdocs%2FUSAGE.md)
 
 - **配置访问密钥**：一键部署向导会引导填写 `API_KEY` 环境变量（也可在 Vercel 控制台 **Settings → Environment Variables** 随时修改并重新部署）。部署完成后：
-  - 打开 `https://<你的域名>.vercel.app/ui` 进入 Web 工作台，按提示输入 `API_KEY` 即可解锁全部解析与代理能力；
-  - API 请求通过 `X-API-Key: <API_KEY>`、`Authorization: Bearer <API_KEY>` 或 `?key=<API_KEY>` 鉴权；`/healthz` 与 `/openapi.yaml` 保持免鉴权。
+  - 浏览器直接访问 `https://<你的域名>.vercel.app/` 会由 Vercel 边缘自动跳转至 `/ui` 进入全屏门禁页，输入 `API_KEY` 验证通过后即可解锁全部解析与代理能力；
+  - API 客户端请求 `/` 与 `/api/v1/*` 保持原有 JSON 契约，通过 `X-API-Key: <API_KEY>`、`Authorization: Bearer <API_KEY>` 或 `?key=<API_KEY>` 鉴权；`/healthz` 与 `/openapi.yaml` 保持免鉴权。
 - **配置可选平台凭证与代理白名单**：如需在 Vercel 上使用登录态能力（B 站 1080P+/4K、抖音主页/评论、网易云无损、豆包直接视频分享等），可在项目环境变量中直接添加 `BILIBILI_COOKIE`、`DOUYIN_COOKIE`、`XIAOHONGSHU_COOKIE`、`REDNOTE_COOKIE`、`NETEASE_COOKIE`、`DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` 等（模板见 [`.env.example`](../.env.example)）。如需限制代理目标域名，建议使用 `PROXY_ALLOWED_SUFFIXES` 环境变量。
 - **Vercel 运行时自动适配说明（`VERCEL=1`）**：
   - `TRUST_PROXY_HEADERS` 默认切换为 `true`（读取 Vercel 边缘覆写的 `X-Forwarded-For` / `X-Real-IP` 以按真实访客 IP 限流，显式设为 `false` 可覆盖）；

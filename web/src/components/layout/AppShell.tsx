@@ -1,6 +1,10 @@
 import { useState, type ReactNode } from 'react'
-import { KeyRound, Lock, Menu, Moon, Sun } from 'lucide-react'
+import { KeyRound, Menu, Moon, Sun } from 'lucide-react'
 
+import {
+  GITHUB_REPO_URL,
+  GitHubMarkIcon,
+} from '@/components/icons/github-link'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -34,8 +38,6 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
     navigate,
     hasCredentials,
     authRequired,
-    serverAuthEnabled,
-    lockWorkspace,
     openApiKeyPrompt,
     openCredentialsSettings,
     healthStatus,
@@ -150,19 +152,22 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                   ) : null}
                 </Button>
 
-                {serverAuthEnabled && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={lockWorkspace}
-                    aria-label="锁定工作台并清除访问密钥"
-                    title="锁定工作台并清除当前标签页密钥"
-                    className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+                <Button
+                  asChild
+                  variant="ghost"
+                  size="icon-sm"
+                  className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+                >
+                  <a
+                    href={GITHUB_REPO_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label="访问 GitHub 开源仓库"
+                    title="GitHub 开源仓库 · ZyphrZero/omniclip"
                   >
-                    <Lock className="size-4" />
-                  </Button>
-                )}
+                    <GitHubMarkIcon className="size-4" />
+                  </a>
+                </Button>
 
                 <Button
                   type="button"

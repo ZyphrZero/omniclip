@@ -13,6 +13,10 @@ import {
   WifiOff,
 } from 'lucide-react'
 
+import {
+  GITHUB_REPO_URL,
+  GitHubMarkIcon,
+} from '@/components/icons/github-link'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -74,8 +78,25 @@ export function AuthGateScreen() {
         <div className="ambient-grid" />
       </div>
 
-      {/* Top-Right Theme Switcher */}
-      <div className="fixed top-4 right-4 z-10">
+      {/* Top-Right GitHub Link & Theme Switcher */}
+      <div className="fixed top-4 right-4 z-10 flex items-center gap-2">
+        <Button
+          asChild
+          variant="ghost"
+          size="icon-sm"
+          className="border border-[var(--border-subtle)] bg-[var(--bg-surface)] backdrop-blur-xl"
+        >
+          <a
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="访问 GitHub 开源仓库"
+            title="GitHub 开源仓库 · ZyphrZero/omniclip"
+          >
+            <GitHubMarkIcon className="size-4" />
+          </a>
+        </Button>
+
         <Button
           type="button"
           variant="ghost"

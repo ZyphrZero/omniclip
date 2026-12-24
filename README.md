@@ -4,7 +4,7 @@
   <p><strong>多站聚合的无水印媒体解析服务</strong></p>
   <p>一个链接或一段分享口令，拿到视频、原图、实况、音乐的无水印直链 · 纯 Go 单二进制 · 内置 Web 工作台</p>
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MITNC-1.0 License" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="GPLv3 License" /></a>
     <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+" /></a>
     <a href="./go.mod"><img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-brightgreen" alt="Zero Dependencies" /></a>
     <a href="./docs/视频解析统一JSON格式3.0.md"><img src="https://img.shields.io/badge/JSON%20Contract-v3.0-blue" alt="JSON Format 3.0" /></a>
@@ -301,7 +301,7 @@ omniclip/
 
 ## 贡献规范
 
-> **禁止使用 Claude 模型提交代码**：本项目严禁使用 Anthropic 的 Claude 系列模型及相关工具（包括但不限于 Claude、Claude Code 等）生成、修改或提交代码、文档与 Pull Request。详情及提交前检查要求见 [CONTRIBUTING.md](./CONTRIBUTING.md)。
+欢迎提交 Issue 或 Pull Request 参与共建。提交代码前请先阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 中的开发约定与提交前检查要求。
 
 ## 免责声明
 
@@ -311,7 +311,7 @@ omniclip/
 
 ## 许可证与致谢
 
-本项目采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（SPDX 标识：`LicenseRef-MITNC-1.0`，协议源自 [the-shop/mitnc](https://github.com/the-shop/mitnc)）发布：对除 Anthropic, PBC 及其关联方以外的所有个人与组织授予 MIT 风格许可。该协议属于源码可用（Source-available）协议，而非 OSI 开源许可证。
+本项目采用 **[GNU General Public License v3.0 (GPL-3.0-only)](./LICENSE)** 开源许可证发布（SPDX 标识：`GPL-3.0-only`）。
 
 致谢：本项目基于开源项目 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos) 使用 Go 全面重构，感谢原作者的工作。上游项目的原始 MIT 版权与许可声明完整保留在 [NOTICE](./NOTICE) 中。
 

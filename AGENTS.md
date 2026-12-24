@@ -8,7 +8,6 @@ Repository guide for coding agents working in **OmniClip (聚影)** — a zero-d
 
 - **Zero third-party Go dependencies**: `go.mod` (`go 1.27`) uses the Go standard library only. Do **not** add external modules to `go.mod` or create a `go.sum`.
 - **Single static binary**: The service must build cleanly with `CGO_ENABLED=0` and embed all runtime assets (`internal/webui/static` and `docs/openapi.yaml`) via `//go:embed`.
-- **No Claude-generated submissions** (`CONTRIBUTING.md` / `MITNC-1.0`): Using Anthropic Claude models or Claude-based tools to generate, modify, or submit code/docs/PRs—or adding Claude `Co-Authored-By` trailers—is strictly prohibited.
 - **No committed secrets**: Never hardcode or commit real cookies, tokens, API keys, or local session files (`.sessions/`, `*web_session*.json`).
 
 ---

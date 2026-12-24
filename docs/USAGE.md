@@ -170,9 +170,9 @@ cd web && npm install && npm run lint && npm run build
 | `DOUBAO_TOKEN_SUPPLEMENT` | `doubao` | 对话免填 / 视频分享二选一 | 豆包 `x-tt-token-supplement` 凭证值（等价于 `DOUBAO_COOKIE`，单次请求也可通过请求头 `X-Tt-Token-Supplement` 传入） |
 | `JIMENG_COOKIE` | `jimeng` | 可选 | 即梦 AI 备用 Cookie |
 
-### 3. Web 扫码登录与无头浏览器配置（抖音 / 小红书 / 哔哩哔哩）
+### 3. Web 扫码登录与无头浏览器配置（抖音 / 小红书 / 哔哩哔哩 / 网易云音乐）
 
-> **零额外依赖**：抖音与小红书 Web 扫码登录通过纯 Go 标准库 RFC 6455 本地回环 CDP 客户端驱动本机已安装的 Chrome / Chromium / Edge；**哔哩哔哩直接对接官方原生 Passport 二维码接口并由纯 Go 标准库渲染 PNG，无需本机浏览器即可使用**。默认单作品解析**不启动浏览器**；持久化会话文件均以 `0700` 目录 + `0600` 原子替换保存在用户配置目录（绝不写入代码仓库，且 API 响应与日志永不暴露原始 Cookie 值）。
+> **零额外依赖**：抖音与小红书 Web 扫码登录通过纯 Go 标准库 RFC 6455 本地回环 CDP 客户端驱动本机已安装的 Chrome / Chromium / Edge；**哔哩哔哩与网易云音乐直接对接官方原生二维码接口并由纯 Go 标准库渲染 PNG，无需本机浏览器即可使用**。默认单作品解析**不启动浏览器**；持久化会话文件均以 `0700` 目录 + `0600` 原子替换保存在用户配置目录（绝不写入代码仓库，且 API 响应与日志永不暴露原始 Cookie 值）。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -183,6 +183,7 @@ cd web && npm install && npm run lint && npm run build
 | `XHS_BROWSER_BIN` | 自动探测本机 Chrome / Chromium / Edge | 指定小红书扫码登录与登录态评论抓取使用的浏览器可执行文件路径 |
 | `XHS_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 小红书无头浏览器代理模式：`""`/`direct`、`system` 或显式代理 URL |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩 Web 扫码登录会话（`web_session.json`）本地持久化目录（原生官方接口，无需配置浏览器） |
+| `NETEASE_SESSION_DIR` | `<UserConfigDir>/omniclip/netease` | 网易云音乐扫码登录会话（`web_session.json`）本地持久化目录（原生 EAPI 接口，无需配置浏览器） |
 
 ### 4. B 站服务端高速下载引擎配置（双模式：FFmpeg + 纯 Go fMP4 降级）
 
@@ -323,9 +324,9 @@ curl -H "Range: bytes=0-1048575" -o part.mp4 \
 curl -OJ "http://127.0.0.1:8080/api/v1/proxy?proxyurl=aHR0cHM6Ly9mLnZpZGVvLndlaWJvY2RuLmNvbS94eHgu...&type=weibo&dl=1"
 ```
 
-### 4. Web 扫码登录与持久化会话管理（抖音 `douyin`/`dy`/`iesdouyin`、小红书 `xiaohongshu`/`xhs`/`xhsjx`/`rednote` & 哔哩哔哩 `bilibili`/`bili`/`b23`/`bili2233`）
+### 4. Web 扫码登录与持久化会话管理（抖音 `douyin`/`dy`/`iesdouyin`、小红书 `xiaohongshu`/`xhs`/`xhsjx`/`rednote`、哔哩哔哩 `bilibili`/`bili`/`b23`/`bili2233` & 网易云音乐 `netease`/`wyy`/`music163`）
 
-所有 `/api/v1/auth/{platform}/*` 端点均自动添加 `Cache-Control: no-store` 头，并遵循全局 `X-API-Key` 鉴权与 IP 限流规则；此外，`/qrcode/create` 在开启限流时额外受独立 per-IP 防滥用限流（`0.2 RPS / Burst 3`）保护，且未配置 `API_KEY` 时所有 `/api/v1/auth/*` 端点**不下发** `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拒绝携带 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 的跨站请求。其中哔哩哔哩（`/api/v1/auth/bilibili/*`，别名 `bili`/`b23`/`bili2233`）走原生官方 Passport HTTP 接口并由纯标准库生成标准 QR PNG，**无需本机浏览器**，默认有效期 `180` 秒，登录成功后自动持久化至 `BILIBILI_SESSION_DIR/web_session.json` 并复用于 B 站高画质解析。以下以抖音（`/api/v1/auth/douyin/*`，亦可使用别名 `/api/v1/auth/dy/*`、`/api/v1/auth/iesdouyin/*`）为例：
+所有 `/api/v1/auth/{platform}/*` 端点均自动添加 `Cache-Control: no-store` 头，并遵循全局 `X-API-Key` 鉴权与 IP 限流规则；此外，`/qrcode/create` 在开启限流时额外受独立 per-IP 防滥用限流（`0.2 RPS / Burst 3`）保护，且未配置 `API_KEY` 时所有 `/api/v1/auth/*` 端点**不下发** `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拒绝携带 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 的跨站请求。其中哔哩哔哩（`/api/v1/auth/bilibili/*`，别名 `bili`/`b23`/`bili2233`）与网易云音乐（`/api/v1/auth/netease/*`，别名 `wyy`/`music163`）均走原生官方 HTTP 接口并由纯标准库生成标准 QR PNG，**无需本机浏览器**，默认有效期 `180` 秒，登录成功后自动持久化至各自 `*_SESSION_DIR/web_session.json` 并复用于高画质/无损解析。以下以抖音（`/api/v1/auth/douyin/*`，亦可使用别名 `/api/v1/auth/dy/*`、`/api/v1/auth/iesdouyin/*`）为例：
 
 1. **创建扫码会话并获取二维码（`GET|POST /api/v1/auth/douyin/qrcode/create`）**：
    ```bash

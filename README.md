@@ -177,19 +177,20 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | `DOUYIN_COOKIE` | 抖音 / 抖音主页 | 主页拉取与评论提取的备用登录态（优先级：请求 Cookie > 扫码会话 > 此变量） |
 | `XIAOHONGSHU_COOKIE` / `REDNOTE_COOKIE` | 小红书 / RedNote | 两个域名的 Cookie 严格隔离 |
 | `BILIBILI_COOKIE` | 哔哩哔哩 | 含 `SESSDATA` 时解锁 1080P+（优先级：请求 Cookie > 扫码会话 > 此变量） |
-| `NETEASE_COOKIE` | 网易云音乐 | 含 `MUSIC_U` 时解锁无损 / Hi-Res / 母带 |
+| `NETEASE_COOKIE` | 网易云音乐 | 含 `MUSIC_U` 时解锁无损 / Hi-Res / 母带（优先级：请求 Cookie > 扫码会话 > 此变量） |
 | `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` | 豆包 | 直接视频分享二选一；对话分享无需配置 |
 | `WEIBO_COOKIE`、`KUAISHOU_COOKIE`、`TOUTIAO_COOKIE`、`JIMENG_COOKIE` | 对应平台 | 可选备用 Cookie |
 
 ### 扫码登录与浏览器
 
-抖音与小红书扫码登录通过标准库实现的 CDP 客户端驱动本机浏览器，不需要 Node.js 或 Playwright；哔哩哔哩直连原生官方接口并用纯标准库生成二维码，无需浏览器。普通单作品解析不会启动浏览器。
+抖音与小红书扫码登录通过标准库实现的 CDP 客户端驱动本机浏览器，不需要 Node.js 或 Playwright；哔哩哔哩与网易云音乐直连原生官方接口并用纯标准库生成二维码，无需浏览器。普通单作品解析不会启动浏览器。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `DOUYIN_SESSION_DIR` | `<UserConfigDir>/omniclip/douyin` | 抖音会话保存目录（目录 `0700`、文件 `0600`） |
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | 小红书会话保存目录 |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩会话保存目录（原生接口，无需浏览器） |
+| `NETEASE_SESSION_DIR` | `<UserConfigDir>/omniclip/netease` | 网易云音乐会话保存目录（原生接口，无需浏览器） |
 | `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | 自动探测 | 指定浏览器可执行文件路径 |
 | `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | 浏览器代理：`direct`、`system` 或代理 URL |
 

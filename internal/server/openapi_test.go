@@ -16,6 +16,7 @@ import (
 
 	"github.com/ZyphrZero/omniclip/docs"
 	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
+	"github.com/ZyphrZero/omniclip/internal/platforms/netease"
 )
 
 func TestOpenAPISpecEndpoints(t *testing.T) {
@@ -525,6 +526,10 @@ func TestOpenAPISpecValidityRefsRoutesAndPlatforms(t *testing.T) {
 	assertStructMatchesOpenAPISchema(t, schemas, "BilibiliDownloadSummary", reflect.TypeFor[bilibili.DownloadSummary](), true)
 	assertStructMatchesOpenAPISchema(t, schemas, "AuthSessionInfo", reflect.TypeFor[bilibili.AuthSessionInfo](), true)
 	assertStructMatchesOpenAPISchema(t, schemas, "AuthUserSummary", reflect.TypeFor[bilibili.AuthUserSummary](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "AuthSessionInfo", reflect.TypeFor[netease.AuthSessionInfo](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "AuthUserSummary", reflect.TypeFor[netease.AuthUserSummary](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "QRCodeCreateResult", reflect.TypeFor[netease.QRCodeCreateResult](), true)
+	assertStructMatchesOpenAPISchema(t, schemas, "QRCodeStatusResult", reflect.TypeFor[netease.QRCodeStatusResult](), true)
 
 	// 7. Verify critical schema/parameter parity fixes (ParseFormatQuery, threads.minimum, urls.maxItems, /file 200 anyOf).
 	fmtParam, _ := params["ParseFormatQuery"].(map[string]any)

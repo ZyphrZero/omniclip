@@ -177,19 +177,20 @@ A single request can override these with the `X-Platform-Cookie`, `X-Rednote-Coo
 | `DOUYIN_COOKIE` | Douyin / Douyin profile | Fallback login for profile fetching and comments (priority: request cookie > QR session > this variable) |
 | `XIAOHONGSHU_COOKIE` / `REDNOTE_COOKIE` | Xiaohongshu / RedNote | Strictly isolated per domain |
 | `BILIBILI_COOKIE` | Bilibili | With `SESSDATA`, unlocks 1080P+ (priority: request cookie > QR session > this variable) |
-| `NETEASE_COOKIE` | NetEase Cloud Music | With `MUSIC_U`, unlocks lossless / Hi-Res / master |
+| `NETEASE_COOKIE` | NetEase Cloud Music | With `MUSIC_U`, unlocks lossless / Hi-Res / master (priority: request cookie > QR session > this variable) |
 | `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` | Doubao | Either one for direct video shares; not needed for chat shares |
 | `WEIBO_COOKIE`, `KUAISHOU_COOKIE`, `TOUTIAO_COOKIE`, `JIMENG_COOKIE` | Respective platform | Optional fallback cookies |
 
 ### QR login & browser
 
-Douyin and Xiaohongshu QR login drives the local browser through a CDP client built on the standard library, with no Node.js or Playwright required; Bilibili uses its native Passport API with a pure-stdlib QR PNG generator and needs no browser at all. Regular single parsing never starts a browser.
+Douyin and Xiaohongshu QR login drives the local browser through a CDP client built on the standard library, with no Node.js or Playwright required; Bilibili and NetEase Cloud Music use native official APIs with a pure-stdlib QR PNG generator and need no browser at all. Regular single parsing never starts a browser.
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DOUYIN_SESSION_DIR` | `<UserConfigDir>/omniclip/douyin` | Douyin session directory (directory `0700`, files `0600`) |
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | Xiaohongshu session directory |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | Bilibili session directory (native API, no browser required) |
+| `NETEASE_SESSION_DIR` | `<UserConfigDir>/omniclip/netease` | NetEase Cloud Music session directory (native API, no browser required) |
 | `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | auto-detected | Path to the browser executable |
 | `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | Browser proxy: `direct`, `system` or a proxy URL |
 

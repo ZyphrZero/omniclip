@@ -48,6 +48,8 @@ func RunServer(ctx context.Context, onListen func(addr string)) error {
 		DouyinBrowserProxy:      cfg.DouyinBrowserProxy,
 		EnableBilibiliQRAuth:    true,
 		BilibiliSessionDir:      cfg.BilibiliSessionDir,
+		EnableNeteaseQRAuth:     true,
+		NeteaseSessionDir:       cfg.NeteaseSessionDir,
 	})
 
 	srv, err := New(Dependencies{

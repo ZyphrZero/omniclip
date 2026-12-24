@@ -987,6 +987,75 @@ func TestSecurityE2E_BilibiliQRAuthCrossSiteBlockingAndRateLimit(t *testing.T) {
 	}
 }
 
+func TestSecurityE2E_NeteaseQRAuthCrossSiteBlockingAndRateLimit(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.Header.Get(httpxtest.HeaderOriginalHost) == "interface3.music.163.com" && r.URL.Path == "/eapi/login/qrcode/unikey" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":   200,
+				"unikey": "sec_netease_unikey",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstream.Close()
+
+	reg := NewDefaultRegistryWithOptions(httpxtest.NewHostRewriteClient(upstream), RegistryOptions{
+		EnableNeteaseQRAuth: true,
+		NeteaseSessionDir:   t.TempDir(),
+	})
+	srv, err := New(Dependencies{
+		Config: Config{
+			APIKey:         "",
+			RateLimitRPS:   30,
+			RateLimitBurst: 60,
+		},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	h := srv.Handler()
+
+	// Cross-site request to /api/v1/auth/netease/qrcode/create is blocked with HTTP 403 and 0 upstream calls.
+	crossReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/netease/qrcode/create", nil)
+	crossReq.RemoteAddr = "198.51.100.11:1234"
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossRec := httptest.NewRecorder()
+	h.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden || !strings.Contains(crossRec.Body.String(), `"code":401`) || upstreamHits.Load() != 0 {
+		t.Fatalf("expected 403 cross-site block with 0 upstream hits, got status=%d hits=%d body=%s",
+			crossRec.Code, upstreamHits.Load(), crossRec.Body.String())
+	}
+
+	// Dedicated QR-create per-IP rate limiter trips on the 4th request without hitting interface3.music.163.com.
+	const ip = "198.51.100.78:4321"
+	for i := 1; i <= 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/wyy/qrcode/create", nil)
+		req.RemoteAddr = ip
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if !strings.Contains(rec.Body.String(), `"code":200`) {
+			t.Fatalf("netease qrcode/create #%d expected 200, got %s", i, rec.Body.String())
+		}
+		if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatalf("unexpected wildcard ACAO without API_KEY: %q", rec.Header().Get("Access-Control-Allow-Origin"))
+		}
+	}
+	req4 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/wyy/qrcode/create", nil)
+	req4.RemoteAddr = ip
+	rec4 := httptest.NewRecorder()
+	h.ServeHTTP(rec4, req4)
+	if !strings.Contains(rec4.Body.String(), `"code":429`) || upstreamHits.Load() != 3 {
+		t.Fatalf("expected 4th netease qrcode/create rate limited with 3 upstream hits, got hits=%d body=%s",
+			upstreamHits.Load(), rec4.Body.String())
+	}
+}
+
 func TestSecurityE2E_BilibiliDownloadCrossSiteAuthAndPathJail(t *testing.T) {
 	const (
 		secretSessData = "secret_bili_dl_sess_987654321"

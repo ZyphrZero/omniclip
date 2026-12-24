@@ -116,6 +116,7 @@ func TestRunStartupAndContextCancelGracefulShutdown(t *testing.T) {
 	t.Setenv("DOUYIN_SESSION_DIR", filepath.Join(tempRoot, "dy-sess"))
 	t.Setenv("XHS_SESSION_DIR", filepath.Join(tempRoot, "xhs-sess"))
 	t.Setenv("BILIBILI_SESSION_DIR", filepath.Join(tempRoot, "bili-sess"))
+	t.Setenv("NETEASE_SESSION_DIR", filepath.Join(tempRoot, "netease-sess"))
 	t.Setenv("LOG_LEVEL", "error")
 	t.Setenv("LOG_FORMAT", "text")
 

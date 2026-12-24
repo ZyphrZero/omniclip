@@ -42,21 +42,122 @@ var levelLabels = map[string]string{
 	"jymaster": "超清母带",
 }
 
-// Parser implements registry.Parser for NetEase Cloud Music (网易云音乐).
-type Parser struct {
-	client     *httpx.Client
-	apiBaseURL string
+// Options configures endpoints, optional native QR-code login, and local session persistence
+// for the NetEase Cloud Music parser.
+type Options struct {
+	Client       *httpx.Client
+	APIBaseURL   string
+	EnableQRAuth bool
+	SessionDir   string
 }
 
-// New constructs a NetEase Cloud Music Parser. When client is nil, httpx.NewDefaultClient() is used.
+// Parser implements registry.Parser for NetEase Cloud Music (网易云音乐).
+type Parser struct {
+	client       *httpx.Client
+	apiBaseURL   string
+	enableQRAuth bool
+	sessionStore *SessionStore
+	qrAuth       *qrAuthCoordinator
+}
+
+// New constructs a hermetic NetEase Cloud Music Parser. When client is nil, httpx.NewDefaultClient() is used.
 func New(client *httpx.Client) *Parser {
+	return NewWithOptions(Options{Client: client})
+}
+
+// NewWithOptions constructs a NetEase Cloud Music Parser with custom endpoints, QR login, and session persistence options.
+func NewWithOptions(opts Options) *Parser {
+	client := opts.Client
 	if client == nil {
 		client = httpx.NewDefaultClient()
 	}
-	return &Parser{
-		client:     client,
-		apiBaseURL: defaultAPIBaseURL,
+	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
+	if apiBase == "" {
+		apiBase = defaultAPIBaseURL
 	}
+
+	var store *SessionStore
+	if opts.EnableQRAuth || strings.TrimSpace(opts.SessionDir) != "" {
+		store = newSessionStore(opts.SessionDir)
+	}
+	var qrAuth *qrAuthCoordinator
+	if opts.EnableQRAuth {
+		qrAuth = newQRAuthCoordinator(client, apiBase, store)
+	}
+
+	return &Parser{
+		client:       client,
+		apiBaseURL:   apiBase,
+		enableQRAuth: opts.EnableQRAuth,
+		sessionStore: store,
+		qrAuth:       qrAuth,
+	}
+}
+
+// Close releases background timers held by active NetEase Cloud Music QR-code login sessions.
+func (p *Parser) Close() error {
+	if p != nil && p.qrAuth != nil {
+		return p.qrAuth.Close()
+	}
+	return nil
+}
+
+// SessionStore exposes the NetEase Cloud Music SessionStore (nil when QR auth and SessionDir are disabled).
+func (p *Parser) SessionStore() *SessionStore {
+	if p == nil {
+		return nil
+	}
+	return p.sessionStore
+}
+
+// CreateAuthQRCode starts a NetEase Cloud Music QR-code login session via the native EAPI interface.
+func (p *Parser) CreateAuthQRCode(ctx context.Context, site string) (any, error) {
+	if p == nil || !p.enableQRAuth || p.qrAuth == nil {
+		return nil, contract.ErrInternal("当前实例未启用网易云音乐扫码登录能力")
+	}
+	return p.qrAuth.CreateQRCode(ctx, site)
+}
+
+// GetAuthQRCodeStatus polls the active NetEase QR-code login session and persists credentials upon confirmation.
+func (p *Parser) GetAuthQRCodeStatus(ctx context.Context, sessionID string) (any, error) {
+	if p == nil || !p.enableQRAuth || p.qrAuth == nil {
+		return nil, contract.ErrInternal("当前实例未启用网易云音乐扫码登录能力")
+	}
+	return p.qrAuth.GetQRCodeStatus(ctx, sessionID)
+}
+
+// GetAuthQRCodeImage returns raw quiet-zone padded PNG bytes for an active NetEase QR-code login session.
+func (p *Parser) GetAuthQRCodeImage(sessionID string) ([]byte, error) {
+	if p == nil || !p.enableQRAuth || p.qrAuth == nil {
+		return nil, contract.ErrInternal("当前实例未启用网易云音乐扫码登录能力")
+	}
+	return p.qrAuth.GetQRCodeImage(sessionID)
+}
+
+// GetAuthSession returns non-sensitive metadata for the current authenticated NetEase Cloud Music session.
+func (p *Parser) GetAuthSession() any {
+	if p == nil || p.sessionStore == nil {
+		return AuthSessionInfo{
+			Scopes:           []string{},
+			CookieNames:      []string{},
+			BrowserAvailable: true,
+		}
+	}
+	return p.sessionStore.Info()
+}
+
+// LogoutAuthSession cancels active QR sessions and clears both in-memory and disk persisted NetEase credentials.
+func (p *Parser) LogoutAuthSession() error {
+	if p == nil {
+		return nil
+	}
+	if p.qrAuth != nil {
+		return p.qrAuth.Logout()
+	}
+	if p.sessionStore != nil {
+		return p.sessionStore.Clear()
+	}
+	return nil
 }
 
 // Info returns platform registration metadata for NetEase Cloud Music.
@@ -87,7 +188,7 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		return nil, err
 	}
 
-	cookieHeader := resolveCookieHeader(req)
+	cookieHeader := p.resolveCookieHeader(strings.TrimRight(p.apiBaseURL, "/")+"/eapi/song/enhance/player/url/v1", req)
 
 	var (
 		wg        sync.WaitGroup
@@ -388,54 +489,22 @@ func extractSongIDFromString(raw string) string {
 	return ""
 }
 
-// resolveCookieHeader builds the Cookie header from request parameter/header or NETEASE_COOKIE env var.
-// No real credentials are ever hardcoded in source code.
-func resolveCookieHeader(req *registry.ParseRequest) string {
-	raw := strings.TrimSpace(req.Cookie)
-	if raw == "" {
-		raw = req.Param("cookie", "")
-	}
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("NETEASE_COOKIE"))
-	}
-
-	pairs := []string{"os=pc", "appver=8.9.75"}
-	if raw == "" {
-		return strings.Join(pairs, "; ")
-	}
-
-	// Support passing either a bare MUSIC_U token value or a semicolon-separated Cookie string.
-	if !strings.Contains(raw, "=") {
-		pairs = append(pairs, "MUSIC_U="+raw)
-		return strings.Join(pairs, "; ")
-	}
-
-	seen := map[string]bool{}
-	custom := make([]string, 0, 4)
-	for _, part := range strings.Split(raw, ";") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+// resolveCookieHeader builds the Cookie header with priority:
+// request Cookie/param -> persisted QR SessionStore -> NETEASE_COOKIE env var -> anonymous defaults.
+// Strictly gated by shareurl.AllowsCredentials("netease", targetURL). No real credentials are ever hardcoded.
+func (p *Parser) resolveCookieHeader(targetURL string, req *registry.ParseRequest) string {
+	var raw string
+	if req != nil {
+		raw = strings.TrimSpace(req.Cookie)
+		if raw == "" {
+			raw = req.Param("cookie", "")
 		}
-		kv := strings.SplitN(part, "=", 2)
-		if len(kv) != 2 {
-			continue
-		}
-		k := strings.TrimSpace(kv[0])
-		v := strings.TrimSpace(kv[1])
-		if k == "" || v == "" {
-			continue
-		}
-		seen[strings.ToLower(k)] = true
-		custom = append(custom, k+"="+v)
 	}
-	if !seen["os"] {
-		custom = append(custom, "os=pc")
+	var store *SessionStore
+	if p != nil {
+		store = p.sessionStore
 	}
-	if !seen["appver"] {
-		custom = append(custom, "appver=8.9.75")
-	}
-	return strings.Join(custom, "; ")
+	return ResolveNeteaseCookieHeader(targetURL, raw, store, os.Getenv("NETEASE_COOKIE"))
 }
 
 type eapiHeaderConfig struct {

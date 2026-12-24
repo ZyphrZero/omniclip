@@ -1944,3 +1944,188 @@ func TestDefaultRegistryBilibiliQRAuthRoutesAndParseReuseEndToEnd(t *testing.T) 
 		t.Fatalf("expected qn=80 after logout, got %q", qn)
 	}
 }
+
+func TestDefaultRegistryNeteaseQRAuthRoutesAndParseReuseEndToEnd(t *testing.T) {
+	t.Setenv("NETEASE_SESSION_DIR", "/tmp/netease_sess_test")
+	cfg := ConfigFromEnv()
+	if cfg.NeteaseSessionDir != "/tmp/netease_sess_test" {
+		t.Fatalf("ConfigFromEnv().NeteaseSessionDir = %q, want /tmp/netease_sess_test", cfg.NeteaseSessionDir)
+	}
+	t.Setenv("NETEASE_SESSION_DIR", "")
+	t.Setenv("NETEASE_COOKIE", "")
+
+	const (
+		wyyUnikey = "srv_e2e_secret_wyy_unikey_001"
+		wyyMusicU = "srv_e2e_secret_music_u_99887766"
+		wyyCSRF   = "srv_e2e_wyy_csrf_332211"
+	)
+	var (
+		pollStep   atomic.Int32
+		lastPlayCk atomic.Value
+	)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost != "interface3.music.163.com" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/eapi/login/qrcode/unikey":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":   200,
+				"unikey": wyyUnikey,
+			})
+		case "/eapi/login/qrcode/client/login":
+			switch pollStep.Load() {
+			case 0:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 801, "message": "等待扫码"})
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 802, "message": "授权中"})
+			default:
+				http.SetCookie(w, &http.Cookie{Name: "MUSIC_U", Value: wyyMusicU, Domain: ".music.163.com", Path: "/", MaxAge: 3600, HttpOnly: true, Secure: true})
+				http.SetCookie(w, &http.Cookie{Name: "__csrf", Value: wyyCSRF, Domain: ".music.163.com", Path: "/", MaxAge: 3600})
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 803, "message": "授权登陆成功"})
+			}
+		case "/eapi/nuser/account/get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    200,
+				"account": map[string]any{"id": 665544, "anonimousUser": false},
+				"profile": map[string]any{"userId": 665544, "nickname": "网易云端到端用户", "avatarUrl": "http://p1.music.126.net/e2e_wyy.jpg"},
+			})
+		case "/eapi/logout":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200})
+		case "/eapi/song/enhance/player/url/v1":
+			lastPlayCk.Store(r.Header.Get("Cookie"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200,
+				"data": []map[string]any{{
+					"id": 1901371647, "url": "https://m801.music.126.net/e2e_ok.flac", "br": 999000, "size": 20480000, "type": "flac", "level": "lossless", "time": 240000,
+				}},
+			})
+		case "/api/v3/song/detail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":  200,
+				"songs": []map[string]any{{"id": 1901371647, "name": "端到端单曲", "dt": 240000, "ar": []map[string]any{{"id": 1, "name": "测试歌手"}}, "al": map[string]any{"id": 2, "name": "测试专辑", "picUrl": "https://p1.music.126.net/e2e_cover.jpg"}}},
+			})
+		case "/api/song/lyric":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "lrc": map[string]any{"lyric": "[00:00.00] ok"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+
+	// 1. Default hermetic registry (EnableNeteaseQRAuth=false): session returns 200 logged_in=false, qrcode/create returns 500 disabled.
+	disabledSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: NewDefaultRegistry(httpxtest.NewHostRewriteClient(upstream)),
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("disabled server.New failed: %v", err)
+	}
+	dh := disabledSrv.Handler()
+
+	disSessRec := httptest.NewRecorder()
+	dh.ServeHTTP(disSessRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/netease/session", nil))
+	if !strings.Contains(disSessRec.Body.String(), `"code":200`) || !strings.Contains(disSessRec.Body.String(), `"logged_in":false`) || !strings.Contains(disSessRec.Body.String(), `"browser_available":true`) {
+		t.Fatalf("unexpected disabled /api/v1/auth/netease/session response: %s", disSessRec.Body.String())
+	}
+
+	disCreateRec := httptest.NewRecorder()
+	dh.ServeHTTP(disCreateRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/wyy/qrcode/create", nil))
+	if !strings.Contains(disCreateRec.Body.String(), `"code":500`) || !strings.Contains(disCreateRec.Body.String(), "未启用网易云音乐扫码登录能力") {
+		t.Fatalf("unexpected disabled /api/v1/auth/wyy/qrcode/create response: %s", disCreateRec.Body.String())
+	}
+
+	// 2. Enabled NetEase QR auth registry: full create -> image -> status -> parse reuse -> logout flow.
+	enabledReg := NewDefaultRegistryWithOptions(httpxtest.NewHostRewriteClient(upstream), RegistryOptions{
+		EnableNeteaseQRAuth: true,
+		NeteaseSessionDir:   t.TempDir(),
+	})
+	enabledSrv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: enabledReg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("enabled server.New failed: %v", err)
+	}
+	defer func() { _ = enabledSrv.Close() }()
+	eh := enabledSrv.Handler()
+
+	// Create QR via alias `wyy`.
+	createRec := httptest.NewRecorder()
+	eh.ServeHTTP(createRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/wyy/qrcode/create", nil))
+	if !strings.Contains(createRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("missing Cache-Control: no-store on netease qrcode/create")
+	}
+	var createEnv struct {
+		Code int `json:"code"`
+		Data struct {
+			SessionID string `json:"session_id"`
+			Site      string `json:"site"`
+			QRImage   string `json:"qr_image"`
+			ImageURL  string `json:"image_url"`
+			ExpiresIn int    `json:"expires_in"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createEnv); err != nil || createEnv.Code != 200 || !strings.HasPrefix(createEnv.Data.SessionID, "wyy_qr_") {
+		t.Fatalf("unexpected netease qrcode/create response: %s", createRec.Body.String())
+	}
+	if strings.Contains(createRec.Body.String(), wyyUnikey) {
+		t.Fatalf("qrcode/create response leaked raw unikey")
+	}
+
+	// Fetch PNG image stream.
+	imgRec := httptest.NewRecorder()
+	eh.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, createEnv.Data.ImageURL, nil))
+	if imgRec.Code != http.StatusOK || imgRec.Header().Get("Content-Type") != "image/png" || !strings.HasPrefix(imgRec.Body.String(), "\x89PNG\r\n\x1a\n") {
+		t.Fatalf("unexpected netease qrcode/image: status=%d ct=%q len=%d", imgRec.Code, imgRec.Header().Get("Content-Type"), imgRec.Body.Len())
+	}
+
+	// Poll scanned via alias `music163` -> verify top-level msg hydration via StatusMessage().
+	pollStep.Store(1)
+	scanRec := httptest.NewRecorder()
+	eh.ServeHTTP(scanRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/music163/qrcode/status?session_id="+url.QueryEscape(createEnv.Data.SessionID), nil))
+	if !strings.Contains(scanRec.Body.String(), `"status":"scanned"`) || !strings.Contains(scanRec.Body.String(), `"msg":"已扫码，请在手机网易云音乐 App 中点击确认登录"`) {
+		t.Fatalf("unexpected netease scanned status response: %s", scanRec.Body.String())
+	}
+
+	// Poll confirmed -> verify session hydration & strict secret redaction.
+	pollStep.Store(2)
+	confRec := httptest.NewRecorder()
+	eh.ServeHTTP(confRec, httptest.NewRequest(http.MethodGet, "/api/v1/auth/netease/qrcode/status?session_id="+url.QueryEscape(createEnv.Data.SessionID), nil))
+	confBody := confRec.Body.String()
+	if !strings.Contains(confBody, `"status":"confirmed"`) || !strings.Contains(confBody, `"logged_in":true`) || !strings.Contains(confBody, `"nickname":"网易云端到端用户"`) {
+		t.Fatalf("unexpected netease confirmed response: %s", confBody)
+	}
+	for _, secret := range []string{wyyUnikey, wyyMusicU, wyyCSRF} {
+		if strings.Contains(confBody, secret) {
+			t.Fatalf("confirmed response leaked secret %q: %s", secret, confBody)
+		}
+	}
+
+	// Parse a NetEase song -> automatically reuses persisted QR session MUSIC_U.
+	parseRec := httptest.NewRecorder()
+	eh.ServeHTTP(parseRec, httptest.NewRequest(http.MethodGet, "/api/v1/parse/netease?id=1901371647&level=lossless", nil))
+	if !strings.Contains(parseRec.Body.String(), `"code":200`) {
+		t.Fatalf("netease parse with QR session failed: %s", parseRec.Body.String())
+	}
+	if ck, _ := lastPlayCk.Load().(string); !strings.Contains(ck, "MUSIC_U="+wyyMusicU) {
+		t.Fatalf("expected netease parse to reuse QR MUSIC_U, got Cookie=%q", ck)
+	}
+
+	// Logout clears session -> subsequent parse reverts to anonymous Cookie.
+	logoutRec := httptest.NewRecorder()
+	eh.ServeHTTP(logoutRec, httptest.NewRequest(http.MethodDelete, "/api/v1/auth/netease/logout", nil))
+	if !strings.Contains(logoutRec.Body.String(), `"code":200`) || !strings.Contains(logoutRec.Body.String(), `"logged_in":false`) {
+		t.Fatalf("unexpected netease logout response: %s", logoutRec.Body.String())
+	}
+	afterLogoutParse := httptest.NewRecorder()
+	eh.ServeHTTP(afterLogoutParse, httptest.NewRequest(http.MethodGet, "/api/v1/parse/netease?id=1901371647", nil))
+	if ck, _ := lastPlayCk.Load().(string); strings.Contains(ck, "MUSIC_U=") {
+		t.Fatalf("expected MUSIC_U cleared after logout, got Cookie=%q", ck)
+	}
+}

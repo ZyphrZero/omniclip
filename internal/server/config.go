@@ -55,6 +55,8 @@ type Config struct {
 	DouyinBrowserProxy string
 	// BilibiliSessionDir overrides the restricted local directory for persisted Bilibili Web sessions (env: BILIBILI_SESSION_DIR).
 	BilibiliSessionDir string
+	// NeteaseSessionDir overrides the restricted local directory for persisted NetEase Cloud Music sessions (env: NETEASE_SESSION_DIR).
+	NeteaseSessionDir string
 	// BilibiliDownloadDir sets the jailed root directory for server-side Bilibili downloads
 	// (env: BILIBILI_DOWNLOAD_DIR, default ".downloads/bilibili"; disabled by default on Vercel read-only filesystems;
 	// set to "" or "off"/"false"/"none"/"disabled" to disable).
@@ -134,6 +136,7 @@ func ConfigFromEnv() Config {
 	xhsSessionDir := strings.TrimSpace(os.Getenv("XHS_SESSION_DIR"))
 	douyinSessionDir := strings.TrimSpace(os.Getenv("DOUYIN_SESSION_DIR"))
 	bilibiliSessionDir := strings.TrimSpace(os.Getenv("BILIBILI_SESSION_DIR"))
+	neteaseSessionDir := strings.TrimSpace(os.Getenv("NETEASE_SESSION_DIR"))
 	if onVercel {
 		// Vercel only guarantees writable ephemeral storage under os.TempDir() (/tmp).
 		if xhsSessionDir == "" {
@@ -144,6 +147,9 @@ func ConfigFromEnv() Config {
 		}
 		if bilibiliSessionDir == "" {
 			bilibiliSessionDir = filepath.Join(os.TempDir(), "omniclip_sessions", "bilibili")
+		}
+		if neteaseSessionDir == "" {
+			neteaseSessionDir = filepath.Join(os.TempDir(), "omniclip_sessions", "netease")
 		}
 	}
 	biliDownloadConcurrency := clampInt(
@@ -191,6 +197,7 @@ func ConfigFromEnv() Config {
 		DouyinBrowserBin:                  strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
 		DouyinBrowserProxy:                strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
 		BilibiliSessionDir:                bilibiliSessionDir,
+		NeteaseSessionDir:                 neteaseSessionDir,
 		BilibiliDownloadDir:               biliDownloadDir,
 		BilibiliDownloadConcurrency:       biliDownloadConcurrency,
 		BilibiliDownloadThreads:           biliDownloadThreads,

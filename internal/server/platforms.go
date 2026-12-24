@@ -21,8 +21,8 @@ import (
 	"github.com/ZyphrZero/omniclip/internal/registry"
 )
 
-// RegistryOptions configures optional stateful capabilities (such as Xiaohongshu, Douyin, and Bilibili
-// Web QR login and local session persistence) for built-in platform parsers.
+// RegistryOptions configures optional stateful capabilities (such as Xiaohongshu, Douyin, Bilibili,
+// and NetEase Cloud Music Web QR login and local session persistence) for built-in platform parsers.
 type RegistryOptions struct {
 	EnableXHSBrowserAuth    bool
 	XHSSessionDir           string
@@ -34,6 +34,8 @@ type RegistryOptions struct {
 	DouyinBrowserProxy      string
 	EnableBilibiliQRAuth    bool
 	BilibiliSessionDir      string
+	EnableNeteaseQRAuth     bool
+	NeteaseSessionDir       string
 }
 
 // NewDefaultRegistry constructs a hermetic Registry pre-populated with all 13 platform parsers and common aliases.
@@ -84,7 +86,11 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 		pipixia.New(client),
 		pipigx.New(client),
 		zuiyou.New(client),
-		netease.New(client),
+		netease.NewWithOptions(netease.Options{
+			Client:       client,
+			EnableQRAuth: opts.EnableNeteaseQRAuth,
+			SessionDir:   opts.NeteaseSessionDir,
+		}),
 		doubao.New(client),
 		jimeng.New(client),
 	)

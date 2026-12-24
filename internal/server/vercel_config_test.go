@@ -24,6 +24,7 @@ func TestConfigFromEnvVercelDefaultsAndOverrides(t *testing.T) {
 		"XHS_SESSION_DIR",
 		"DOUYIN_SESSION_DIR",
 		"BILIBILI_SESSION_DIR",
+		"NETEASE_SESSION_DIR",
 	}
 
 	t.Run("non_vercel_preserves_existing_defaults", func(t *testing.T) {
@@ -36,9 +37,9 @@ func TestConfigFromEnvVercelDefaultsAndOverrides(t *testing.T) {
 		if cfg.BilibiliDownloadDir != ".downloads/bilibili" {
 			t.Errorf("non-Vercel BilibiliDownloadDir = %q, want .downloads/bilibili", cfg.BilibiliDownloadDir)
 		}
-		if cfg.XHSSessionDir != "" || cfg.DouyinSessionDir != "" || cfg.BilibiliSessionDir != "" {
-			t.Errorf("non-Vercel session dirs should default empty, got xhs=%q dy=%q bili=%q",
-				cfg.XHSSessionDir, cfg.DouyinSessionDir, cfg.BilibiliSessionDir)
+		if cfg.XHSSessionDir != "" || cfg.DouyinSessionDir != "" || cfg.BilibiliSessionDir != "" || cfg.NeteaseSessionDir != "" {
+			t.Errorf("non-Vercel session dirs should default empty, got xhs=%q dy=%q bili=%q netease=%q",
+				cfg.XHSSessionDir, cfg.DouyinSessionDir, cfg.BilibiliSessionDir, cfg.NeteaseSessionDir)
 		}
 
 		t.Setenv("VERCEL", "0")
@@ -73,6 +74,7 @@ func TestConfigFromEnvVercelDefaultsAndOverrides(t *testing.T) {
 			wantXHS := filepath.Join(os.TempDir(), "omniclip_sessions", "xiaohongshu")
 			wantDY := filepath.Join(os.TempDir(), "omniclip_sessions", "douyin")
 			wantBili := filepath.Join(os.TempDir(), "omniclip_sessions", "bilibili")
+			wantNetease := filepath.Join(os.TempDir(), "omniclip_sessions", "netease")
 			if cfg.XHSSessionDir != wantXHS {
 				t.Errorf("Vercel XHSSessionDir = %q, want %q", cfg.XHSSessionDir, wantXHS)
 			}
@@ -81,6 +83,9 @@ func TestConfigFromEnvVercelDefaultsAndOverrides(t *testing.T) {
 			}
 			if cfg.BilibiliSessionDir != wantBili {
 				t.Errorf("Vercel BilibiliSessionDir = %q, want %q", cfg.BilibiliSessionDir, wantBili)
+			}
+			if cfg.NeteaseSessionDir != wantNetease {
+				t.Errorf("Vercel NeteaseSessionDir = %q, want %q", cfg.NeteaseSessionDir, wantNetease)
 			}
 		})
 	}
@@ -93,6 +98,7 @@ func TestConfigFromEnvVercelDefaultsAndOverrides(t *testing.T) {
 		t.Setenv("XHS_SESSION_DIR", "/tmp/custom-xhs")
 		t.Setenv("DOUYIN_SESSION_DIR", "/tmp/custom-dy")
 		t.Setenv("BILIBILI_SESSION_DIR", "/tmp/custom-bili")
+		t.Setenv("NETEASE_SESSION_DIR", "/tmp/custom-netease")
 
 		cfg := ConfigFromEnv()
 		if cfg.TrustProxyHeaders {
@@ -101,9 +107,9 @@ func TestConfigFromEnvVercelDefaultsAndOverrides(t *testing.T) {
 		if cfg.BilibiliDownloadDir != "/tmp/custom-bili-dl" {
 			t.Errorf("explicit BILIBILI_DOWNLOAD_DIR = %q, want /tmp/custom-bili-dl", cfg.BilibiliDownloadDir)
 		}
-		if cfg.XHSSessionDir != "/tmp/custom-xhs" || cfg.DouyinSessionDir != "/tmp/custom-dy" || cfg.BilibiliSessionDir != "/tmp/custom-bili" {
-			t.Errorf("explicit session dirs not honored: xhs=%q dy=%q bili=%q",
-				cfg.XHSSessionDir, cfg.DouyinSessionDir, cfg.BilibiliSessionDir)
+		if cfg.XHSSessionDir != "/tmp/custom-xhs" || cfg.DouyinSessionDir != "/tmp/custom-dy" || cfg.BilibiliSessionDir != "/tmp/custom-bili" || cfg.NeteaseSessionDir != "/tmp/custom-netease" {
+			t.Errorf("explicit session dirs not honored: xhs=%q dy=%q bili=%q netease=%q",
+				cfg.XHSSessionDir, cfg.DouyinSessionDir, cfg.BilibiliSessionDir, cfg.NeteaseSessionDir)
 		}
 	})
 }
@@ -175,6 +181,7 @@ func TestVercelRuntimeAPIKeyAuthAndProxyRateLimiting(t *testing.T) {
 		"XHS_SESSION_DIR",
 		"DOUYIN_SESSION_DIR",
 		"BILIBILI_SESSION_DIR",
+		"NETEASE_SESSION_DIR",
 	)
 	t.Setenv("VERCEL", "1")
 	t.Setenv("API_KEY", "vercel-e2e-secret")

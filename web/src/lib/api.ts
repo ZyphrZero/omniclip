@@ -2,6 +2,15 @@
 // SECURITY BOUNDARY: Credentials (`X-API-Key`, `X-Platform-Cookie`, `X-Rednote-Cookie`,
 // `X-Tt-Token-Supplement`) are strictly stored in `sessionStorage` and NEVER persisted in `localStorage`.
 
+import {
+  cleanPlatformCookieMap,
+  COOKIE_PLATFORM_KEYS,
+  inferLegacyPlatformFromCookie,
+  isExplicitRedNoteUrl,
+  normalizeCookiePlatformKey,
+  normalizePlatformCookieForStorage,
+} from './platform-cookies'
+import { detectPlatformHint, isQRAuthPlatform, QR_AUTH_PLATFORMS } from './platforms'
 import type {
   ApiEnvelope,
   ApiResult,
@@ -14,11 +23,13 @@ import type {
   BilibiliDownloadDeleteData,
   BilibiliDownloadListData,
   BilibiliDownloadTask,
+  CookiePlatformKey,
   CreateBilibiliDownloadPayload,
   DouyinHomePagination,
   DouyinHomeRequestParams,
   HealthzInfo,
   MediaData,
+  PlatformCookieMap,
   PlatformId,
   PlatformsDiscoveryData,
   ProxyUrlOptions,
@@ -37,8 +48,7 @@ export const MAX_BATCH_DOWNLOAD_URLS = 50
 
 export const EMPTY_CREDENTIALS: SessionCredentials = Object.freeze({
   apiKey: '',
-  platformCookie: '',
-  rednoteCookie: '',
+  platformCookies: Object.freeze({}),
   tokenSupplement: '',
 })
 
@@ -84,27 +94,62 @@ function notifyCredentialsChange(creds: SessionCredentials) {
 
 // ==================== sessionStorage-Only Credential Store ====================
 
+interface LegacyStoredCredentials extends Partial<SessionCredentials> {
+  platformCookie?: string
+  rednoteCookie?: string
+}
+
 export function loadCredentials(): SessionCredentials {
   try {
     const raw = sessionStorage.getItem(SESSION_STORAGE_KEY)
     if (!raw) {
-      return { ...EMPTY_CREDENTIALS }
+      return { apiKey: '', platformCookies: {}, tokenSupplement: '' }
     }
-    const parsed = JSON.parse(raw) as Partial<SessionCredentials> | null
+    const parsed = JSON.parse(raw) as LegacyStoredCredentials | null
     if (!parsed || typeof parsed !== 'object') {
-      return { ...EMPTY_CREDENTIALS }
+      return { apiKey: '', platformCookies: {}, tokenSupplement: '' }
     }
+
+    const platformCookies: PlatformCookieMap = cleanPlatformCookieMap(
+      parsed.platformCookies,
+    )
+
+    // Seamless migration from legacy v1 single-box fields (`rednoteCookie` / `platformCookie`)
+    if (
+      typeof parsed.rednoteCookie === 'string' &&
+      parsed.rednoteCookie.trim() &&
+      !platformCookies.rednote
+    ) {
+      const norm = normalizePlatformCookieForStorage(
+        'rednote',
+        parsed.rednoteCookie,
+      )
+      if (norm) platformCookies.rednote = norm
+    }
+    if (
+      typeof parsed.platformCookie === 'string' &&
+      parsed.platformCookie.trim()
+    ) {
+      const inferred = inferLegacyPlatformFromCookie(parsed.platformCookie)
+      if (inferred && !platformCookies[inferred]) {
+        const norm = normalizePlatformCookieForStorage(
+          inferred,
+          parsed.platformCookie,
+        )
+        if (norm) platformCookies[inferred] = norm
+      }
+    }
+
     return {
       apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '',
-      platformCookie:
-        typeof parsed.platformCookie === 'string' ? parsed.platformCookie.trim() : '',
-      rednoteCookie:
-        typeof parsed.rednoteCookie === 'string' ? parsed.rednoteCookie.trim() : '',
+      platformCookies,
       tokenSupplement:
-        typeof parsed.tokenSupplement === 'string' ? parsed.tokenSupplement.trim() : '',
+        typeof parsed.tokenSupplement === 'string'
+          ? parsed.tokenSupplement.trim()
+          : '',
     }
   } catch {
-    return { ...EMPTY_CREDENTIALS }
+    return { apiKey: '', platformCookies: {}, tokenSupplement: '' }
   }
 }
 
@@ -113,8 +158,7 @@ export function saveCredentials(
 ): SessionCredentials {
   const clean: SessionCredentials = {
     apiKey: String(creds.apiKey || '').trim(),
-    platformCookie: String(creds.platformCookie || '').trim(),
-    rednoteCookie: String(creds.rednoteCookie || '').trim(),
+    platformCookies: cleanPlatformCookieMap(creds.platformCookies),
     tokenSupplement: String(creds.tokenSupplement || '').trim(),
   }
   try {
@@ -132,7 +176,11 @@ export function clearCredentials(): SessionCredentials {
   } catch {
     // ignore
   }
-  const clean = { ...EMPTY_CREDENTIALS }
+  const clean: SessionCredentials = {
+    apiKey: '',
+    platformCookies: {},
+    tokenSupplement: '',
+  }
   notifyCredentialsChange(clean)
   return clean
 }
@@ -151,12 +199,10 @@ export function clearStoredApiKey(): SessionCredentials {
 export function hasConfiguredCredentials(
   creds: SessionCredentials = loadCredentials(),
 ): boolean {
-  return Boolean(
-    creds.apiKey ||
-      creds.platformCookie ||
-      creds.rednoteCookie ||
-      creds.tokenSupplement,
-  )
+  if (creds.apiKey || creds.tokenSupplement) return true
+  const map = creds.platformCookies
+  if (!map) return false
+  return COOKIE_PLATFORM_KEYS.some((k) => Boolean(map[k] && map[k].trim()))
 }
 
 // ==================== Anti-Hotlink Proxy & Media URL Builders ====================
@@ -335,11 +381,151 @@ export interface ApiRequestOptions {
   query?: Record<string, string | number | boolean | null | undefined>
   body?: unknown
   includePlatformCreds?: boolean
+  /** Explicit target platform for strictly isolated per-platform cookie injection. */
+  credentialPlatform?: CookiePlatformKey | PlatformId | 'auto' | string | null
+  /** Optional target URL / input text used to resolve platform & rednote TLD isolation. */
+  credentialUrl?: string | null
   /** Overrides sessionStorage apiKey for explicit verification without mutating stored credentials. */
   overrideApiKey?: string | null
   /** Suppresses global unauthorized listeners (used during controlled bootstrap / candidate key verification). */
   suppressUnauthorizedEvent?: boolean
   signal?: AbortSignal
+}
+
+function extractBodyCandidateText(body: unknown): {
+  candidateText: string
+  hasInitialState: boolean
+  hasShareId: boolean
+} {
+  if (!body || typeof body !== 'object') {
+    return { candidateText: '', hasInitialState: false, hasShareId: false }
+  }
+  const rec = body as Record<string, unknown>
+  const parts: string[] = []
+  for (const key of ['url', 'text', 'id']) {
+    if (typeof rec[key] === 'string' && rec[key].trim()) {
+      parts.push(rec[key].trim())
+    }
+  }
+  if (Array.isArray(rec.urls)) {
+    for (const item of rec.urls) {
+      if (typeof item === 'string' && item.trim()) {
+        parts.push(item.trim())
+        break
+      }
+    }
+  }
+  const hasInitialState =
+    typeof rec.initial_state === 'string'
+      ? rec.initial_state.trim().length > 0
+      : Boolean(rec.initial_state && typeof rec.initial_state === 'object')
+  const hasShareId =
+    typeof rec.share_id === 'string' && rec.share_id.trim().length > 0
+  return {
+    candidateText: parts.join(' '),
+    hasInitialState,
+    hasShareId,
+  }
+}
+
+function inferPlatformFromPath(path: string): CookiePlatformKey | null {
+  const cleanPath = path.split('?')[0] || ''
+  if (cleanPath.startsWith('/api/v1/bilibili/downloads')) {
+    return 'bilibili'
+  }
+  const parseMatch = /^\/api\/v1\/parse\/([^/]+)$/i.exec(cleanPath)
+  if (parseMatch && parseMatch[1]) {
+    let seg = parseMatch[1]
+    try {
+      seg = decodeURIComponent(seg)
+    } catch {
+      // keep raw segment
+    }
+    if (seg.toLowerCase() !== 'batch') {
+      return normalizeCookiePlatformKey(seg)
+    }
+  }
+  return null
+}
+
+/**
+ * Resolves strictly platform-scoped credential headers for an outbound API call so
+ * one platform's Cookie NEVER leaks into requests targeting a different platform or TLD.
+ */
+export function resolveScopedCredentialHeaders(
+  path: string,
+  options: Pick<
+    ApiRequestOptions,
+    'body' | 'credentialPlatform' | 'credentialUrl'
+  >,
+  creds: SessionCredentials,
+): Record<string, string> {
+  const bodyInfo = extractBodyCandidateText(options.body)
+  const candidateText = [options.credentialUrl || '', bodyInfo.candidateText]
+    .filter(Boolean)
+    .join(' ')
+
+  let target: CookiePlatformKey | null = null
+  if (options.credentialPlatform && options.credentialPlatform !== 'auto') {
+    target = normalizeCookiePlatformKey(options.credentialPlatform)
+  }
+  if (!target) {
+    target = inferPlatformFromPath(path)
+  }
+  if (!target && candidateText) {
+    target = normalizeCookiePlatformKey(detectPlatformHint(candidateText))
+  }
+  if (!target && bodyInfo.hasInitialState) {
+    target = 'xiaohongshu'
+  }
+  if (!target && bodyInfo.hasShareId) {
+    target = 'doubao'
+  }
+
+  if (!target) {
+    return {}
+  }
+
+  const out: Record<string, string> = {}
+  const cookies = creds.platformCookies || {}
+
+  if (
+    target === 'rednote' ||
+    (target === 'xiaohongshu' && isExplicitRedNoteUrl(candidateText))
+  ) {
+    // Strictly isolate rednote.com from domestic xiaohongshu.com cookies
+    if (cookies.rednote) {
+      out['X-Rednote-Cookie'] = cookies.rednote
+    }
+    return out
+  }
+
+  if (target === 'xiaohongshu') {
+    if (cookies.xiaohongshu) {
+      out['X-Platform-Cookie'] = cookies.xiaohongshu
+    }
+    // Short links (xhslink.com/cn) may redirect to rednote.com; backend url_cookie.go strictly isolates both scopes
+    if (cookies.rednote) {
+      out['X-Rednote-Cookie'] = cookies.rednote
+    }
+    return out
+  }
+
+  if (target === 'doubao') {
+    if (cookies.doubao) {
+      out['X-Platform-Cookie'] = cookies.doubao
+    }
+    if (creds.tokenSupplement) {
+      out['X-Tt-Token-Supplement'] = creds.tokenSupplement
+    }
+    return out
+  }
+
+  const platCookie = cookies[target]
+  if (platCookie) {
+    out['X-Platform-Cookie'] = platCookie
+  }
+  return out
 }
 
 /**
@@ -362,14 +548,11 @@ export async function apiRequest<T = unknown>(
     headers.set('X-API-Key', effectiveApiKey)
   }
   if (options.includePlatformCreds !== false) {
-    if (creds.platformCookie) {
-      headers.set('X-Platform-Cookie', creds.platformCookie)
-    }
-    if (creds.rednoteCookie) {
-      headers.set('X-Rednote-Cookie', creds.rednoteCookie)
-    }
-    if (creds.tokenSupplement) {
-      headers.set('X-Tt-Token-Supplement', creds.tokenSupplement)
+    const scopedHeaders = resolveScopedCredentialHeaders(path, options, creds)
+    for (const [k, v] of Object.entries(scopedHeaders)) {
+      if (v) {
+        headers.set(k, v)
+      }
     }
   }
 
@@ -556,6 +739,7 @@ export function extractBatchUrls(text: string, signal?: AbortSignal) {
   return apiRequest<BatchExtractData>('/api/v1/parse/batch', {
     method: 'POST',
     body: { text, extract_only: '1' },
+    includePlatformCreds: false,
     signal,
   })
 }
@@ -569,10 +753,14 @@ export function parseBatchUrls(
   urls: string[],
   extraParams: Record<string, unknown> = {},
   signal?: AbortSignal,
+  credentialPlatform?: CookiePlatformKey | '' | null,
 ) {
   return apiRequest<BatchParseData>('/api/v1/parse/batch', {
     method: 'POST',
     body: { ...extraParams, urls },
+    includePlatformCreds: Boolean(credentialPlatform),
+    credentialPlatform: credentialPlatform || undefined,
+    credentialUrl: urls[0],
     signal,
   })
 }
@@ -588,8 +776,75 @@ export interface ChunkedBatchOptions {
   ) => void
 }
 
+export function resolveBatchUrlCredentialBucket(
+  rawUrl: string,
+  creds: SessionCredentials,
+): CookiePlatformKey | '' {
+  const plat = normalizeCookiePlatformKey(detectPlatformHint(rawUrl))
+  if (!plat) return ''
+  const cookies = creds.platformCookies || {}
+  if (plat === 'xiaohongshu') {
+    if (isExplicitRedNoteUrl(rawUrl)) {
+      return cookies.rednote ? 'rednote' : ''
+    }
+    return cookies.xiaohongshu || cookies.rednote ? 'xiaohongshu' : ''
+  }
+  if (plat === 'doubao') {
+    return cookies.doubao || creds.tokenSupplement ? 'doubao' : ''
+  }
+  return cookies[plat] ? plat : ''
+}
+
+export interface PartitionedBatchChunk {
+  bucket: CookiePlatformKey | ''
+  entries: Array<{ url: string; origIndex: number }>
+}
+
 /**
- * Splits `urls` into chunks of 10 (`BATCH_CHUNK_SIZE`) and executes sequential chunked batch calls.
+ * Partitions URLs into chunks of at most `chunkSize` where every chunk shares one isolated
+ * credential bucket (preventing cross-platform cookie leakage across mixed-platform batches).
+ * URLs whose platform has no configured credentials share the empty `''` bucket with zero extra requests.
+ */
+export function partitionBatchUrlsByCredentialBucket(
+  urls: readonly string[],
+  creds: SessionCredentials,
+  chunkSize: number,
+): PartitionedBatchChunk[] {
+  const safeChunkSize = Math.max(1, Math.min(BATCH_CHUNK_SIZE, chunkSize || BATCH_CHUNK_SIZE))
+  const bucketOrder: Array<CookiePlatformKey | ''> = []
+  const byBucket = new Map<
+    CookiePlatformKey | '',
+    Array<{ url: string; origIndex: number }>
+  >()
+
+  urls.forEach((rawUrl, origIndex) => {
+    const url = rawUrl.trim()
+    if (!url) return
+    const bucket = resolveBatchUrlCredentialBucket(url, creds)
+    let list = byBucket.get(bucket)
+    if (!list) {
+      list = []
+      byBucket.set(bucket, list)
+      bucketOrder.push(bucket)
+    }
+    list.push({ url, origIndex })
+  })
+
+  const chunks: PartitionedBatchChunk[] = []
+  for (const bucket of bucketOrder) {
+    const list = byBucket.get(bucket) || []
+    for (let i = 0; i < list.length; i += safeChunkSize) {
+      chunks.push({
+        bucket,
+        entries: list.slice(i, i + safeChunkSize),
+      })
+    }
+  }
+  return chunks
+}
+
+/**
+ * Splits `urls` into credential-isolated chunks of at most 10 (`BATCH_CHUNK_SIZE`) and executes sequential batch calls.
  */
 export async function parseBatchChunked(
   urls: string[],
@@ -601,14 +856,24 @@ export async function parseBatchChunked(
   succeeded: number
   failed: number
 }> {
-  const chunkSize = Math.max(1, Math.min(BATCH_CHUNK_SIZE, options.chunkSize || BATCH_CHUNK_SIZE))
   const cleanUrls = urls.map((u) => u.trim()).filter(Boolean)
+  const creds = loadCredentials()
+  const chunks = partitionBatchUrlsByCredentialBucket(
+    cleanUrls,
+    creds,
+    options.chunkSize || BATCH_CHUNK_SIZE,
+  )
   const allItems: BatchParseItemResult[] = []
 
   let completed = 0
-  for (let i = 0; i < cleanUrls.length; i += chunkSize) {
-    const chunk = cleanUrls.slice(i, i + chunkSize)
-    const res = await parseBatchUrls(chunk, options.extraParams, options.signal)
+  for (const chunk of chunks) {
+    const chunkUrls = chunk.entries.map((e) => e.url)
+    const res = await parseBatchUrls(
+      chunkUrls,
+      options.extraParams,
+      options.signal,
+      chunk.bucket,
+    )
     if (!res.ok) {
       const succeeded = allItems.filter((r) => r.code === 200).length
       return {
@@ -619,12 +884,17 @@ export async function parseBatchChunked(
         failed: allItems.length - succeeded,
       }
     }
-    const chunkItems = Array.isArray(res.data?.items) ? res.data.items : []
+    const rawChunkItems = Array.isArray(res.data?.items) ? res.data.items : []
+    const chunkItems = rawChunkItems.map((item, idx) => ({
+      ...item,
+      index: chunk.entries[idx]?.origIndex ?? item.index,
+    }))
     allItems.push(...chunkItems)
-    completed += chunk.length
+    completed += chunkUrls.length
     options.onChunkComplete?.(chunkItems, completed, cleanUrls.length)
   }
 
+  allItems.sort((a, b) => a.index - b.index)
   const succeeded = allItems.filter((r) => r.code === 200).length
   return {
     ok: true,
@@ -669,17 +939,21 @@ export async function parseDouyinHome(
   }
 }
 
-// ==================== Web QR-Code Auth (`douyin` / `xiaohongshu` / `bilibili`) ====================
+// ==================== Web QR-Code Auth (extensible over `QR_AUTH_PLATFORMS`) ====================
 
 export function normalizeAuthPlatform(rawPlatform?: string | null): QRAuthPlatform {
-  const key = String(rawPlatform || 'bilibili').trim().toLowerCase()
-  if (key === 'dy' || key === 'douyin' || key === 'douyinhome' || key === 'douyin-home') {
-    return 'douyin'
+  const raw = String(rawPlatform || '').trim().toLowerCase()
+  if (isQRAuthPlatform(raw)) {
+    return raw
   }
-  if (key === 'xhs' || key === 'rednote' || key === 'xiaohongshu') {
+  const canonical = normalizeCookiePlatformKey(raw)
+  if (canonical === 'rednote') {
     return 'xiaohongshu'
   }
-  return 'bilibili'
+  if (canonical && isQRAuthPlatform(canonical)) {
+    return canonical
+  }
+  return QR_AUTH_PLATFORMS[0]
 }
 
 export function getAuthSession(

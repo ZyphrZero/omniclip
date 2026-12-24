@@ -11,6 +11,8 @@ import {
 } from '@/components/icons/qr-platform-logos'
 import { Badge } from '@/components/ui/badge'
 import { useApp } from '@/lib/app-context'
+import { getConfiguredCredentialPlatforms } from '@/lib/platform-cookies'
+import { QR_AUTH_PLATFORMS } from '@/lib/platforms'
 import { cn } from '@/lib/utils'
 
 import {
@@ -38,9 +40,10 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
     activeDownloadsCount,
     failedDownloadsCount,
     completedDownloadsCount,
-    hasCredentials,
-    authRequired,
+    credentials,
   } = useApp()
+
+  const configuredCookieCount = getConfiguredCredentialPlatforms(credentials).length
 
   const domain = getDomainDefinition(route.view)
   const activeSub = getSubWorkspaceDefinition(route)
@@ -83,31 +86,17 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
         </span>
       )
     }
-    if (item.view === 'settings' && item.sub === 'sessions' && loggedInCount > 0) {
+    if (
+      item.view === 'settings' &&
+      item.sub === 'sessions' &&
+      (loggedInCount > 0 || configuredCookieCount > 0)
+    ) {
       return (
         <span
           aria-hidden="true"
           className="size-1.75 rounded-full bg-[var(--success)]"
         />
       )
-    }
-    if (item.view === 'settings' && item.sub === 'credentials') {
-      if (authRequired && !hasCredentials) {
-        return (
-          <span
-            aria-hidden="true"
-            className="size-1.75 rounded-full bg-[var(--warning)]"
-          />
-        )
-      }
-      if (hasCredentials) {
-        return (
-          <span
-            aria-hidden="true"
-            className="size-1.75 rounded-full bg-[var(--success)]"
-          />
-        )
-      }
     }
     return null
   }
@@ -134,44 +123,50 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
             <DomainIcon className="size-3.5 shrink-0" />
             <span>{domain.title}</span>
           </span>
-          <ChevronRight className="size-3.5 shrink-0 text-[var(--text-muted)]" />
-          <span className="truncate font-semibold text-[var(--text-primary)]">
-            {activeSub.title}
-          </span>
+          {!domain.standalone && (
+            <>
+              <ChevronRight className="size-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="truncate font-semibold text-[var(--text-primary)]">
+                {activeSub.title}
+              </span>
+            </>
+          )}
         </div>
 
-        {/* Center: Segmented Sub-Workspace Switcher */}
-        <div
-          role="tablist"
-          aria-label={`${domain.title}子模块切换`}
-          className="flex max-w-full items-center gap-1 overflow-x-auto rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
-          {domain.items.map((item) => {
-            const Icon = item.icon
-            const isSelected = route.sub === item.sub
-            return (
-              <button
-                key={item.sub}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                onClick={() => navigate(item.view, item.sub)}
-                className={cn(
-                  'inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.75 py-1.25 text-xs font-semibold whitespace-nowrap transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
-                  isSelected
-                    ? item.view === 'bili'
-                      ? 'border-[#fb7299]/40 bg-[var(--bg-surface-solid)] text-[#fb7299] shadow-xs'
-                      : 'border-[var(--accent-border)] bg-[var(--bg-surface-solid)] text-[var(--accent-text)] shadow-xs'
-                    : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                )}
-              >
-                <Icon className="size-3.5 shrink-0" />
-                <span>{item.title}</span>
-                {renderSubTabBadge(item)}
-              </button>
-            )
-          })}
-        </div>
+        {/* Center: Segmented Sub-Workspace Switcher (omitted for standalone single-page entries) */}
+        {!domain.standalone && domain.items.length > 1 && (
+          <div
+            role="tablist"
+            aria-label={`${domain.title}子模块切换`}
+            className="flex max-w-full items-center gap-1 overflow-x-auto rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            {domain.items.map((item) => {
+              const Icon = item.icon
+              const isSelected = route.sub === item.sub
+              return (
+                <button
+                  key={item.sub}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => navigate(item.view, item.sub)}
+                  className={cn(
+                    'inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.75 py-1.25 text-xs font-semibold whitespace-nowrap transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                    isSelected
+                      ? item.view === 'bili'
+                        ? 'border-[#fb7299]/40 bg-[var(--bg-surface-solid)] text-[#fb7299] shadow-xs'
+                        : 'border-[var(--accent-border)] bg-[var(--bg-surface-solid)] text-[var(--accent-text)] shadow-xs'
+                      : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                  )}
+                >
+                  <Icon className="size-3.5 shrink-0" />
+                  <span>{item.title}</span>
+                  {renderSubTabBadge(item)}
+                </button>
+              )
+            })}
+          </div>
+        )}
 
         {/* Right: Contextual Domain Status & Shortcut Pills */}
         <div className="hidden items-center gap-2 md:flex">
@@ -291,15 +286,16 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
               <button
                 type="button"
                 onClick={() => navigate('settings', 'sessions')}
-                title="管理 B 站、抖音、小红书扫码登录会话"
+                title="管理抖音、小红书、B 站与网易云音乐扫码登录会话"
                 className="inline-flex cursor-pointer items-center gap-1.75 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] py-1 pr-2.5 pl-1.75 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
               >
                 <QRPlatformLogoStack
-                  activePlatforms={{
-                    douyin: Boolean(authSessions.douyin?.logged_in),
-                    xiaohongshu: Boolean(authSessions.xiaohongshu?.logged_in),
-                    bilibili: Boolean(authSessions.bilibili?.logged_in),
-                  }}
+                  activePlatforms={Object.fromEntries(
+                    QR_AUTH_PLATFORMS.map((p) => [
+                      p,
+                      Boolean(authSessions[p]?.logged_in),
+                    ]),
+                  )}
                 />
                 <span>
                   {loggedInCount > 0

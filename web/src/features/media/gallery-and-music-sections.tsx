@@ -725,7 +725,7 @@ export function NeteaseMusicSection({
 
         {extra.is_trial && (
           <Badge variant="warn" className="max-w-full whitespace-normal py-1">
-            VIP 试听片段（配置网易云 Cookie 可解锁完整无损）
+            VIP 试听片段（扫码登录或配置网易云 Cookie 可解锁完整无损）
           </Badge>
         )}
 

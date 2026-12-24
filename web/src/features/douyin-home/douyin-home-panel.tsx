@@ -710,7 +710,7 @@ export function DouyinHomePanel() {
         <button
           type="button"
           id="dyHomeAuthHint"
-          title="点击前往认证与系统设置管理抖音扫码会话"
+          title="点击前往「平台登录与 Cookie」管理抖音扫码会话"
           onClick={() =>
             openAuthForPlatform('douyin', {
               returnRoute: AUTHOR_COLLECTION_ROUTE,
@@ -910,7 +910,7 @@ export function DouyinHomePanel() {
                     type="button"
                     variant="secondary"
                     size="sm"
-                    onClick={openCredentialsSettings}
+                    onClick={() => openCredentialsSettings('douyin')}
                   >
                     <KeyRound className="size-4" />
                     <span>配置请求 Cookie</span>

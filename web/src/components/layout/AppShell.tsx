@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { KeyRound, Menu, Moon, Sun } from 'lucide-react'
+import { Menu, Moon, Sun } from 'lucide-react'
 
 import {
   GITHUB_REPO_URL,
@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useApp } from '@/lib/app-context'
+import { getConfiguredCredentialPlatforms } from '@/lib/platform-cookies'
 import { cn } from '@/lib/utils'
 
 import { AppFooter } from './AppFooter'
@@ -36,15 +37,14 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
     toggleTheme,
     route,
     navigate,
-    hasCredentials,
-    authRequired,
-    openApiKeyPrompt,
-    openCredentialsSettings,
+    credentials,
     healthStatus,
     platformCount,
     anyAuthLoggedIn,
     activeDownloadsCount,
   } = useApp()
+
+  const configuredCookieCount = getConfiguredCredentialPlatforms(credentials).length
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const health = getHealthPresentation(healthStatus, platformCount)
@@ -124,35 +124,6 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                 </div>
 
                 <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={() => {
-                    if (authRequired && !hasCredentials) {
-                      openApiKeyPrompt()
-                    } else {
-                      openCredentialsSettings()
-                    }
-                  }}
-                  aria-label="访问密钥与凭证"
-                  title="配置 API Key 访问密钥与平台请求凭证"
-                  className="relative border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
-                >
-                  <KeyRound className="size-4" />
-                  {authRequired && !hasCredentials ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-[var(--warning)] ring-2 ring-[var(--bg-surface-solid)]"
-                    />
-                  ) : hasCredentials ? (
-                    <span
-                      aria-hidden="true"
-                      className="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-[var(--success)] ring-2 ring-[var(--bg-surface-solid)]"
-                    />
-                  ) : null}
-                </Button>
-
-                <Button
                   asChild
                   variant="ghost"
                   size="icon-sm"
@@ -221,12 +192,13 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                         {activeDownloadsCount}
                       </Badge>
                     )}
-                    {domain.view === 'settings' && anyAuthLoggedIn && (
-                      <span
-                        aria-hidden="true"
-                        className="size-1.75 shrink-0 rounded-full bg-[var(--success)]"
-                      />
-                    )}
+                    {domain.view === 'settings' &&
+                      (anyAuthLoggedIn || configuredCookieCount > 0) && (
+                        <span
+                          aria-hidden="true"
+                          className="size-1.75 shrink-0 rounded-full bg-[var(--success)]"
+                        />
+                      )}
                   </button>
                 )
               })}
@@ -241,7 +213,7 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
             <DialogContent className="top-0 left-0 h-full max-h-screen w-[280px] max-w-[85vw] translate-x-0 translate-y-0 gap-0 rounded-none border-y-0 border-r border-l-0 border-[var(--border-strong)] p-0 sm:max-w-[280px]">
               <DialogTitle className="sr-only">应用功能域导航菜单</DialogTitle>
               <DialogDescription className="sr-only">
-                在媒体解析中心、B 站下载工作站、认证与系统设置三大功能域之间切换
+                在媒体解析中心、B 站下载工作站、平台登录与 Cookie 之间切换
               </DialogDescription>
               <AppSidebar
                 mode="sheet"

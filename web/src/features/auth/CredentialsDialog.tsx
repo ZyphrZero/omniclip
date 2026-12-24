@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowRight, Eye, EyeOff, KeyRound } from 'lucide-react'
+import { Eye, EyeOff, KeyRound } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import {
@@ -17,14 +17,12 @@ import { useApp } from '@/lib/app-context'
 interface ApiKeyPromptFormProps {
   initialApiKey: string
   onCancel: () => void
-  onOpenFullSettings: () => void
   onSubmitKey: (apiKey: string) => Promise<void>
 }
 
 function ApiKeyPromptForm({
   initialApiKey,
   onCancel,
-  onOpenFullSettings,
   onSubmitKey,
 }: ApiKeyPromptFormProps) {
   const [apiKeyDraft, setApiKeyDraft] = useState(initialApiKey)
@@ -104,25 +102,11 @@ function ApiKeyPromptForm({
             autoFocus
             autoComplete="off"
             spellCheck={false}
-            placeholder="请输入服务端配置的 API_KEY 访问密钥"
+            placeholder="请输入服务端环境变量配置的 API_KEY"
             value={apiKeyDraft}
             onChange={(e) => setApiKeyDraft(e.target.value)}
             className="font-mono text-xs"
           />
-        </div>
-
-        <div className="rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2.25">
-          <button
-            type="button"
-            onClick={onOpenFullSettings}
-            className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-[var(--accent-text)] transition-opacity hover:underline"
-          >
-            <span>前往完整凭证与 Cookie 设置 →</span>
-            <ArrowRight className="sr-only" />
-          </button>
-          <p className="mt-0.5 mb-0 text-[0.72rem] text-[var(--text-muted)]">
-            如需同时配置平台级 Cookie（SESSDATA / MUSIC_U / RedNote）或豆包补充令牌，可在完整设置页集中管理。
-          </p>
         </div>
       </div>
 
@@ -149,7 +133,6 @@ export function ApiKeyPromptDialog() {
     credentials,
     apiKeyPromptOpen,
     closeApiKeyPrompt,
-    openCredentialsSettings,
     updateCredentials,
   } = useApp()
 
@@ -167,10 +150,6 @@ export function ApiKeyPromptDialog() {
           <ApiKeyPromptForm
             initialApiKey={credentials.apiKey || ''}
             onCancel={closeApiKeyPrompt}
-            onOpenFullSettings={() => {
-              closeApiKeyPrompt()
-              openCredentialsSettings()
-            }}
             onSubmitKey={async (nextApiKey) => {
               await updateCredentials({
                 ...credentials,

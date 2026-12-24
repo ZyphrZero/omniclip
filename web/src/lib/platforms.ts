@@ -53,7 +53,6 @@ export const BILI_SUBVIEWS: readonly BiliSubView[] = [
 
 export const SETTINGS_SUBVIEWS: readonly SettingsSubView[] = [
   'sessions',
-  'credentials',
 ] as const
 
 export const WORKSPACE_SUBVIEWS: Record<
@@ -760,15 +759,15 @@ export const QR_AUTH_PLATFORMS: readonly QRAuthPlatform[] = [
   'douyin',
   'xiaohongshu',
   'bilibili',
+  'netease',
 ] as const
 
 export function isQRAuthPlatform(
   platform?: string | null,
 ): platform is QRAuthPlatform {
-  return (
-    platform === 'douyin' ||
-    platform === 'xiaohongshu' ||
-    platform === 'bilibili'
+  if (!platform) return false
+  return (QR_AUTH_PLATFORMS as readonly string[]).includes(
+    platform.trim().toLowerCase(),
   )
 }
 
@@ -869,7 +868,7 @@ export const PLATFORM_META: Record<PlatformId, PlatformMetaItem> = {
     proxyType: 'netease',
     badgeClass: 'plat-badge-netease',
     avatarClass: 'plat-avatar-netease',
-    supportsQRAuth: false,
+    supportsQRAuth: true,
     domainsHint: 'music.163.com, 163cn.tv',
   },
   toutiao: {

@@ -3,12 +3,10 @@ import {
   ArrowDownToLine,
   CheckCircle2,
   Compass,
-  KeyRound,
   Layers,
   ListVideo,
   Moon,
   QrCode,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -23,6 +21,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useApp } from '@/lib/app-context'
+import { getConfiguredCredentialPlatforms } from '@/lib/platform-cookies'
 import type {
   ServerHealthStatus,
   StudioRoute,
@@ -46,6 +45,8 @@ export interface DomainDefinition {
   shortTitle: string
   description: string
   icon: ComponentType<{ className?: string }>
+  /** Standalone single-page entry rendered without a redundant group header or sub-tab bar. */
+  standalone?: boolean
   items: readonly SubWorkspaceDefinition[]
 }
 
@@ -126,26 +127,19 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
   },
   {
     view: 'settings',
-    title: '认证与系统设置',
-    shortTitle: '认证与设置',
-    description: '平台扫码会话 · 访问密钥 · 临时 Cookie',
-    icon: ShieldCheck,
+    title: '平台登录与 Cookie',
+    shortTitle: '登录与 Cookie',
+    description: '平台扫码会话 · 分平台临时 Cookie 与令牌',
+    icon: QrCode,
+    standalone: true,
     items: [
       {
         view: 'settings',
         sub: 'sessions',
-        title: '平台扫码登录',
-        shortTitle: '扫码登录',
-        subtitle: 'B站 · 抖音 · 小红书持久化会话',
+        title: '平台登录与 Cookie',
+        shortTitle: '登录与 Cookie',
+        subtitle: '扫码会话 · 分平台 Cookie 与令牌',
         icon: QrCode,
-      },
-      {
-        view: 'settings',
-        sub: 'credentials',
-        title: '访问密钥与 Cookie',
-        shortTitle: '密钥与凭证',
-        subtitle: 'API Key · 会话级平台请求凭证',
-        icon: KeyRound,
       },
     ],
   },
@@ -223,8 +217,7 @@ export function AppSidebar({
     toggleTheme,
     route,
     navigate,
-    hasCredentials,
-    authRequired,
+    credentials,
     healthStatus,
     platformCount,
     anyAuthLoggedIn,
@@ -235,6 +228,8 @@ export function AppSidebar({
     failedDownloadsCount,
     completedDownloadsCount,
   } = useApp()
+
+  const configuredCookieCount = getConfiguredCredentialPlatforms(credentials).length
 
   const navButtonRefs = useRef<Array<HTMLButtonElement | null>>([])
   const health = getHealthPresentation(healthStatus, platformCount)
@@ -343,42 +338,19 @@ export function AppSidebar({
     }
 
     if (item.view === 'settings' && item.sub === 'sessions') {
-      if (anyAuthLoggedIn) {
+      const totalActive = loggedInCount + configuredCookieCount
+      if (anyAuthLoggedIn || configuredCookieCount > 0) {
         return (
           <span
-            title={`已有 ${loggedInCount} 个平台登录会话生效`}
+            title={`已激活 ${loggedInCount} 个扫码会话、${configuredCookieCount} 个平台临时 Cookie`}
             className="inline-flex items-center gap-1.25 text-[0.68rem] font-semibold text-[var(--success)]"
           >
             <span
               aria-hidden="true"
               className="size-2 shrink-0 rounded-full bg-[var(--success)] shadow-[0_0_0_3px_var(--success-soft)]"
             />
-            <span className="tabular-nums">{loggedInCount}</span>
+            <span className="tabular-nums">{totalActive}</span>
           </span>
-        )
-      }
-      return null
-    }
-
-    if (item.view === 'settings' && item.sub === 'credentials') {
-      if (authRequired && !hasCredentials) {
-        return (
-          <Badge
-            variant="warn"
-            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold"
-          >
-            需密钥
-          </Badge>
-        )
-      }
-      if (hasCredentials) {
-        return (
-          <Badge
-            variant="success"
-            className="px-1.5 py-0 text-[0.64rem] leading-4.5 font-bold"
-          >
-            已配置
-          </Badge>
         )
       }
       return null
@@ -444,28 +416,30 @@ export function AppSidebar({
                   : 'border-transparent bg-transparent',
               )}
             >
-              <div className="flex items-center gap-1.75 px-2 pt-0.5 pb-1">
-                <DomainIcon
-                  className={cn(
-                    'size-3.5 shrink-0',
-                    isDomainActive
-                      ? domain.view === 'bili'
-                        ? 'text-[#fb7299]'
-                        : 'text-[var(--accent-text)]'
-                      : 'text-[var(--text-muted)]',
-                  )}
-                />
-                <span
-                  className={cn(
-                    'text-[0.71rem] font-bold tracking-[0.06em]',
-                    isDomainActive
-                      ? 'text-[var(--text-primary)]'
-                      : 'text-[var(--text-muted)]',
-                  )}
-                >
-                  {domain.title}
-                </span>
-              </div>
+              {!domain.standalone && (
+                <div className="flex items-center gap-1.75 px-2 pt-0.5 pb-1">
+                  <DomainIcon
+                    className={cn(
+                      'size-3.5 shrink-0',
+                      isDomainActive
+                        ? domain.view === 'bili'
+                          ? 'text-[#fb7299]'
+                          : 'text-[var(--accent-text)]'
+                        : 'text-[var(--text-muted)]',
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      'text-[0.71rem] font-bold tracking-[0.06em]',
+                      isDomainActive
+                        ? 'text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)]',
+                    )}
+                  >
+                    {domain.title}
+                  </span>
+                </div>
+              )}
 
               <div className="flex flex-col gap-0.5">
                 {domain.items.map((item) => {

@@ -186,7 +186,7 @@ function UnlockedStudioWorkspace() {
           <BilibiliWorkspace />
         </div>
 
-        {/* Domain 3: 认证与系统设置 (`settings/sessions`, `settings/credentials`) */}
+        {/* Standalone Entry: 平台登录与 Cookie (`settings/sessions`) */}
         <div
           ref={(el) => {
             panelRefs.current.settings = el

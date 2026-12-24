@@ -1084,10 +1084,12 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                           : 'primary'
                       }
                       size="sm"
-                      onClick={openCredentialsSettings}
+                      onClick={() =>
+                        openCredentialsSettings(errorState.platform)
+                      }
                     >
                       <KeyRound className="size-4" />
-                      <span>配置访问密钥或平台 Cookie</span>
+                      <span>配置平台临时 Cookie</span>
                     </Button>
                   </>
                 )

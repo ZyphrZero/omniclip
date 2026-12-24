@@ -38,6 +38,7 @@ import {
   submitBilibiliDownloadChunked,
   verifyApiKeyWithServer,
 } from './api'
+import { normalizeCookiePlatformKey } from './platform-cookies'
 import {
   DEFAULT_BILI_DOWNLOAD_CONFIG,
   isSameStudioRoute,
@@ -57,12 +58,14 @@ import type {
   BilibiliDownloadTask,
   BiliStagedHandoff,
   BiliStagedHandoffInput,
+  CookiePlatformKey,
   CreateBilibiliDownloadPayload,
   LightboxInputItem,
   LightboxMediaItem,
   LightboxModalState,
   MediaData,
   OpenAuthOptions,
+  PlatformCookieMap,
   PlatformId,
   QRAuthPlatform,
   RegisteredPlatformInfo,
@@ -130,6 +133,12 @@ function normalizeLightboxItem(
   return null
 }
 
+function createInitialQRMap<T>(value: T): Record<QRAuthPlatform, T> {
+  return Object.fromEntries(
+    QR_AUTH_PLATFORMS.map((p) => [p, value]),
+  ) as Record<QRAuthPlatform, T>
+}
+
 export interface NavigateOptions {
   updateUrl?: boolean
 }
@@ -165,7 +174,21 @@ export interface AppContextValue {
   apiKeyPromptOpen: boolean
   openApiKeyPrompt: () => void
   closeApiKeyPrompt: () => void
-  openCredentialsSettings: () => void
+  credentialsFocusPlatform: CookiePlatformKey | null
+  clearCredentialsFocusPlatform: () => void
+  focusCredentialsPlatform: (
+    platform: CookiePlatformKey | PlatformId | string,
+  ) => void
+  openCredentialsSettings: (
+    platform?: CookiePlatformKey | PlatformId | string | unknown,
+  ) => void
+  savePlatformCredentials: (
+    next: {
+      platformCookies: PlatformCookieMap
+      tokenSupplement: string
+    },
+    toastMessage?: string,
+  ) => void
   updateCredentials: (creds: Partial<SessionCredentials>) => Promise<boolean>
   resetCredentials: () => void
   authRequired: boolean
@@ -349,13 +372,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [navigateRoute],
   )
 
-  // Normalize initial legacy `?tab=...` or migrated `?view=settings&sub=defaults` URL in place on mount
+  // Normalize initial legacy `?tab=...` or migrated `?view=settings&sub=defaults|credentials` URL in place on mount
   useEffect(() => {
     if (typeof window === 'undefined') return
     const params = new URLSearchParams(window.location.search)
-    const isLegacyDefaults =
-      params.get('view') === 'settings' && params.get('sub') === 'defaults'
-    if (params.has('tab') || isLegacyDefaults) {
+    const isLegacySettingsSub =
+      params.get('view') === 'settings' &&
+      (params.get('sub') === 'defaults' || params.get('sub') === 'credentials')
+    if (params.has('tab') || isLegacySettingsSub) {
       try {
         const normalized = readRouteFromLocation()
         const canonical = serializeRouteToUrl(normalized, window.location.href)
@@ -395,6 +419,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [authGateError, setAuthGateError] = useState('')
   const [serverAuthEnabled, setServerAuthEnabled] = useState(false)
   const [apiKeyPromptOpen, setApiKeyPromptOpen] = useState(false)
+  const [credentialsFocusPlatform, setCredentialsFocusPlatform] =
+    useState<CookiePlatformKey | null>(null)
   const [authRequired, setAuthRequired] = useState(false)
 
   // 4. Server health & platform discovery
@@ -441,25 +467,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  // 5. QR Auth sessions & route-aware pending return linkage
+  // 5. QR Auth sessions & route-aware pending return linkage (dynamically keyed by QR_AUTH_PLATFORMS)
   const [authSessions, setAuthSessions] = useState<
     Record<QRAuthPlatform, AuthSessionInfo | null>
-  >({
-    douyin: null,
-    xiaohongshu: null,
-    bilibili: null,
-  })
+  >(() => createInitialQRMap<AuthSessionInfo | null>(null))
   const [authHighlightPlatform, setAuthHighlightPlatform] =
     useState<QRAuthPlatform | null>(null)
   const [authAutoStartPlatform, setAuthAutoStartPlatform] =
     useState<QRAuthPlatform | null>(null)
   const [authPendingReturn, setAuthPendingReturn] = useState<
     Record<QRAuthPlatform, AuthReturnContext | null>
-  >({
-    douyin: null,
-    xiaohongshu: null,
-    bilibili: null,
-  })
+  >(() => createInitialQRMap<AuthReturnContext | null>(null))
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const setAuthSessionSnapshot = useCallback(
@@ -1066,16 +1084,76 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setApiKeyPromptOpen(false)
   }, [])
 
-  const openCredentialsSettings = useCallback(() => {
-    closeWorkDetail()
-    navigate('settings', 'credentials')
-  }, [closeWorkDetail, navigate])
+  const clearCredentialsFocusPlatform = useCallback(() => {
+    setCredentialsFocusPlatform(null)
+  }, [])
+
+  const focusCredentialsPlatform = useCallback(
+    (platform: CookiePlatformKey | PlatformId | string) => {
+      const normalized = normalizeCookiePlatformKey(platform)
+      if (normalized) {
+        setCredentialsFocusPlatform(normalized)
+      }
+    },
+    [],
+  )
+
+  const openCredentialsSettings = useCallback(
+    (platform?: CookiePlatformKey | PlatformId | string | unknown) => {
+      closeWorkDetail()
+      if (typeof platform === 'string') {
+        const normalized = normalizeCookiePlatformKey(platform)
+        if (normalized) {
+          setCredentialsFocusPlatform(normalized)
+        }
+      }
+      navigate('settings', 'sessions')
+    },
+    [closeWorkDetail, navigate],
+  )
+
+  const savePlatformCredentials = useCallback(
+    (
+      next: {
+        platformCookies: PlatformCookieMap
+        tokenSupplement: string
+      },
+      toastMessage?: string,
+    ) => {
+      const current = loadCredentials()
+      const saved = saveCredentials({
+        apiKey: current.apiKey,
+        platformCookies: next.platformCookies,
+        tokenSupplement: next.tokenSupplement,
+      })
+      setCredentials(saved)
+      const hasAny =
+        Boolean(saved.tokenSupplement) ||
+        Object.values(saved.platformCookies).some((v) => Boolean(v && v.trim()))
+      showToast(
+        toastMessage ||
+          (hasAny
+            ? '分平台临时 Cookie 与令牌已在当前会话生效'
+            : '已清空当前会话暂存的全部临时 Cookie 与令牌'),
+        toastMessage ? 'success' : hasAny ? 'success' : 'info',
+      )
+    },
+    [],
+  )
 
   const updateCredentials = useCallback(
     async (next: Partial<SessionCredentials>): Promise<boolean> => {
+      const current = loadCredentials()
       const merged: SessionCredentials = {
-        ...loadCredentials(),
-        ...next,
+        apiKey: next.apiKey !== undefined ? next.apiKey : current.apiKey,
+        platformCookies:
+          next.platformCookies !== undefined
+            ? next.platformCookies
+            : current.platformCookies,
+        tokenSupplement:
+          next.tokenSupplement !== undefined
+            ? next.tokenSupplement
+            : current.tokenSupplement,
       }
       const nextKey = String(merged.apiKey || '').trim()
 
@@ -1236,9 +1314,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const loggedInCount = useMemo(
     () =>
-      [douyinLoggedIn, bilibiliLoggedIn, xiaohongshuLoggedIn].filter(Boolean)
+      QR_AUTH_PLATFORMS.filter((p) => Boolean(authSessions[p]?.logged_in))
         .length,
-    [bilibiliLoggedIn, douyinLoggedIn, xiaohongshuLoggedIn],
+    [authSessions],
   )
   const anyAuthLoggedIn = loggedInCount > 0
 
@@ -1263,7 +1341,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       apiKeyPromptOpen,
       openApiKeyPrompt,
       closeApiKeyPrompt,
+      credentialsFocusPlatform,
+      clearCredentialsFocusPlatform,
+      focusCredentialsPlatform,
       openCredentialsSettings,
+      savePlatformCredentials,
       updateCredentials,
       resetCredentials,
       authRequired,
@@ -1351,7 +1433,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       apiKeyPromptOpen,
       openApiKeyPrompt,
       closeApiKeyPrompt,
+      credentialsFocusPlatform,
+      clearCredentialsFocusPlatform,
+      focusCredentialsPlatform,
       openCredentialsSettings,
+      savePlatformCredentials,
       updateCredentials,
       resetCredentials,
       authRequired,

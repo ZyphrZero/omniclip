@@ -19,7 +19,7 @@ export type PlatformId =
 
 export type SingleRoutePlatform = 'auto' | Exclude<PlatformId, 'douyinhome'>
 
-export type QRAuthPlatform = 'douyin' | 'xiaohongshu' | 'bilibili'
+export type QRAuthPlatform = 'douyin' | 'xiaohongshu' | 'bilibili' | 'netease'
 
 // ==================== Two-Tier 3-Domain / 9-Sub-Workspace Routing ====================
 
@@ -29,7 +29,7 @@ export type ParseSubView = 'single' | 'batch' | 'author'
 
 export type BiliSubView = 'parser' | 'active' | 'completed' | 'defaults'
 
-export type SettingsSubView = 'sessions' | 'credentials'
+export type SettingsSubView = 'sessions'
 
 export type WorkspaceSubView = ParseSubView | BiliSubView | SettingsSubView
 
@@ -828,10 +828,27 @@ export interface BilibiliDownloadDeleteData {
 
 // ==================== Credentials, Modals & Lightbox ====================
 
+export type CookiePlatformKey =
+  | 'bilibili'
+  | 'douyin'
+  | 'xiaohongshu'
+  | 'rednote'
+  | 'netease'
+  | 'doubao'
+  | 'weibo'
+  | 'kuaishou'
+  | 'toutiao'
+  | 'jimeng'
+
+export type CookiePlatformTabKey = Exclude<CookiePlatformKey, 'rednote'>
+
+export type PlatformCookieMap = Partial<Record<CookiePlatformKey, string>>
+
 export interface SessionCredentials {
   apiKey: string
-  platformCookie: string
-  rednoteCookie: string
+  /** Strictly platform-isolated temporary cookies sent only to their matching platform requests. */
+  platformCookies: PlatformCookieMap
+  /** Doubao direct video share header `X-Tt-Token-Supplement` (mutually optional with Doubao Cookie). */
   tokenSupplement: string
 }
 

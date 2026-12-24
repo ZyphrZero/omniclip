@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   CheckCircle2,
   Compass,
+  GitCommitHorizontal,
   Layers,
   ListVideo,
   Moon,
@@ -21,6 +22,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { useApp } from '@/lib/app-context'
+import { COMMIT_LOG_META } from '@/lib/commit-log'
 import { getConfiguredCredentialPlatforms } from '@/lib/platform-cookies'
 import type {
   ServerHealthStatus,
@@ -217,6 +219,7 @@ export function AppSidebar({
     toggleTheme,
     route,
     navigate,
+    openCommitLog,
     credentials,
     healthStatus,
     platformCount,
@@ -508,54 +511,87 @@ export function AppSidebar({
         })}
       </nav>
 
-      {/* Sidebar Footer: Server Health Pill + GitHub + Theme Toggle */}
-      <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] pt-3">
-        <div
-          title="后端健康状态与已注册平台数量"
-          className={cn(
-            'inline-flex min-w-0 flex-1 items-center gap-2 rounded-[11px] border px-2.75 py-1.5 text-[0.76rem] whitespace-nowrap text-[var(--text-secondary)]',
-            health.pillClass,
-          )}
-        >
-          <span
-            aria-hidden="true"
-            className={cn('size-2 shrink-0 rounded-full', health.dotClass)}
-          />
-          <span className="truncate">{health.label}</span>
-        </div>
-
-        <Button
-          asChild
-          variant="ghost"
-          size="icon-sm"
-          className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
-        >
-          <a
-            href={GITHUB_REPO_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label="访问 GitHub 开源仓库"
-            title="GitHub 开源仓库 · ZyphrZero/omniclip"
-          >
-            <GitHubMarkIcon className="size-4" />
-          </a>
-        </Button>
-
-        <Button
+      {/* Sidebar Footer: Commit Changelog Entry + Server Health Pill + GitHub + Theme Toggle */}
+      <div className="flex flex-col gap-2 border-t border-[var(--border-subtle)] pt-3">
+        <button
           type="button"
-          variant="ghost"
-          size="icon-sm"
-          onClick={toggleTheme}
-          aria-label="切换深浅色主题"
-          title="切换深色 / 浅色主题"
-          className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+          id={isSheet ? undefined : 'btn-open-commit-log'}
+          onClick={() => {
+            onNavigate?.()
+            openCommitLog()
+          }}
+          className="group flex w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.75 py-1.75 text-left text-[0.78rem] font-medium text-[var(--text-secondary)] transition-colors outline-none hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
         >
-          {theme === 'dark' ? (
-            <Sun className="size-4" />
-          ) : (
-            <Moon className="size-4" />
-          )}
-        </Button>
+          <span className="flex min-w-0 items-center gap-2">
+            <GitCommitHorizontal
+              aria-hidden="true"
+              className="size-3.75 shrink-0 text-[var(--accent-text)]"
+            />
+            <span className="truncate font-semibold">更新记录</span>
+          </span>
+
+          <span className="flex shrink-0 items-center gap-1.5">
+            {COMMIT_LOG_META.latestCommit && (
+              <code className="rounded bg-[var(--bg-surface)] px-1.5 py-px font-mono text-[0.67rem] text-[var(--text-muted)] transition-colors group-hover:text-[var(--accent-text)]">
+                {COMMIT_LOG_META.latestCommit.shortHash}
+              </code>
+            )}
+            {COMMIT_LOG_META.totalCount > 0 && (
+              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-px text-[0.65rem] leading-tight font-semibold text-[var(--text-secondary)] tabular-nums">
+                {COMMIT_LOG_META.totalCount}
+              </span>
+            )}
+          </span>
+        </button>
+
+        <div className="flex items-center gap-2">
+          <div
+            title="后端健康状态与已注册平台数量"
+            className={cn(
+              'inline-flex min-w-0 flex-1 items-center gap-2 rounded-[11px] border px-2.75 py-1.5 text-[0.76rem] whitespace-nowrap text-[var(--text-secondary)]',
+              health.pillClass,
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn('size-2 shrink-0 rounded-full', health.dotClass)}
+            />
+            <span className="truncate">{health.label}</span>
+          </div>
+
+          <Button
+            asChild
+            variant="ghost"
+            size="icon-sm"
+            className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+          >
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="访问 GitHub 开源仓库"
+              title="GitHub 开源仓库 · ZyphrZero/omniclip"
+            >
+              <GitHubMarkIcon className="size-4" />
+            </a>
+          </Button>
+
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={toggleTheme}
+            aria-label="切换深浅色主题"
+            title="切换深色 / 浅色主题"
+            className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+          >
+            {theme === 'dark' ? (
+              <Sun className="size-4" />
+            ) : (
+              <Moon className="size-4" />
+            )}
+          </Button>
+        </div>
       </div>
     </aside>
   )

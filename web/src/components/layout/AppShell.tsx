@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { Menu, Moon, Sun } from 'lucide-react'
+import { GitCommitHorizontal, Menu, Moon, Sun } from 'lucide-react'
 
 import {
   GITHUB_REPO_URL,
@@ -37,6 +37,7 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
     toggleTheme,
     route,
     navigate,
+    openCommitLog,
     credentials,
     healthStatus,
     platformCount,
@@ -122,6 +123,18 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                     {health.label}
                   </span>
                 </div>
+
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={openCommitLog}
+                  aria-label="查看 Commit 更新记录"
+                  title="Commit 更新记录"
+                  className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+                >
+                  <GitCommitHorizontal className="size-4" />
+                </Button>
 
                 <Button
                   asChild

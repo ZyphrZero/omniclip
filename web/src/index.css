@@ -637,6 +637,93 @@
   background-size: 26px 26px, 100% 100% !important;
 }
 
+/* ==========================================================================
+   Commit Changelog Badges & Native <details> Disclosure Motion
+   ========================================================================== */
+.commit-type-feat {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+.commit-type-fix {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+.commit-type-perf,
+.commit-type-docs {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: var(--success-border);
+}
+
+.commit-type-refactor {
+  background: rgba(14, 165, 233, 0.14);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.34);
+}
+[data-theme="light"] .commit-type-refactor,
+.light .commit-type-refactor {
+  background: rgba(2, 132, 199, 0.1);
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.28);
+}
+
+.commit-type-style {
+  background: rgba(217, 70, 239, 0.14);
+  color: #e879f9;
+  border-color: rgba(232, 121, 249, 0.34);
+}
+[data-theme="light"] .commit-type-style,
+.light .commit-type-style {
+  background: rgba(192, 38, 211, 0.09);
+  color: #a21caf;
+  border-color: rgba(192, 38, 211, 0.26);
+}
+
+.commit-type-neutral {
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-color: var(--border-strong);
+}
+
+.commit-details-summary {
+  list-style: none;
+}
+
+.commit-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.commit-details[open] > .commit-details-summary .commit-details-chevron {
+  rotate: 90deg;
+}
+
+.commit-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.commit-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .commit-details::details-content {
+    transition:
+      block-size 0.24s ease-in-out,
+      content-visibility 0.24s ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+
+  .commit-details-chevron {
+    transition: rotate 0.2s ease;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -174,6 +174,9 @@ export interface AppContextValue {
   apiKeyPromptOpen: boolean
   openApiKeyPrompt: () => void
   closeApiKeyPrompt: () => void
+  commitLogOpen: boolean
+  openCommitLog: () => void
+  closeCommitLog: () => void
   credentialsFocusPlatform: CookiePlatformKey | null
   clearCredentialsFocusPlatform: () => void
   focusCredentialsPlatform: (
@@ -420,6 +423,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [authGateError, setAuthGateError] = useState('')
   const [serverAuthEnabled, setServerAuthEnabled] = useState(false)
   const [apiKeyPromptOpen, setApiKeyPromptOpen] = useState(false)
+  const [commitLogOpen, setCommitLogOpen] = useState(false)
   const [credentialsFocusPlatform, setCredentialsFocusPlatform] =
     useState<CookiePlatformKey | null>(null)
   const [authRequired, setAuthRequired] = useState(false)
@@ -1053,6 +1057,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const empty = clearCredentials()
     setCredentials(empty)
     setApiKeyPromptOpen(false)
+    setCommitLogOpen(false)
     closeWorkDetail()
     closeLightbox()
     setAuthGateError('')
@@ -1085,6 +1090,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const closeApiKeyPrompt = useCallback(() => {
     setApiKeyPromptOpen(false)
+  }, [])
+
+  const openCommitLog = useCallback(() => {
+    setCommitLogOpen(true)
+  }, [])
+
+  const closeCommitLog = useCallback(() => {
+    setCommitLogOpen(false)
   }, [])
 
   const clearCredentialsFocusPlatform = useCallback(() => {
@@ -1344,6 +1357,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       apiKeyPromptOpen,
       openApiKeyPrompt,
       closeApiKeyPrompt,
+      commitLogOpen,
+      openCommitLog,
+      closeCommitLog,
       credentialsFocusPlatform,
       clearCredentialsFocusPlatform,
       focusCredentialsPlatform,
@@ -1436,6 +1452,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       apiKeyPromptOpen,
       openApiKeyPrompt,
       closeApiKeyPrompt,
+      commitLogOpen,
+      openCommitLog,
+      closeCommitLog,
       credentialsFocusPlatform,
       clearCredentialsFocusPlatform,
       focusCredentialsPlatform,

@@ -10,6 +10,7 @@ import {
 } from '@/features/auth'
 import { BatchParsePanel } from '@/features/batch'
 import { BilibiliWorkspace } from '@/features/bilibili'
+import { CommitLogDialog } from '@/features/changelog'
 import { DouyinHomePanel } from '@/features/douyin-home'
 import {
   LightboxModal,
@@ -202,6 +203,7 @@ function UnlockedStudioWorkspace() {
 
       {/* Global Overlays & Dialogs */}
       <ApiKeyPromptDialog />
+      <CommitLogDialog />
       <WorkDetailDialog />
       <LightboxModal />
       <Toaster />

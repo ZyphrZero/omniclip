@@ -114,8 +114,8 @@ export function AdvancedOptionsDrawer({
     (visibleGroups.offlineJson && !commentsDataCheck.valid)
 
   return (
-    <div className="mt-4 rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-4">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+    <div className="mt-4 border-t border-[var(--border-subtle)] pt-3.5">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs text-[var(--text-secondary)]">
         <span>{visibleGroups.hintText}</span>
         <div className="flex items-center gap-2">
           {hasActive && (
@@ -145,7 +145,7 @@ export function AdvancedOptionsDrawer({
       {visibleGroups.visibleGroupCount > 0 && (
         <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
           {visibleGroups.videoQuality && (
-            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[14px] border-0 bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-2">
                 <span className="grid size-6.5 place-items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <Video className="size-3.5" />
@@ -220,7 +220,7 @@ export function AdvancedOptionsDrawer({
           )}
 
           {visibleGroups.bilibiliStream && (
-            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[14px] border-0 bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-2">
                 <span className="grid size-6.5 place-items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <Zap className="size-3.5" />
@@ -274,75 +274,81 @@ export function AdvancedOptionsDrawer({
             </fieldset>
           )}
 
-          {visibleGroups.xiaohongshuImage && (
-            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+          {(visibleGroups.imageFormat || visibleGroups.xiaohongshuImage) && (
+            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[14px] border-0 bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-2">
                 <span className="grid size-6.5 place-items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <ImageIcon className="size-3.5" />
                 </span>
                 <span className="text-[0.86rem] font-bold text-[var(--text-primary)]">
-                  小红书图集与探测
+                  图集格式与探测
                 </span>
                 <span className="ml-auto text-[0.7rem] text-[var(--text-muted)]">
-                  小红书 / RedNote
+                  抖音 · 小红书
                 </span>
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="opt-image-format">
-                  图片格式 <code className="text-[0.72rem]">image_format</code>
-                </Label>
-                <Select
-                  value={options.image_format || AUTO_SENTINEL}
-                  onValueChange={(val) =>
-                    onUpdateOption(
-                      'image_format',
-                      val === AUTO_SENTINEL ? '' : val,
-                    )
-                  }
+              {visibleGroups.imageFormat && (
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="opt-image-format">
+                    图片格式 <code className="text-[0.72rem]">image_format</code>
+                  </Label>
+                  <Select
+                    value={options.image_format || AUTO_SENTINEL}
+                    onValueChange={(val) =>
+                      onUpdateOption(
+                        'image_format',
+                        val === AUTO_SENTINEL ? '' : val,
+                      )
+                    }
+                  >
+                    <SelectTrigger id="opt-image-format">
+                      <SelectValue placeholder="图格式: 自动 (默认 JPG)" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={AUTO_SENTINEL}>
+                        图格式: 自动 (默认 JPG)
+                      </SelectItem>
+                      <SelectItem value="jpg">JPG</SelectItem>
+                      <SelectItem value="png">PNG</SelectItem>
+                      <SelectItem value="webp">WebP</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+
+              {visibleGroups.xiaohongshuImage && (
+                <label
+                  htmlFor="opt-probe-size"
+                  className={cn(
+                    'flex cursor-pointer items-center gap-3 rounded-[12px] border px-3 py-2.5 transition-colors',
+                    options.probe_size
+                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
+                      : 'border-transparent bg-[var(--bg-surface)] hover:border-[var(--accent-border)]',
+                  )}
                 >
-                  <SelectTrigger id="opt-image-format">
-                    <SelectValue placeholder="图格式: 自动" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={AUTO_SENTINEL}>图格式: 自动</SelectItem>
-                    <SelectItem value="png">PNG</SelectItem>
-                    <SelectItem value="webp">WebP</SelectItem>
-                    <SelectItem value="jpg">JPG</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <label
-                htmlFor="opt-probe-size"
-                className={cn(
-                  'flex cursor-pointer items-center gap-3 rounded-[12px] border px-3 py-2.5 transition-colors',
-                  options.probe_size
-                    ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
-                )}
-              >
-                <Switch
-                  id="opt-probe-size"
-                  checked={options.probe_size}
-                  onCheckedChange={(checked) =>
-                    onUpdateOption('probe_size', Boolean(checked))
-                  }
-                />
-                <span className="flex min-w-0 flex-col">
-                  <span className="text-[0.84rem] font-semibold text-[var(--text-primary)]">
-                    探测主视频真实大小
+                  <Switch
+                    id="opt-probe-size"
+                    checked={options.probe_size}
+                    onCheckedChange={(checked) =>
+                      onUpdateOption('probe_size', Boolean(checked))
+                    }
+                  />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="text-[0.84rem] font-semibold text-[var(--text-primary)]">
+                      探测主视频真实大小
+                    </span>
+                    <span className="text-[0.73rem] text-[var(--text-muted)]">
+                      <code>probe_size=1</code>
+                    </span>
                   </span>
-                  <span className="text-[0.73rem] text-[var(--text-muted)]">
-                    <code>probe_size=1</code>
-                  </span>
-                </span>
-              </label>
+                </label>
+              )}
             </fieldset>
           )}
 
           {visibleGroups.comments && (
-            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[14px] border-0 bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-2">
                 <span className="grid size-6.5 place-items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <MessageSquare className="size-3.5" />
@@ -361,7 +367,7 @@ export function AdvancedOptionsDrawer({
                   'flex cursor-pointer items-center gap-3 rounded-[12px] border px-3 py-2.5 transition-colors',
                   options.include_comments
                     ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
-                    : 'border-[var(--border-subtle)] bg-[var(--bg-input)] hover:border-[var(--accent-border)]',
+                    : 'border-transparent bg-[var(--bg-surface)] hover:border-[var(--accent-border)]',
                 )}
               >
                 <Switch
@@ -402,7 +408,7 @@ export function AdvancedOptionsDrawer({
           )}
 
           {visibleGroups.neteaseAudio && (
-            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[14px] border-0 bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-2">
                 <span className="grid size-6.5 place-items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <Music2 className="size-3.5" />
@@ -454,7 +460,7 @@ export function AdvancedOptionsDrawer({
           )}
 
           {visibleGroups.doubaoMode && (
-            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+            <fieldset className="flex min-w-0 flex-col gap-3 rounded-[14px] border-0 bg-[var(--bg-subtle)] p-3.5">
               <div className="flex items-center gap-2">
                 <span className="grid size-6.5 place-items-center rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <Sparkles className="size-3.5" />
@@ -500,7 +506,7 @@ export function AdvancedOptionsDrawer({
         <Collapsible
           open={offlineOpen}
           onOpenChange={onOfflineOpenChange}
-          className="mt-3.5 rounded-[12px] border border-dashed border-[var(--border-strong)] px-3.5 py-3"
+          className="mt-3.5 rounded-[14px] bg-[var(--bg-subtle)] px-3.5 py-3"
         >
           <CollapsibleTrigger asChild>
             <button

@@ -11,6 +11,7 @@ import {
   Download,
   Eye,
   Layers,
+  Link2,
   ListChecks,
   Loader2,
   Square,
@@ -24,7 +25,15 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Progress } from '@/components/ui/progress'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import { resolveWorkPageUrl } from '@/features/media/media-helpers'
 import type { RenderMediaCardFn } from '@/features/single'
 import {
   BATCH_CHUNK_SIZE,
@@ -37,6 +46,14 @@ import {
   parseBatchChunked,
 } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
+import {
+  dispatchMediaDownloads,
+  getFormatShortLabel,
+  IMAGE_DOWNLOAD_FORMAT_OPTIONS,
+  useImageDownloadFormat,
+  type ImageDownloadFormat,
+  type MediaDownloadItem,
+} from '@/lib/image-download'
 import {
   buildSanitizedFilename,
   copyTextToClipboard,
@@ -124,6 +141,64 @@ function formatMediaTypeLabel(media: MediaData, platform: string): string {
   return '视频'
 }
 
+function collectBatchImageOrLiveTasks(
+  media: MediaData,
+  platform: string,
+): MediaDownloadItem[] {
+  const tasks: MediaDownloadItem[] = []
+  const titleLabel = media.title || media.desc || `${platform || 'work'}`
+
+  if (
+    media.type === 'live' &&
+    Array.isArray(media.live_photo) &&
+    media.live_photo.length > 0
+  ) {
+    media.live_photo.forEach((lp, idx) => {
+      if (isSafeHttpUrl(lp?.image)) {
+        tasks.push({
+          url: lp.image,
+          platform,
+          mediaType: 'image',
+          filename: buildSanitizedFilename(
+            [titleLabel, `live_${idx + 1}_photo`],
+            'live_photo',
+          ),
+        })
+      }
+      if (isSafeHttpUrl(lp?.video)) {
+        tasks.push({
+          url: lp.video,
+          platform,
+          mediaType: 'video',
+          filename: buildSanitizedFilename(
+            [titleLabel, `live_${idx + 1}_video`],
+            'live_video',
+          ),
+        })
+      }
+    })
+    return tasks
+  }
+
+  if (Array.isArray(media.images) && media.images.length > 0) {
+    media.images.forEach((img, idx) => {
+      if (isSafeHttpUrl(img)) {
+        tasks.push({
+          url: img,
+          platform,
+          mediaType: 'image',
+          filename: buildSanitizedFilename(
+            [titleLabel, media.images.length > 1 ? idx + 1 : undefined],
+            'image',
+          ),
+        })
+      }
+    })
+  }
+
+  return tasks
+}
+
 function BatchThumb({
   url,
   platform,
@@ -198,6 +273,11 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
 
   const [results, setResults] = useState<BatchParseItemResult[]>([])
   const [progress, setProgress] = useState<BatchProgressState | null>(null)
+  const [batchImageFormat, setBatchImageFormat] =
+    useImageDownloadFormat('batch')
+  const [downloadingRowKey, setDownloadingRowKey] = useState<string | null>(
+    null,
+  )
   const [expandedInlineKey, setExpandedInlineKey] = useState<string | null>(
     null,
   )
@@ -268,6 +348,20 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
     }
     return urls
   }, [results])
+
+  const hasBatchImageOrLiveResults = useMemo(
+    () =>
+      results.some(
+        (item) =>
+          item.code === 200 &&
+          isLoadedMediaData(item.data) &&
+          !isBilibiliBatchResultItem(item) &&
+          ((Array.isArray(item.data.images) && item.data.images.length > 0) ||
+            (Array.isArray(item.data.live_photo) &&
+              item.data.live_photo.length > 0)),
+      ),
+    [results],
+  )
 
   const handleTextChange = useCallback((nextValue: string) => {
     setBatchText(nextValue)
@@ -543,6 +637,29 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
     })
   }, [extractedItems])
 
+  const handleCopyAllWorkLinks = useCallback(async () => {
+    const seen = new Set<string>()
+    const workUrls: string[] = []
+    for (const item of results) {
+      if (item.code === 200 && isLoadedMediaData(item.data)) {
+        const u = resolveWorkPageUrl(item.data, item.input_url)
+        if (u && !seen.has(u)) {
+          seen.add(u)
+          workUrls.push(u)
+        }
+      }
+    }
+    if (workUrls.length === 0) {
+      showToast('没有可复制的作品原帖链接', 'info')
+      return
+    }
+    const ok = await copyTextToClipboard(workUrls.join('\n'))
+    showToast(
+      ok ? `已复制 ${workUrls.length} 条作品链接` : '复制失败',
+      ok ? 'success' : 'error',
+    )
+  }, [results, showToast])
+
   const handleCopyAllLinks = useCallback(async () => {
     const allUrls: string[] = []
     for (const item of results) {
@@ -584,16 +701,55 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
     async (media: MediaData) => {
       const urls = collectDirectUrlsFromMedia(media)
       if (urls.length === 0) {
-        showToast('该作品暂无可复制的直链', 'info')
+        showToast('该作品暂无可复制的媒体直链', 'info')
         return
       }
       const ok = await copyTextToClipboard(urls.join('\n'))
       showToast(
-        ok ? `已复制 ${urls.length} 条直链` : '复制失败',
+        ok ? `已复制 ${urls.length} 条媒体直链` : '复制失败',
         ok ? 'success' : 'error',
       )
     },
     [showToast],
+  )
+
+  const handleCopyItemWorkLink = useCallback(
+    async (media: MediaData, inputUrl?: string) => {
+      const url = resolveWorkPageUrl(media, inputUrl)
+      if (!url) {
+        showToast('该作品暂无可复制的作品链接', 'info')
+        return
+      }
+      const ok = await copyTextToClipboard(url)
+      showToast(ok ? '已复制作品链接' : '复制失败', ok ? 'success' : 'error')
+    },
+    [showToast],
+  )
+
+  const handleDownloadBatchGalleryOrLive = useCallback(
+    async (
+      rowKey: string,
+      tasks: readonly MediaDownloadItem[],
+    ) => {
+      if (tasks.length === 0 || downloadingRowKey === rowKey) return
+      setDownloadingRowKey(rowKey)
+      if (tasks.length > 1) {
+        showToast(
+          `已开始下载 ${tasks.length} 个媒体文件（图片格式：${getFormatShortLabel(batchImageFormat)}）`,
+          'info',
+        )
+      }
+      try {
+        await dispatchMediaDownloads(
+          tasks,
+          batchImageFormat,
+          tasks.length > 1 ? 260 : 0,
+        )
+      } finally {
+        setDownloadingRowKey((prev) => (prev === rowKey ? null : prev))
+      }
+    },
+    [batchImageFormat, downloadingRowKey, showToast],
   )
 
   const progressPct = useMemo(() => {
@@ -895,6 +1051,30 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {hasBatchImageOrLiveResults && (
+              <Select
+                value={batchImageFormat}
+                onValueChange={(val) =>
+                  setBatchImageFormat(val as ImageDownloadFormat)
+                }
+              >
+                <SelectTrigger
+                  aria-label="选择批量图片下载格式"
+                  size="sm"
+                  className="h-8 w-[124px] text-xs"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {IMAGE_DOWNLOAD_FORMAT_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      图片: {opt.shortLabel}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
             {resultBilibiliUrls.length > 0 && (
               <Button
                 type="button"
@@ -913,15 +1093,28 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
             )}
 
             {succeededCount > 0 && (
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={() => void handleCopyAllLinks()}
-              >
-                <Copy className="size-3.5" />
-                <span>复制全部媒体直链</span>
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  title="复制所有解析成功作品的原帖页面链接（每行一条）"
+                  onClick={() => void handleCopyAllWorkLinks()}
+                >
+                  <Link2 className="size-3.5" />
+                  <span>复制全部作品链接</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  title="复制所有解析成功作品的无水印媒体 CDN 直链"
+                  onClick={() => void handleCopyAllLinks()}
+                >
+                  <Copy className="size-3.5" />
+                  <span>复制全部媒体直链</span>
+                </Button>
+              </>
             )}
 
             <Button
@@ -961,11 +1154,33 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                 ''
               : ''
 
-            // Direct proxy download link is ONLY built for non-Bilibili platforms (zero direct Bilibili downloads)
+            // Direct proxy download or multi-file gallery/live download (non-Bilibili platforms only)
+            const workPageUrl = media
+              ? resolveWorkPageUrl(media, item.input_url)
+              : ''
+            const galleryOrLiveTasks =
+              media && !isBili
+                ? collectBatchImageOrLiveTasks(media, platStr)
+                : []
             let directDownloadHref = ''
-            let directDownloadLabel = '直接下载'
+            let galleryDownloadLabel = ''
             if (media && !isBili) {
-              if (isSafeHttpUrl(media.url)) {
+              if (
+                galleryOrLiveTasks.length > 0 &&
+                !isSafeHttpUrl(media.url)
+              ) {
+                const fmtBadge = getFormatShortLabel(batchImageFormat)
+                if (media.type === 'live') {
+                  galleryDownloadLabel = `下载实况 (${media.live_photo?.length || 1})`
+                } else if (galleryOrLiveTasks.length > 1) {
+                  galleryDownloadLabel = `下载图集 (${galleryOrLiveTasks.length})`
+                } else {
+                  galleryDownloadLabel =
+                    batchImageFormat === 'original'
+                      ? '下载原图'
+                      : `下载 ${fmtBadge}`
+                }
+              } else if (isSafeHttpUrl(media.url)) {
                 const filename = buildSanitizedFilename(
                   [media.title, media.quality],
                   'media',
@@ -976,18 +1191,6 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                   filename,
                   download: true,
                 })
-              } else if (isSafeHttpUrl(media.images?.[0])) {
-                const filename = buildSanitizedFilename(
-                  [media.title, '1'],
-                  'image',
-                )
-                directDownloadHref = buildProxyUrl(media.images[0], {
-                  platform: platStr,
-                  mediaType: 'image',
-                  filename,
-                  download: true,
-                })
-                directDownloadLabel = '下载首图'
               }
             }
 
@@ -1071,6 +1274,24 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                   <div className="flex flex-wrap items-center gap-1.5">
                     {isOk && media ? (
                       <>
+                        {workPageUrl && (
+                          <Button
+                            type="button"
+                            variant="subtle"
+                            size="xs"
+                            title="复制该作品的原帖页面链接"
+                            onClick={() =>
+                              void handleCopyItemWorkLink(
+                                media,
+                                item.input_url,
+                              )
+                            }
+                          >
+                            <Link2 className="size-3" />
+                            <span>作品链接</span>
+                          </Button>
+                        )}
+
                         {isBili ? (
                           <Button
                             type="button"
@@ -1098,15 +1319,36 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                               type="button"
                               variant="subtle"
                               size="xs"
+                              title="复制该作品内全部无水印图片与音视频文件 CDN 直链"
                               onClick={() =>
                                 void handleCopyItemDirectUrls(media)
                               }
                             >
                               <Copy className="size-3" />
-                              <span>复制直链</span>
+                              <span>媒体直链</span>
                             </Button>
 
-                            {directDownloadHref && (
+                            {galleryDownloadLabel ? (
+                              <Button
+                                type="button"
+                                variant="subtle"
+                                size="xs"
+                                disabled={downloadingRowKey === rowKey}
+                                onClick={() =>
+                                  void handleDownloadBatchGalleryOrLive(
+                                    rowKey,
+                                    galleryOrLiveTasks,
+                                  )
+                                }
+                              >
+                                {downloadingRowKey === rowKey ? (
+                                  <Loader2 className="size-3 animate-spin" />
+                                ) : (
+                                  <Download className="size-3" />
+                                )}
+                                <span>{galleryDownloadLabel}</span>
+                              </Button>
+                            ) : directDownloadHref ? (
                               <Button asChild variant="subtle" size="xs">
                                 <a
                                   href={directDownloadHref}
@@ -1114,10 +1356,10 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                                   rel="noopener"
                                 >
                                   <Download className="size-3" />
-                                  <span>{directDownloadLabel}</span>
+                                  <span>直接下载</span>
                                 </a>
                               </Button>
-                            )}
+                            ) : null}
                           </>
                         )}
 
@@ -1259,6 +1501,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                         data: item.data,
                       },
                       compact: true,
+                      hidePlatformBadge: true,
                     })}
                   </div>
                 )}

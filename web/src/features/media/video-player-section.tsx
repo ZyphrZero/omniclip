@@ -662,7 +662,7 @@ export function VideoPlayerSection({
           </div>
 
           {/* Integrated Active Stream Info & Primary Action Bar directly below video */}
-          <div className="flex flex-col gap-2.5 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.75">
+          <div className="flex flex-col gap-2.5 rounded-[14px] bg-[var(--bg-subtle)] px-3.5 py-2.75">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
                 <Film className="size-3.5 shrink-0 text-[var(--accent-text)]" />
@@ -771,7 +771,7 @@ export function VideoPlayerSection({
         {hasSidePanel && (
           <div className="flex min-w-0 flex-col gap-3">
             {isBili ? (
-              <div className="flex flex-col gap-3 rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+              <div className="flex flex-col gap-3 rounded-[16px] bg-[var(--bg-subtle)] p-3.5">
                 {/* 1. Unified Bilibili Video Quality Tiers Grid */}
                 {unifiedBiliTiers.length > 0 && (
                   <div className="flex flex-col gap-2">
@@ -955,7 +955,7 @@ export function VideoPlayerSection({
               </div>
             ) : (
               /* Non-Bilibili Multi-Stream Quality Selector */
-              <div className="rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3.5">
+              <div className="rounded-[16px] bg-[var(--bg-subtle)] p-3.5">
                 <h4 className="m-0 mb-2.5 flex items-center justify-between text-xs font-bold text-[var(--text-secondary)]">
                   <span>视频画质与编码流 ({videoStreams.length})</span>
                 </h4>
@@ -1014,7 +1014,7 @@ export function VideoPlayerSection({
 
       {/* Full-Width Compact Horizontal DASH Audio Track Strip (Bilibili) */}
       {isBili && audioTracks.length > 0 && (
-        <div className="flex flex-col gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.75">
+        <div className="flex flex-col gap-2 rounded-[14px] bg-[var(--bg-subtle)] px-3.5 py-2.75">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="m-0 inline-flex items-center gap-1.5 text-xs font-bold text-[var(--text-secondary)]">
               <AudioLines className="size-3.5 text-[var(--accent-text)]" />

@@ -10,6 +10,7 @@ import {
   LayoutGrid,
   Link2,
   Loader2,
+  Maximize2,
   QrCode,
   RefreshCw,
   Square,
@@ -35,16 +36,26 @@ import {
   collectDirectUrlsFromMedia,
   isSafeHttpUrl,
   parseDouyinHome,
-  triggerStaggeredDownloads,
 } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
 import {
+  dispatchMediaDownloads,
+  getFormatShortLabel,
+  IMAGE_DOWNLOAD_FORMAT_OPTIONS,
+  useImageDownloadFormat,
+  type ImageDownloadFormat,
+  type MediaDownloadItem,
+} from '@/lib/image-download'
+import {
+  buildSanitizedFilename,
   copyTextToClipboard,
   downloadBlobFile,
   formatCount,
 } from '@/lib/platforms'
+import { resolveWorkPageUrl } from '@/features/media/media-helpers'
 import type {
   DouyinHomeRequestParams,
+  LightboxInputItem,
   MediaData,
   StudioRoute,
 } from '@/lib/types'
@@ -52,6 +63,8 @@ import { cn } from '@/lib/utils'
 
 const DOWNLOAD_STAGGER_MS = 280
 const DOWNLOAD_CONFIRM_THRESHOLD = 40
+const MAX_PREVIEW_GRID_TILES = 4
+const MAX_IMAGE_RETRY_ROUNDS = 2
 const AUTHOR_COLLECTION_ROUTE: StudioRoute = { view: 'parse', sub: 'author' }
 
 interface LoadedDouyinWork {
@@ -71,8 +84,12 @@ function buildDouyinHomeParams(
   count: number,
   currentSecUid: string,
   currentCursor: number | string,
+  imageFormat: ImageDownloadFormat,
 ): DouyinHomeRequestParams {
-  const params: DouyinHomeRequestParams = { count }
+  const params: DouyinHomeRequestParams = {
+    count,
+    image_format: imageFormat === 'webp' ? 'webp' : 'jpg',
+  }
   const isUrlLike = /https?:\/\//i.test(query) || /douyin\.com/i.test(query)
 
   if (isLoadMore && currentSecUid) {
@@ -92,41 +109,66 @@ function buildDouyinHomeParams(
   return params
 }
 
-function collectWorkDownloadHrefs(work: MediaData): string[] {
-  const hrefs: string[] = []
-  const pushProxy = (
-    url: string | null | undefined,
-    mediaType: 'video' | 'image',
-  ) => {
-    if (isSafeHttpUrl(url)) {
-      hrefs.push(
-        buildProxyUrl(url, {
-          platform: 'douyin',
-          mediaType,
-          download: true,
-        }),
-      )
-    }
-  }
+function collectWorkDownloadTasks(work: MediaData): MediaDownloadItem[] {
+  const tasks: MediaDownloadItem[] = []
+  const titleLabel = work.title || work.desc || 'douyin_work'
 
-  pushProxy(work.url, 'video')
+  if (isSafeHttpUrl(work.url)) {
+    tasks.push({
+      url: work.url,
+      platform: 'douyin',
+      mediaType: 'video',
+      filename: buildSanitizedFilename([titleLabel], 'video'),
+    })
+  }
+  if (work.type === 'live' && Array.isArray(work.live_photo) && work.live_photo.length > 0) {
+    work.live_photo.forEach((lp, idx) => {
+      if (isSafeHttpUrl(lp?.image)) {
+        tasks.push({
+          url: lp.image,
+          platform: 'douyin',
+          mediaType: 'image',
+          filename: buildSanitizedFilename(
+            [titleLabel, `live_${idx + 1}_photo`],
+            'live_photo',
+          ),
+        })
+      }
+      if (isSafeHttpUrl(lp?.video)) {
+        tasks.push({
+          url: lp.video,
+          platform: 'douyin',
+          mediaType: 'video',
+          filename: buildSanitizedFilename(
+            [titleLabel, `live_${idx + 1}_video`],
+            'live_video',
+          ),
+        })
+      }
+    })
+    return tasks
+  }
   if (Array.isArray(work.images)) {
-    for (const img of work.images) {
-      pushProxy(img, 'image')
-    }
+    work.images.forEach((img, idx) => {
+      if (isSafeHttpUrl(img)) {
+        tasks.push({
+          url: img,
+          platform: 'douyin',
+          mediaType: 'image',
+          filename: buildSanitizedFilename(
+            [titleLabel, work.images.length > 1 ? idx + 1 : undefined],
+            'image',
+          ),
+        })
+      }
+    })
   }
-  if (Array.isArray(work.live_photo)) {
-    for (const lp of work.live_photo) {
-      pushProxy(lp?.image, 'image')
-      pushProxy(lp?.video, 'video')
-    }
-  }
-  return hrefs
+  return tasks
 }
 
 function formatWorkTypeBadge(work: MediaData): string {
   if (work.type === 'live') {
-    return `◉ 实况 (${work.live_photo?.length || 1})`
+    return `◉ 实况 (${work.live_photo?.length || work.images?.length || 1})`
   }
   if (work.type === 'image') {
     return `图集 (${work.images?.length || 1})`
@@ -134,29 +176,303 @@ function formatWorkTypeBadge(work: MediaData): string {
   return `视频${work.quality ? ` · ${work.quality}` : ''}`
 }
 
-function ProxiedWorkCover({ src, alt }: { src: string; alt: string }) {
-  const [failed, setFailed] = useState(false)
-  const proxied = isSafeHttpUrl(src)
-    ? buildProxyUrl(src, { platform: 'douyin', mediaType: 'image' })
-    : ''
+function getWorkDedupeKey(media: MediaData): string {
+  const awemeId = media.extra?.aweme_id
+  if (typeof awemeId === 'string' && awemeId.trim()) {
+    return `aweme:${awemeId.trim()}`
+  }
+  const primary =
+    media.url ||
+    media.images?.[0] ||
+    media.live_photo?.[0]?.image ||
+    media.cover ||
+    ''
+  if (primary) {
+    return `url:${primary}`
+  }
+  return ''
+}
 
-  if (!proxied || failed) {
+interface WorkPreviewPresentation {
+  /** Candidate raw HTTP(S) URLs per tile (each tile falls back across its candidates on error). */
+  tiles: string[][]
+  /** Full lightbox items (all images or live-photo pairs in the work) for direct full-screen inspection. */
+  lightboxItems: LightboxInputItem[]
+}
+
+function buildWorkPreviewPresentation(work: MediaData): WorkPreviewPresentation {
+  const validImages = Array.isArray(work.images)
+    ? work.images.filter((u): u is string => isSafeHttpUrl(u))
+    : []
+  const validLives = Array.isArray(work.live_photo)
+    ? work.live_photo.filter(
+        (lp) => lp && (isSafeHttpUrl(lp.image) || isSafeHttpUrl(lp.video)),
+      )
+    : []
+  const coverUrl = isSafeHttpUrl(work.cover) ? work.cover : ''
+
+  if (work.type === 'live' && validLives.length > 0) {
+    const tiles = validLives.map((lp, idx) => {
+      const cands: string[] = []
+      if (isSafeHttpUrl(lp.image)) cands.push(lp.image)
+      if (validImages[idx]) cands.push(validImages[idx])
+      if (idx === 0 && coverUrl) cands.push(coverUrl)
+      return cands
+    })
+    return {
+      tiles: tiles.filter((c) => c.length > 0),
+      lightboxItems: validLives,
+    }
+  }
+
+  if (validImages.length > 0) {
+    const tiles = validImages.map((imgUrl, idx) =>
+      idx === 0 && coverUrl && coverUrl !== imgUrl
+        ? [imgUrl, coverUrl]
+        : [imgUrl],
+    )
+    return {
+      tiles,
+      lightboxItems: validImages,
+    }
+  }
+
+  const singleCandidates = [
+    coverUrl,
+    validImages[0] || '',
+    validLives[0]?.image || '',
+  ].filter(Boolean)
+
+  return {
+    tiles: singleCandidates.length > 0 ? [singleCandidates] : [],
+    lightboxItems: coverUrl ? [coverUrl] : [],
+  }
+}
+
+function ProxiedMediaThumb({
+  candidates,
+  alt,
+  eager = false,
+  className,
+}: {
+  candidates: readonly string[]
+  alt: string
+  eager?: boolean
+  className?: string
+}) {
+  const validUrls = useMemo(() => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const raw of candidates) {
+      if (isSafeHttpUrl(raw) && !seen.has(raw)) {
+        seen.add(raw)
+        out.push(raw)
+      }
+    }
+    return out
+  }, [candidates])
+
+  const [attempt, setAttempt] = useState<{
+    candidateIndex: number
+    retryRound: number
+    retrying: boolean
+    exhausted: boolean
+  }>({
+    candidateIndex: 0,
+    retryRound: 0,
+    retrying: false,
+    exhausted: false,
+  })
+
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+      }
+    }
+  }, [])
+
+  const activeRawUrl = validUrls[attempt.candidateIndex] || ''
+  const proxiedSrc = useMemo(() => {
+    if (!activeRawUrl) return ''
+    const base = buildProxyUrl(activeRawUrl, {
+      platform: 'douyin',
+      mediaType: 'image',
+    })
+    if (!base || attempt.retryRound === 0) return base
+    return `${base}&_r=${attempt.retryRound}`
+  }, [activeRawUrl, attempt.retryRound])
+
+  const handleError = useCallback(() => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+
+    if (attempt.candidateIndex + 1 < validUrls.length) {
+      setAttempt((prev) => ({
+        ...prev,
+        candidateIndex: prev.candidateIndex + 1,
+        retrying: false,
+      }))
+      return
+    }
+
+    if (attempt.retryRound < MAX_IMAGE_RETRY_ROUNDS && validUrls.length > 0) {
+      setAttempt((prev) => ({ ...prev, retrying: true }))
+      const delayMs =
+        700 * (attempt.retryRound + 1) + Math.floor(Math.random() * 450)
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null
+        setAttempt((prev) => ({
+          candidateIndex: 0,
+          retryRound: prev.retryRound + 1,
+          retrying: false,
+          exhausted: false,
+        }))
+      }, delayMs)
+      return
+    }
+
+    setAttempt((prev) => ({ ...prev, retrying: false, exhausted: true }))
+  }, [attempt.candidateIndex, attempt.retryRound, validUrls.length])
+
+  if (attempt.retrying) {
     return (
       <div
         aria-hidden="true"
-        className="img-fallback-placeholder h-full w-full"
+        className="absolute inset-0 block size-full animate-pulse bg-[var(--bg-elevated)]"
+      />
+    )
+  }
+
+  if (!proxiedSrc || attempt.exhausted) {
+    return (
+      <div
+        aria-hidden="true"
+        className="img-fallback-placeholder absolute inset-0 block size-full"
       />
     )
   }
 
   return (
     <img
-      src={proxied}
+      key={proxiedSrc}
+      src={proxiedSrc}
       alt={alt}
-      loading="lazy"
-      onError={() => setFailed(true)}
-      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-104"
+      loading={eager ? undefined : 'lazy'}
+      decoding="async"
+      onError={handleError}
+      className={cn(
+        'absolute inset-0 block size-full object-cover transition-transform duration-300',
+        className,
+      )}
     />
+  )
+}
+
+function WorkCardMediaStage({
+  work,
+  titleText,
+  eagerFirstTile,
+  onInspectLightboxTile,
+}: {
+  work: MediaData
+  titleText: string
+  eagerFirstTile: boolean
+  onInspectLightboxTile: (
+    items: LightboxInputItem[],
+    startIndex: number,
+  ) => void
+}) {
+  const { tiles, lightboxItems } = useMemo(
+    () => buildWorkPreviewPresentation(work),
+    [work],
+  )
+
+  const totalTiles = tiles.length
+  if (totalTiles <= 1) {
+    return (
+      <ProxiedMediaThumb
+        candidates={tiles[0] || []}
+        alt={titleText}
+        eager={eagerFirstTile}
+        className="group-hover:scale-104"
+      />
+    )
+  }
+
+  const visibleTiles = tiles.slice(0, MAX_PREVIEW_GRID_TILES)
+  const extraCount = totalTiles - visibleTiles.length
+  const isThreeTileLayout = totalTiles === 3
+
+  return (
+    <div
+      className={cn(
+        'absolute inset-0 grid gap-[2px] bg-slate-950/95',
+        totalTiles === 2 ? 'grid-cols-2 grid-rows-1' : 'grid-cols-2 grid-rows-2',
+      )}
+    >
+      {visibleTiles.map((tileCandidates, tileIdx) => {
+        const isOverflowTile =
+          tileIdx === MAX_PREVIEW_GRID_TILES - 1 && extraCount > 0
+
+        return (
+          <div
+            key={`tile-${tileIdx}-${tileCandidates[0] || tileIdx}`}
+            className={cn(
+              'group/tile relative min-h-0 min-w-0 overflow-clip bg-[#0b0f17]',
+              isThreeTileLayout && tileIdx === 0 && 'row-span-2',
+            )}
+          >
+            <ProxiedMediaThumb
+              candidates={tileCandidates}
+              alt={`${titleText} - 图 ${tileIdx + 1}`}
+              eager={eagerFirstTile && tileIdx === 0}
+              className="group-hover/tile:scale-105"
+            />
+
+            {isOverflowTile ? (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center bg-slate-950/58 text-white backdrop-blur-[1.5px] transition-colors group-hover/tile:bg-slate-950/45"
+              >
+                <span className="text-base leading-none font-extrabold tracking-tight tabular-nums drop-shadow-xs sm:text-lg">
+                  +{extraCount}
+                </span>
+                <span className="mt-1 text-[0.65rem] font-medium text-white/85">
+                  共 {totalTiles} 张
+                </span>
+              </div>
+            ) : (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute bottom-1.5 left-1.5 z-10 rounded-full bg-slate-950/62 px-1.5 py-0.25 text-[0.62rem] leading-tight font-semibold text-white/92 tabular-nums backdrop-blur-xs"
+              >
+                {tileIdx + 1}
+              </span>
+            )}
+
+            {lightboxItems.length > 0 && !isOverflowTile && (
+              <button
+                type="button"
+                title={`全屏放大查看第 ${tileIdx + 1} 张`}
+                aria-label={`全屏放大查看第 ${tileIdx + 1} 张：${titleText}`}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onInspectLightboxTile(lightboxItems, tileIdx)
+                }}
+                className="absolute right-1.5 bottom-1.5 z-20 inline-flex size-6.5 cursor-pointer items-center justify-center rounded-full border border-white/18 bg-slate-950/68 text-white opacity-0 backdrop-blur-xs transition-all group-hover/tile:opacity-100 hover:scale-108 hover:bg-slate-900/90 focus-visible:opacity-100"
+              >
+                <Maximize2 className="size-3" />
+              </button>
+            )}
+          </div>
+        )
+      })}
+    </div>
   )
 }
 
@@ -220,6 +536,7 @@ export function DouyinHomePanel() {
     openAuthForPlatform,
     openApiKeyPrompt,
     openCredentialsSettings,
+    openLightbox,
     openWorkDetail,
     setAuthRequired,
     showToast,
@@ -227,6 +544,8 @@ export function DouyinHomePanel() {
 
   const douyinSession = authSessions.douyin
   const isDouyinLoggedIn = Boolean(douyinSession?.logged_in)
+  const [imageDownloadFormat, setImageDownloadFormat] =
+    useImageDownloadFormat('author')
 
   const [inputValue, setInputValue] = useState('')
   const [pageSize, setPageSize] = useState<number>(18)
@@ -252,6 +571,7 @@ export function DouyinHomePanel() {
   const [autoFetchTarget, setAutoFetchTarget] = useState<{
     query: string
     count: number
+    imageFormat: ImageDownloadFormat
     seq: number
   } | null>(null)
 
@@ -278,6 +598,7 @@ export function DouyinHomePanel() {
     setAutoFetchTarget((prev) => ({
       query: incomingPrefill,
       count: pageSize,
+      imageFormat: imageDownloadFormat,
       seq: (prev?.seq ?? 0) + 1,
     }))
   } else if (!incomingPrefill && lastPrefill !== '') {
@@ -332,7 +653,22 @@ export function DouyinHomePanel() {
         }
       })
 
-      setLoadedWorks((prev) => (isLoadMore ? [...prev, ...wrapped] : wrapped))
+      setLoadedWorks((prev) => {
+        if (!isLoadMore) return wrapped
+        const existingKeys = new Set<string>()
+        for (const entry of prev) {
+          const k = getWorkDedupeKey(entry.media)
+          if (k) existingKeys.add(k)
+        }
+        const dedupedNext = wrapped.filter((entry) => {
+          const k = getWorkDedupeKey(entry.media)
+          if (!k) return true
+          if (existingKeys.has(k)) return false
+          existingKeys.add(k)
+          return true
+        })
+        return [...prev, ...dedupedNext]
+      })
     },
     [openApiKeyPrompt, setAuthRequired, showToast],
   )
@@ -370,6 +706,7 @@ export function DouyinHomePanel() {
         currentPageSize,
         currentSecUid,
         currentCursor,
+        imageDownloadFormat,
       )
 
       try {
@@ -394,7 +731,7 @@ export function DouyinHomePanel() {
         }
       }
     },
-    [applyHomeException, applyHomeResponse],
+    [applyHomeException, applyHomeResponse, imageDownloadFormat],
   )
 
   const fetchHomePage = useCallback(
@@ -471,6 +808,7 @@ export function DouyinHomePanel() {
       autoFetchTarget.count,
       '',
       0,
+      autoFetchTarget.imageFormat,
     )
 
     parseDouyinHome(params, controller.signal)
@@ -577,10 +915,55 @@ export function DouyinHomePanel() {
     [selectedIndices, loadedWorks],
   )
 
-  const selectedDownloadHrefs = useMemo(
-    () => [...new Set(selectedWorks.flatMap(collectWorkDownloadHrefs))],
-    [selectedWorks],
+  const selectedDownloadTasks = useMemo(() => {
+    const seen = new Set<string>()
+    const out: MediaDownloadItem[] = []
+    for (const w of selectedWorks) {
+      for (const task of collectWorkDownloadTasks(w)) {
+        const key = `${task.mediaType}:${task.url}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          out.push(task)
+        }
+      }
+    }
+    return out
+  }, [selectedWorks])
+
+  const handleCopySingleWorkLink = useCallback(
+    async (work: MediaData) => {
+      const link = resolveWorkPageUrl(work)
+      if (!link) {
+        showToast('当前作品暂无可复制的作品链接', 'info')
+        return
+      }
+      const ok = await copyTextToClipboard(link)
+      showToast(
+        ok ? '已复制作品链接' : '复制失败',
+        ok ? 'success' : 'error',
+      )
+    },
+    [showToast],
   )
+
+  const handleCopyAllLoadedWorkLinks = useCallback(async () => {
+    const links = [
+      ...new Set(
+        loadedWorks
+          .map((item) => resolveWorkPageUrl(item.media))
+          .filter(Boolean),
+      ),
+    ]
+    if (links.length === 0) {
+      showToast('已加载作品暂无可复制的作品链接', 'info')
+      return
+    }
+    const ok = await copyTextToClipboard(links.join('\n'))
+    showToast(
+      ok ? `已复制全部 ${links.length} 条作品链接` : '复制失败',
+      ok ? 'success' : 'error',
+    )
+  }, [loadedWorks, showToast])
 
   const handleCopyAllLoadedUrls = useCallback(async () => {
     const urls = [
@@ -594,7 +977,7 @@ export function DouyinHomePanel() {
     }
     const ok = await copyTextToClipboard(urls.join('\n'))
     showToast(
-      ok ? `已复制 ${urls.length} 条媒体直链` : '复制失败',
+      ok ? `已复制 ${urls.length} 条媒体文件直链` : '复制失败',
       ok ? 'success' : 'error',
     )
   }, [loadedWorks, showToast])
@@ -617,6 +1000,27 @@ export function DouyinHomePanel() {
     )
   }, [secUid, loadedWorks])
 
+  const handleCopySelectedWorkLinks = useCallback(async () => {
+    const links = [
+      ...new Set(
+        selectedWorks.map((work) => resolveWorkPageUrl(work)).filter(Boolean),
+      ),
+    ]
+    if (links.length === 0) {
+      showToast('所选作品没有可复制的作品链接', 'info')
+      return
+    }
+    const ok = await copyTextToClipboard(links.join('\n'))
+    showToast(
+      ok
+        ? links.length === 1
+          ? '已复制所选作品链接'
+          : `已复制所选 ${links.length} 条作品链接`
+        : '复制失败',
+      ok ? 'success' : 'error',
+    )
+  }, [selectedWorks, showToast])
+
   const handleCopySelectedUrls = useCallback(async () => {
     const urls = [
       ...new Set(selectedWorks.flatMap(collectDirectUrlsFromMedia)),
@@ -627,51 +1031,62 @@ export function DouyinHomePanel() {
     }
     const ok = await copyTextToClipboard(urls.join('\n'))
     showToast(
-      ok ? `已复制所选作品 ${urls.length} 条媒体直链` : '复制失败',
+      ok ? `已复制所选作品 ${urls.length} 条媒体文件直链` : '复制失败',
       ok ? 'success' : 'error',
     )
   }, [selectedWorks, showToast])
 
-  const handleDownloadSelected = useCallback(() => {
+  const handleDownloadSelected = useCallback(async () => {
     if (selectedWorks.length === 0) {
       showToast('请先勾选需要下载的作品', 'info')
       return
     }
-    if (selectedDownloadHrefs.length === 0) {
+    if (selectedDownloadTasks.length === 0) {
       showToast('所选作品没有可下载的媒体文件', 'info')
       return
     }
 
     const etaSec = Math.ceil(
-      (selectedDownloadHrefs.length * DOWNLOAD_STAGGER_MS) / 1000,
+      (selectedDownloadTasks.length * DOWNLOAD_STAGGER_MS) / 1000,
     )
     if (
-      selectedDownloadHrefs.length > DOWNLOAD_CONFIRM_THRESHOLD &&
+      selectedDownloadTasks.length > DOWNLOAD_CONFIRM_THRESHOLD &&
       !window.confirm(
-        `即将依次下载 ${selectedWorks.length} 个作品共 ${selectedDownloadHrefs.length} 个文件（约 ${etaSec} 秒内触发完毕），确定继续？`,
+        `即将依次下载 ${selectedWorks.length} 个作品共 ${selectedDownloadTasks.length} 个文件（图片格式：${getFormatShortLabel(imageDownloadFormat)}，约 ${etaSec} 秒内触发完毕），确定继续？`,
       )
     ) {
       return
     }
 
-    triggerStaggeredDownloads(selectedDownloadHrefs, DOWNLOAD_STAGGER_MS)
+    const fmtLabel = getFormatShortLabel(imageDownloadFormat)
     showToast(
-      `已开始下载 ${selectedWorks.length} 个作品共 ${selectedDownloadHrefs.length} 个文件；如浏览器询问“下载多个文件”，请选择允许`,
+      `已开始下载 ${selectedWorks.length} 个作品共 ${selectedDownloadTasks.length} 个文件（图片以 ${fmtLabel} 保存）；如浏览器询问“下载多个文件”，请选择允许`,
       'success',
     )
 
     setIsDispatchingDownload(true)
     if (dispatchTimerRef.current) {
       clearTimeout(dispatchTimerRef.current)
+      dispatchTimerRef.current = null
     }
-    dispatchTimerRef.current = setTimeout(
-      () => {
+    try {
+      const res = await dispatchMediaDownloads(
+        selectedDownloadTasks,
+        imageDownloadFormat,
+        DOWNLOAD_STAGGER_MS,
+      )
+      const waitMs =
+        res.transcodedCount > 0
+          ? 350
+          : selectedDownloadTasks.length * DOWNLOAD_STAGGER_MS + 400
+      dispatchTimerRef.current = setTimeout(() => {
         setIsDispatchingDownload(false)
         dispatchTimerRef.current = null
-      },
-      selectedDownloadHrefs.length * DOWNLOAD_STAGGER_MS + 400,
-    )
-  }, [selectedWorks, selectedDownloadHrefs, showToast])
+      }, waitMs)
+    } catch {
+      setIsDispatchingDownload(false)
+    }
+  }, [selectedWorks, selectedDownloadTasks, imageDownloadFormat, showToast])
 
   const totalCount = loadedWorks.length
   const selectedCount = selectedIndices.size
@@ -824,6 +1239,33 @@ export function DouyinHomePanel() {
             </Select>
           </div>
 
+          <div className="flex items-center gap-2">
+            <Label htmlFor="dy-home-img-fmt" className="whitespace-nowrap">
+              下载图格式
+            </Label>
+            <Select
+              value={imageDownloadFormat}
+              onValueChange={(val) =>
+                setImageDownloadFormat(val as ImageDownloadFormat)
+              }
+            >
+              <SelectTrigger
+                id="dy-home-img-fmt"
+                size="sm"
+                className="w-[152px]"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {IMAGE_DOWNLOAD_FORMAT_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
           <span
             aria-hidden="true"
             className="mx-0.5 hidden h-5 w-px bg-[var(--border-strong)] sm:inline-block"
@@ -958,10 +1400,21 @@ export function DouyinHomePanel() {
                 type="button"
                 variant="subtle"
                 size="xs"
+                title="复制已加载作品的抖音作品原帖链接（每行一条）"
+                onClick={() => void handleCopyAllLoadedWorkLinks()}
+              >
+                <Link2 className="size-3.5" />
+                <span>复制全部作品链接</span>
+              </Button>
+              <Button
+                type="button"
+                variant="subtle"
+                size="xs"
+                title="复制已加载作品内全部无水印图片与视频文件 CDN 直链"
                 onClick={() => void handleCopyAllLoadedUrls()}
               >
                 <Copy className="size-3.5" />
-                <span>复制已加载作品全部直链</span>
+                <span>复制全部媒体直链</span>
               </Button>
               <Button
                 type="button"
@@ -995,11 +1448,7 @@ export function DouyinHomePanel() {
           {loadedWorks.map((entry, idx) => {
             const work = entry.media
             const isSelected = selectedIndices.has(idx)
-            const coverSrc =
-              work.cover ||
-              work.images?.[0] ||
-              work.live_photo?.[0]?.image ||
-              ''
+            const workPageUrl = resolveWorkPageUrl(work)
             const titleText = work.title || work.desc || '无标题作品'
             const publishDate = (work.publish_time || '').slice(0, 10)
             const plays = formatCount(work.extra?.statistics?.play_count)
@@ -1014,27 +1463,37 @@ export function DouyinHomePanel() {
                 onClick={() =>
                   openWorkDetail(work, {
                     platform: 'douyin',
+                    sourceUrl: workPageUrl || undefined,
                     rawResponse: { code: 200, msg: '解析成功', data: work },
                     returnRoute: AUTHOR_COLLECTION_ROUTE,
                   })
                 }
                 className={cn(
-                  'group relative flex cursor-pointer flex-col overflow-hidden rounded-[16px] border bg-[var(--bg-surface)] transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[var(--shadow-pop)]',
+                  'group relative flex cursor-pointer flex-col overflow-clip rounded-[16px] border bg-[var(--bg-surface)] transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[var(--shadow-pop)]',
                   isSelected
                     ? 'border-[var(--accent)] ring-2 ring-[var(--accent-border)]'
                     : 'border-[var(--border-subtle)] hover:border-[var(--accent-border)]',
                 )}
               >
-                <div className="relative aspect-[3/4] overflow-hidden bg-[#0b0f17]">
-                  <ProxiedWorkCover
-                    key={coverSrc || entry.uid}
-                    src={coverSrc}
-                    alt={titleText}
+                <div className="relative aspect-[3/4] min-h-0 w-full shrink-0 overflow-clip bg-[#0b0f17]">
+                  <WorkCardMediaStage
+                    key={entry.uid}
+                    work={work}
+                    titleText={titleText}
+                    eagerFirstTile={idx < 5}
+                    onInspectLightboxTile={(items, startIdx) =>
+                      openLightbox(
+                        items,
+                        startIdx,
+                        'douyin',
+                        imageDownloadFormat,
+                      )
+                    }
                   />
 
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-x-0 bottom-0 h-2/5 bg-gradient-to-t from-black/55 to-transparent"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-1/4 bg-gradient-to-t from-black/45 to-transparent"
                   />
 
                   {isSelected && (
@@ -1076,12 +1535,28 @@ export function DouyinHomePanel() {
                 </div>
 
                 <div className="flex flex-1 flex-col justify-between gap-2 px-3 py-2.5">
-                  <h3 className="line-clamp-2 min-h-[2.6em] text-[0.84rem] leading-snug font-semibold text-[var(--text-primary)]">
+                  <h3 className="line-clamp-2 min-h-[2.75em] text-[0.84rem] leading-snug font-semibold text-[var(--text-primary)]">
                     {titleText}
                   </h3>
                   <div className="flex items-center justify-between gap-1.5 text-[0.72rem] text-[var(--text-muted)] tabular-nums">
                     <span>{publishDate}</span>
-                    <span className="truncate">{metricParts.join(' · ')}</span>
+                    <div className="flex min-w-0 items-center gap-1">
+                      <span className="truncate">{metricParts.join(' · ')}</span>
+                      {workPageUrl && (
+                        <button
+                          type="button"
+                          title="复制该作品原帖链接"
+                          aria-label={`复制作品链接：${titleText}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void handleCopySingleWorkLink(work)
+                          }}
+                          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-[var(--text-muted)] transition-colors hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+                        >
+                          <Link2 className="size-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </article>
@@ -1176,15 +1651,50 @@ export function DouyinHomePanel() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <Select
+              value={imageDownloadFormat}
+              onValueChange={(val) =>
+                setImageDownloadFormat(val as ImageDownloadFormat)
+              }
+            >
+              <SelectTrigger
+                aria-label="选择图片下载格式"
+                size="sm"
+                className="h-8 w-[124px] text-xs"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {IMAGE_DOWNLOAD_FORMAT_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    图片: {opt.shortLabel}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
             <Button
               type="button"
               variant="secondary"
               size="sm"
               disabled={selectedCount === 0}
+              title="复制所选作品的抖音原帖链接"
+              onClick={() => void handleCopySelectedWorkLinks()}
+            >
+              <Link2 className="size-3.5" />
+              <span>复制作品链接</span>
+            </Button>
+
+            <Button
+              type="button"
+              variant="subtle"
+              size="sm"
+              disabled={selectedCount === 0}
+              title="复制所选作品内全部无水印图片与视频文件 CDN 直链"
               onClick={() => void handleCopySelectedUrls()}
             >
               <Copy className="size-3.5" />
-              <span>复制所选直链</span>
+              <span>复制媒体直链</span>
             </Button>
 
             <Button
@@ -1192,12 +1702,16 @@ export function DouyinHomePanel() {
               variant="primary"
               size="sm"
               disabled={selectedCount === 0 || isDispatchingDownload}
-              onClick={handleDownloadSelected}
+              onClick={() => void handleDownloadSelected()}
             >
-              <Download className="size-3.5" />
+              {isDispatchingDownload ? (
+                <Loader2 className="size-3.5 animate-spin" />
+              ) : (
+                <Download className="size-3.5" />
+              )}
               <span>
                 {selectedCount > 0
-                  ? `下载所选（${selectedDownloadHrefs.length} 个文件）`
+                  ? `下载所选（${selectedDownloadTasks.length} 个文件）`
                   : '下载所选'}
               </span>
             </Button>

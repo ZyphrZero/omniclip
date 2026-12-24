@@ -91,7 +91,9 @@ export function WorkDetailDialog() {
                   {dialogTitle}
                 </DialogTitle>
               </div>
-              <DialogDescription className="mt-1 truncate">
+              <DialogDescription
+                className={sourceUrl ? 'mt-1 truncate' : 'sr-only'}
+              >
                 {sourceUrl
                   ? `来源链接：${sourceUrl}`
                   : isPreviewOnly
@@ -137,6 +139,9 @@ export function WorkDetailDialog() {
                   previewOnly={isPreviewOnly}
                   onReparseWithParams={onReparseWithParams}
                   compact={true}
+                  isolatedImageFormat={true}
+                  hideInlineJsonToggle={true}
+                  hidePlatformBadge={Boolean(platform && platform !== 'auto')}
                 />
               </TabsContent>
               <TabsContent value="json" className="m-0">

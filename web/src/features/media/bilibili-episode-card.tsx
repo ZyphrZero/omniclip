@@ -393,7 +393,7 @@ export function BilibiliEpisodeCard({
       : Math.ceil(remainingItems / pageSize)
 
   return (
-    <section className="flex flex-col gap-3 rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-4">
+    <section className="flex flex-col gap-3 rounded-[16px] bg-[var(--bg-subtle)] p-4">
       {/* Header: Online Episode Switcher & Staged Workstation Handoff */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -518,7 +518,7 @@ export function BilibiliEpisodeCard({
 
       {/* Multi-Page Collection Pagination Bar */}
       {showPaginationBar && (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-xs text-[var(--text-secondary)] tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] bg-[var(--bg-surface)] px-3 py-2.5 text-xs text-[var(--text-secondary)] tabular-nums">
           <span>
             {hasMore
               ? `已加载 ${episodes.length} / 共 ${displayTotalCount} 项（第 ${currentPage} 页）`

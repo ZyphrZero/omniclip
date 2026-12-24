@@ -586,6 +586,7 @@ export interface DouyinHomeRequestParams {
   sec_uid?: string
   max_cursor?: string | number
   count?: number
+  image_format?: string
 }
 
 // ==================== Web QR Authentication Types ====================
@@ -891,4 +892,5 @@ export interface LightboxModalState {
   index: number
   platform: PlatformId | 'auto' | string
   liveOn: boolean
+  initialFormat?: 'jpg' | 'png' | 'webp' | 'original'
 }

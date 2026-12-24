@@ -660,13 +660,12 @@ func (p *Parser) fetchUserWorks(ctx context.Context, secUID string, req *registr
 		}
 	}
 
-	if len(allRawItems) > targetCount {
-		allRawItems = allRawItems[:targetCount]
-	}
+	allRawItems, hasMore, maxCursor = truncateHomeAwemeItems(allRawItems, targetCount, hasMore, maxCursor)
 
+	imageFormat := resolveHomeImageFormat(req)
 	parsed := make([]*contract.MediaData, 0, len(allRawItems))
 	for idx, aweme := range allRawItems {
-		parsed = append(parsed, formatHomeAwemeItem(ctx, aweme, idx))
+		parsed = append(parsed, formatHomeAwemeItemWithFormat(ctx, aweme, idx, imageFormat))
 	}
 
 	return parsed, hasMore, maxCursor, nil
@@ -821,6 +820,18 @@ func parseHomeWorksPayload(
 	targetCount int,
 	startCursor int64,
 ) ([]*contract.MediaData, bool, int64, string, error) {
+	return parseHomeWorksPayloadWithFormat(ctx, rawOut, resolvedSecUID, accountID, targetCount, startCursor, "")
+}
+
+func parseHomeWorksPayloadWithFormat(
+	ctx context.Context,
+	rawOut string,
+	resolvedSecUID string,
+	accountID string,
+	targetCount int,
+	startCursor int64,
+	imageFormat string,
+) ([]*contract.MediaData, bool, int64, string, error) {
 	trimmed := strings.TrimSpace(rawOut)
 	if trimmed == "" {
 		return nil, false, startCursor, resolvedSecUID, contract.ErrUnauthorized("主页接口返回空响应，可能是 Cookie 无效或触发风控校验")
@@ -874,10 +885,6 @@ func parseHomeWorksPayload(
 		return nil, false, startCursor, resolvedSecUID, contract.ErrNotFound("未找到该用户的主页作品列表")
 	}
 
-	if len(allRawItems) > targetCount {
-		allRawItems = allRawItems[:targetCount]
-	}
-
 	hmBool, _ := payload["has_more"].(bool)
 	hmInt, _ := asInt64(payload["has_more"])
 	hasMore := hmBool || hmInt == 1
@@ -888,9 +895,11 @@ func parseHomeWorksPayload(
 		hasMore = false
 	}
 
+	allRawItems, hasMore, nextCursor = truncateHomeAwemeItems(allRawItems, targetCount, hasMore, nextCursor)
+
 	parsed := make([]*contract.MediaData, 0, len(allRawItems))
 	for idx, aweme := range allRawItems {
-		parsed = append(parsed, formatHomeAwemeItem(ctx, aweme, idx))
+		parsed = append(parsed, formatHomeAwemeItemWithFormat(ctx, aweme, idx, imageFormat))
 	}
 	return parsed, hasMore, nextCursor, resolvedSecUID, nil
 }
@@ -958,7 +967,7 @@ func (p *Parser) fetchUserWorksViaCDP(
 			if err != nil {
 				return nil, false, startCursor, resolvedSecUID, mapHomeCDPEvalError(ctx, err)
 			}
-			return parseHomeWorksPayload(ctx, rawWorks, resolvedSecUID, accountID, targetCount, startCursor)
+			return parseHomeWorksPayloadWithFormat(ctx, rawWorks, resolvedSecUID, accountID, targetCount, startCursor, resolveHomeImageFormat(req))
 		}
 
 		var (
@@ -996,7 +1005,7 @@ func (p *Parser) fetchUserWorksViaCDP(
 		if err != nil {
 			return nil, false, startCursor, resolvedSecUID, mapHomeCDPEvalError(ctx, err)
 		}
-		return parseHomeWorksPayload(ctx, rawWorks, resolvedSecUID, accountID, targetCount, startCursor)
+		return parseHomeWorksPayloadWithFormat(ctx, rawWorks, resolvedSecUID, accountID, targetCount, startCursor, resolveHomeImageFormat(req))
 	}
 
 	// Single-step flow when secUID is already known (e.g. Argus 403 upgrade on `/user/<sec_uid>`).
@@ -1039,7 +1048,7 @@ func (p *Parser) fetchUserWorksViaCDP(
 	if err != nil {
 		return nil, false, startCursor, secUID, mapHomeCDPEvalError(ctx, err)
 	}
-	return parseHomeWorksPayload(ctx, rawOut, secUID, accountID, targetCount, startCursor)
+	return parseHomeWorksPayloadWithFormat(ctx, rawOut, secUID, accountID, targetCount, startCursor, resolveHomeImageFormat(req))
 }
 
 func buildDouyinAccountSearchJS(accountID string, softDeadlineMS int64, softDeadlineUnixMS int64) string {
@@ -1380,15 +1389,84 @@ func buildDouyinHomeFetchJS(secUID string, startCursor int64, targetCount int, m
 })()`, string(secUIDJSON), startCursor, targetCount, maxPages, pageSizeLimit, softDeadlineMS, softDeadlineUnixMS)
 }
 
+func isTopHomeAweme(aweme map[string]any) bool {
+	if len(aweme) == 0 {
+		return false
+	}
+	if v, ok := asInt64(aweme["is_top"]); ok {
+		return v > 0
+	}
+	if b, ok := aweme["is_top"].(bool); ok {
+		return b
+	}
+	return false
+}
+
+func homeAwemeCursorMS(aweme map[string]any) (int64, bool) {
+	if len(aweme) == 0 {
+		return 0, false
+	}
+	ts, ok := asInt64(aweme["create_time"])
+	if !ok || ts <= 0 {
+		ts, ok = asInt64(aweme["createTime"])
+	}
+	if !ok || ts <= 0 {
+		return 0, false
+	}
+	if ts < 100_000_000_000 {
+		return ts * 1000, true
+	}
+	return ts, true
+}
+
+// truncateHomeAwemeItems trims excess items when an upstream Douyin page returns more works than
+// requested (common on cursor=0 when pinned `is_top=1` works are prepended to `count=18` items)
+// and rewinds maxCursor to the last retained non-pinned item so dropped tail items are returned
+// on the next page rather than permanently skipped.
+func truncateHomeAwemeItems(allRawItems []map[string]any, targetCount int, hasMore bool, maxCursor int64) ([]map[string]any, bool, int64) {
+	if targetCount <= 0 || len(allRawItems) <= targetCount {
+		return allRawItems, hasMore, maxCursor
+	}
+	kept := allRawItems[:targetCount]
+	hasMore = true
+	for i := len(kept) - 1; i >= 0; i-- {
+		if isTopHomeAweme(kept[i]) {
+			continue
+		}
+		if cur, ok := homeAwemeCursorMS(kept[i]); ok && cur > 0 {
+			maxCursor = cur
+			break
+		}
+	}
+	return kept, hasMore, maxCursor
+}
+
+func resolveHomeImageFormat(req *registry.ParseRequest) string {
+	if req == nil {
+		return ""
+	}
+	return firstNonEmpty(req.Param("image_format", ""), req.Param("format", ""))
+}
+
 func formatHomeAwemeItem(ctx context.Context, aweme map[string]any, idx int) *contract.MediaData {
+	return formatHomeAwemeItemWithFormat(ctx, aweme, idx, "")
+}
+
+func formatHomeAwemeItemWithFormat(ctx context.Context, aweme map[string]any, idx int, imageFormat string) *contract.MediaData {
 	// Format into a full 3.0 MediaData object without triggering N+1 remote 302/HEAD probes per item.
-	media := douyin.FormatAwemeDetailWithResolver(ctx, aweme, "", "", nil)
+	media := douyin.FormatAwemeDetailWithOptions(ctx, aweme, "", douyin.AwemeFormatOptions{
+		ImageFormat: imageFormat,
+	})
 
 	awemeID := asString(aweme["aweme_id"])
 	media.Extra["index"] = idx + 1
 	if awemeID != "" {
 		media.Extra["aweme_id"] = awemeID
-		media.Extra["share_url"] = "https://www.douyin.com/video/" + awemeID
+		if media.Type == contract.MediaTypeImage || media.Type == contract.MediaTypeLive {
+			media.Extra["share_url"] = "https://www.douyin.com/note/" + awemeID
+		} else {
+			media.Extra["share_url"] = "https://www.douyin.com/video/" + awemeID
+		}
 	}
 	if authorMap, ok := aweme["author"].(map[string]any); ok {
 		if sec := asString(authorMap["sec_uid"]); sec != "" {

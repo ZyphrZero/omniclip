@@ -1547,7 +1547,7 @@ components:
       name: "image_format"
       in: query
       required: false
-      description: "可选，小红书图集图片格式偏好（兼容参数名 `format`）：`jpg`（默认，浏览器友好）、`original`、`png`、`webp`、`avif`。"
+      description: "可选，图集图片格式偏好（适用于 `xiaohongshu`、`douyin` 与 `douyinhome`，兼容参数名 `format`）：`jpg`（默认，优先提取高清无水印 JPG/JPEG）、`original`、`png`、`webp`、`avif`。"
       schema:
         type: string
         enum:
@@ -2931,7 +2931,7 @@ components:
           description: "可选，哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`/`progressive`）"
         image_format:
           type: string
-          description: "可选，小红书图片格式偏好（`jpg`/`original`/`png`/`webp`/`avif`，亦接受 `format`）"
+          description: "可选，图集图片格式偏好（适用于 `xiaohongshu`、`douyin` 与 `douyinhome`，`jpg`/`original`/`png`/`webp`/`avif`，亦接受 `format`）"
           enum:
             - "jpg"
             - "original"

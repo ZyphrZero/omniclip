@@ -874,7 +874,7 @@ func containsAny(s string, subs ...string) bool {
 func acceptHeaderFor(mediaHint string) string {
 	switch mediaHint {
 	case "image":
-		return "image/heic,image/heif,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+		return "image/avif,image/webp,image/apng,image/svg+xml,image/*;q=0.9,image/heic;q=0.4,image/heif;q=0.4,*/*;q=0.8"
 	case "audio":
 		return "audio/*,*/*;q=0.8"
 	case "video":

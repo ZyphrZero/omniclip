@@ -298,18 +298,20 @@
   background-image: radial-gradient(rgba(15, 23, 42, 0.07) 1px, transparent 1px);
 }
 
-.studio-glass-card {
-  background: var(--bg-surface);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-card);
-}
+@layer components {
+  .studio-glass-card {
+    background: var(--bg-surface);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-card);
+  }
 
-.studio-sticky-bar {
-  background: var(--bg-surface-solid);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-pop);
+  .studio-sticky-bar {
+    background: var(--bg-surface-solid);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-pop);
+  }
 }
 
 .bili-table-row-selected {

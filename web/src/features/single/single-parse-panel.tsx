@@ -42,6 +42,7 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { disposeMediaWithin, parseSingleWork } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
+import { setImageDownloadFormat } from '@/lib/image-download'
 import {
   ADVANCED_OPTION_SCOPES,
   buildSingleParseRequest,
@@ -279,6 +280,12 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
       value: AdvancedParseOptions[K],
     ) => {
       setAdvOptions((prev) => ({ ...prev, [key]: value }))
+      if (
+        key === 'image_format' &&
+        (value === 'jpg' || value === 'png' || value === 'webp')
+      ) {
+        setImageDownloadFormat('single', value)
+      }
     },
     [],
   )

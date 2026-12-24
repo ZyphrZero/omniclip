@@ -288,7 +288,8 @@ func (p *Parser) Parse(ctx context.Context, req *registry.ParseRequest) (*regist
 		return nil, err
 	}
 
-	media := p.formatMediaData(ctx, detail, awemeID, req.Quality)
+	imgFmt := firstNonEmpty(req.Param("image_format", ""), req.Param("format", ""))
+	media := p.formatMediaDataWithFormat(ctx, detail, awemeID, req.Quality, imgFmt)
 	if !isValidMedia(media) {
 		return nil, contract.ErrNotFound("解析失败，未找到有效内容")
 	}
@@ -858,15 +859,61 @@ func findAwemeDetailInSSR(node any, awemeID string) map[string]any {
 	return nil
 }
 
+// AwemeFormatOptions configures video quality, image format preference, and optional live 302/HEAD probing
+// when formatting an upstream Douyin aweme_detail payload.
+type AwemeFormatOptions struct {
+	RequestedQuality string
+	ImageFormat      string
+	Resolver         *Parser
+}
+
+// NormalizeDouyinImageFormat normalizes requested image format aliases (`jpg`/`jpeg`, `webp`, `png`, `heic`).
+// Empty, `auto`, or `original` defaults to `jpeg` so Douyin galleries prefer official signed high-bitrate `.jpeg`
+// streams over lower-bitrate `q75.webp` or desktop-incompatible `.heic` variants.
+func NormalizeDouyinImageFormat(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "webp":
+		return "webp"
+	case "png":
+		return "png"
+	case "heic", "heif":
+		return "heic"
+	default:
+		return "jpeg"
+	}
+}
+
 // FormatAwemeDetail converts an upstream Douyin aweme_detail map into a normalized 3.0 MediaData.
 // Exported for reuse by internal/platforms/douyinhome when formatting feed items.
 func (p *Parser) formatMediaData(ctx context.Context, detail map[string]any, fallbackAwemeID string, requestedQuality string) *contract.MediaData {
-	return FormatAwemeDetailWithResolver(ctx, detail, fallbackAwemeID, requestedQuality, p)
+	return FormatAwemeDetailWithOptions(ctx, detail, fallbackAwemeID, AwemeFormatOptions{
+		RequestedQuality: requestedQuality,
+		Resolver:         p,
+	})
+}
+
+func (p *Parser) formatMediaDataWithFormat(ctx context.Context, detail map[string]any, fallbackAwemeID string, requestedQuality string, imageFormat string) *contract.MediaData {
+	return FormatAwemeDetailWithOptions(ctx, detail, fallbackAwemeID, AwemeFormatOptions{
+		RequestedQuality: requestedQuality,
+		ImageFormat:      imageFormat,
+		Resolver:         p,
+	})
 }
 
 // FormatAwemeDetailWithResolver converts an aweme_detail map into *contract.MediaData.
 // When resolver is nil, it performs pure offline formatting without 302 original-URL or HEAD size probing.
 func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, fallbackAwemeID string, requestedQuality string, resolver *Parser) *contract.MediaData {
+	return FormatAwemeDetailWithOptions(ctx, detail, fallbackAwemeID, AwemeFormatOptions{
+		RequestedQuality: requestedQuality,
+		Resolver:         resolver,
+	})
+}
+
+// FormatAwemeDetailWithOptions converts an aweme_detail map into *contract.MediaData with explicit format options.
+func FormatAwemeDetailWithOptions(ctx context.Context, detail map[string]any, fallbackAwemeID string, opts AwemeFormatOptions) *contract.MediaData {
+	requestedQuality := opts.RequestedQuality
+	imageFormat := NormalizeDouyinImageFormat(opts.ImageFormat)
+	resolver := opts.Resolver
 	media := contract.NewMediaData()
 
 	title := asString(detail["desc"])
@@ -967,7 +1014,7 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 			if len(imgMap) == 0 {
 				continue
 			}
-			imgURL := pickImageListItemURL(imgMap)
+			imgURL := pickImageListItemURLWithFormat(imgMap, imageFormat)
 			if imgURL != "" {
 				media.Images = append(media.Images, imgURL)
 			}
@@ -1120,6 +1167,16 @@ func FormatAwemeDetailWithResolver(ctx context.Context, detail map[string]any, f
 		}
 		if len(backups) > 0 {
 			media.VideoBackup = backups
+		}
+	}
+
+	if awemeID != "" {
+		if _, exists := media.Extra["share_url"]; !exists {
+			shareKind := "video"
+			if media.Type == contract.MediaTypeImage || media.Type == contract.MediaTypeLive {
+				shareKind = "note"
+			}
+			media.Extra["share_url"] = "https://www.douyin.com/" + shareKind + "/" + awemeID
 		}
 	}
 
@@ -1688,20 +1745,146 @@ func selectBestCDNURL(candidates []string) (string, []string) {
 	return best, rest
 }
 
+func inferDouyinImageURLFormat(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	pathLower := strings.ToLower(trimmed)
+	qLower := ""
+	if u, err := url.Parse(ToHTTPS(trimmed)); err == nil && u != nil {
+		pathLower = strings.ToLower(u.Path)
+		qLower = strings.ToLower(u.RawQuery)
+	} else if qIdx := strings.IndexByte(pathLower, '?'); qIdx >= 0 {
+		qLower = pathLower[qIdx+1:]
+		pathLower = pathLower[:qIdx]
+	}
+
+	switch {
+	case strings.Contains(qLower, "format/heic") || strings.Contains(qLower, "format/heif") ||
+		strings.Contains(qLower, "format=heic") || strings.Contains(qLower, "format=heif") ||
+		strings.HasSuffix(pathLower, ".heic") || strings.HasSuffix(pathLower, ".heif"):
+		return "heic"
+	case strings.Contains(qLower, "format/png") || strings.Contains(qLower, "format=png") ||
+		strings.HasSuffix(pathLower, ".png"):
+		return "png"
+	case strings.Contains(qLower, "format/jpg") || strings.Contains(qLower, "format/jpeg") ||
+		strings.Contains(qLower, "format=jpg") || strings.Contains(qLower, "format=jpeg") ||
+		strings.HasSuffix(pathLower, ".jpeg") || strings.HasSuffix(pathLower, ".jpg"):
+		return "jpeg"
+	case strings.Contains(qLower, "format/webp") || strings.Contains(qLower, "format=webp") ||
+		strings.HasSuffix(pathLower, ".webp"):
+		return "webp"
+	default:
+		return ""
+	}
+}
+
+func isWatermarkedImageURL(rawURL string) bool {
+	lower := strings.ToLower(rawURL)
+	return strings.Contains(lower, "tplv-dy-water") ||
+		strings.Contains(lower, "sc=watermark") ||
+		strings.Contains(lower, "download-webp:")
+}
+
+func scoreDouyinImageCandidate(rawURL string, preferredFormat string) int {
+	fmtKind := inferDouyinImageURLFormat(rawURL)
+	pref := NormalizeDouyinImageFormat(preferredFormat)
+
+	formatRank := 2
+	switch pref {
+	case "webp":
+		switch fmtKind {
+		case "webp":
+			formatRank = 0
+		case "jpeg", "png", "":
+			formatRank = 1
+		case "heic":
+			formatRank = 3
+		}
+	case "png":
+		switch fmtKind {
+		case "png":
+			formatRank = 0
+		case "jpeg":
+			formatRank = 1
+		case "":
+			formatRank = 2
+		case "webp":
+			formatRank = 3
+		case "heic":
+			formatRank = 4
+		}
+	case "heic":
+		switch fmtKind {
+		case "heic":
+			formatRank = 0
+		case "jpeg", "png":
+			formatRank = 1
+		case "":
+			formatRank = 2
+		case "webp":
+			formatRank = 3
+		}
+	default: // "jpeg" (default: prefer official signed .jpeg/.png over lossy q75.webp and desktop-incompatible .heic)
+		switch fmtKind {
+		case "jpeg", "png":
+			formatRank = 0
+		case "":
+			formatRank = 1
+		case "webp":
+			formatRank = 2
+		case "heic":
+			formatRank = 3
+		}
+	}
+
+	watermarkPenalty := 0
+	if isWatermarkedImageURL(rawURL) {
+		watermarkPenalty = 10
+	}
+	return watermarkPenalty + formatRank
+}
+
+// pickPreferredWebImageURL selects the best non-watermarked image URL matching preferredFormat
+// (defaulting to universal high-bitrate `.jpeg`/`.png`, falling back to `.webp`, and `.heic` last).
+func pickPreferredWebImageURL(list []string) string {
+	return pickPreferredImageURLWithFormat(list, "jpeg")
+}
+
+func pickPreferredImageURLWithFormat(list []string, preferredFormat string) string {
+	bestURL := ""
+	bestScore := 1 << 30
+	for _, raw := range list {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		score := scoreDouyinImageCandidate(u, preferredFormat)
+		if score < bestScore {
+			bestScore = score
+			bestURL = u
+			if score == 0 {
+				break
+			}
+		}
+	}
+	return bestURL
+}
+
 func pickImageListItemURL(img map[string]any) string {
-	if list := asStringSlice(img["urlList"]); len(list) > 0 && list[0] != "" {
-		return ToHTTPS(list[0])
+	return pickImageListItemURLWithFormat(img, "jpeg")
+}
+
+func pickImageListItemURLWithFormat(img map[string]any, preferredFormat string) string {
+	if u := pickPreferredImageURLWithFormat(asStringSlice(img["urlList"]), preferredFormat); u != "" {
+		return ToHTTPS(u)
 	}
-	if list := asStringSlice(img["url_list"]); len(list) > 0 {
-		if list[0] != "" {
-			return ToHTTPS(list[0])
-		}
-		if last := list[len(list)-1]; last != "" {
-			return ToHTTPS(last)
-		}
+	if u := pickPreferredImageURLWithFormat(asStringSlice(img["url_list"]), preferredFormat); u != "" {
+		return ToHTTPS(u)
 	}
-	if list := asStringSlice(img["download_url_list"]); len(list) > 0 && list[0] != "" {
-		return ToHTTPS(list[0])
+	if u := pickPreferredImageURLWithFormat(asStringSlice(img["download_url_list"]), preferredFormat); u != "" {
+		return ToHTTPS(u)
 	}
 	return ""
 }
@@ -1989,35 +2172,35 @@ func pickCover(detail map[string]any) string {
 			{"originCover", "urlList"},
 			{"origin_cover", "url_list"},
 		} {
-			if list := asStringSlice(asMap(video[pair[0]])[pair[1]]); len(list) > 0 && list[0] != "" {
-				return list[0]
+			if u := pickPreferredWebImageURL(asStringSlice(asMap(video[pair[0]])[pair[1]])); u != "" {
+				return u
 			}
 		}
-		if s := asString(video["originCover"]); s != "" {
+		if s := strings.TrimSpace(asString(video["originCover"])); s != "" {
 			return s
 		}
-		if list := asStringSlice(video["originCoverUrlList"]); len(list) > 0 && list[0] != "" {
-			return list[0]
+		if u := pickPreferredWebImageURL(asStringSlice(video["originCoverUrlList"])); u != "" {
+			return u
 		}
 		if coverMap := asMap(video["cover"]); len(coverMap) > 0 {
-			if list := asStringSlice(coverMap["urlList"]); len(list) > 0 && list[0] != "" {
-				return list[0]
+			if u := pickPreferredWebImageURL(asStringSlice(coverMap["urlList"])); u != "" {
+				return u
 			}
-			if list := asStringSlice(coverMap["url_list"]); len(list) > 0 && list[0] != "" {
-				return list[0]
+			if u := pickPreferredWebImageURL(asStringSlice(coverMap["url_list"])); u != "" {
+				return u
 			}
 		}
-		if s := asString(video["cover"]); s != "" {
+		if s := strings.TrimSpace(asString(video["cover"])); s != "" {
 			return s
 		}
 	}
 
 	if coverMap := asMap(detail["cover"]); len(coverMap) > 0 {
-		if list := asStringSlice(coverMap["url_list"]); len(list) > 0 && list[0] != "" {
-			return list[0]
+		if u := pickPreferredWebImageURL(asStringSlice(coverMap["url_list"])); u != "" {
+			return u
 		}
-		if list := asStringSlice(coverMap["urlList"]); len(list) > 0 && list[0] != "" {
-			return list[0]
+		if u := pickPreferredWebImageURL(asStringSlice(coverMap["urlList"])); u != "" {
+			return u
 		}
 	}
 
@@ -2026,8 +2209,8 @@ func pickCover(detail map[string]any) string {
 			{"dynamicCover", "urlList"},
 			{"dynamic_cover", "url_list"},
 		} {
-			if list := asStringSlice(asMap(video[pair[0]])[pair[1]]); len(list) > 0 && list[0] != "" {
-				return list[0]
+			if u := pickPreferredWebImageURL(asStringSlice(asMap(video[pair[0]])[pair[1]])); u != "" {
+				return u
 			}
 		}
 	}
@@ -2310,11 +2493,11 @@ func firstURLFromNode(v any) string {
 	if len(m) == 0 {
 		return ""
 	}
-	if list := asStringSlice(m["url_list"]); len(list) > 0 && list[0] != "" {
-		return list[0]
+	if u := pickPreferredWebImageURL(asStringSlice(m["url_list"])); u != "" {
+		return u
 	}
-	if list := asStringSlice(m["urlList"]); len(list) > 0 && list[0] != "" {
-		return list[0]
+	if u := pickPreferredWebImageURL(asStringSlice(m["urlList"])); u != "" {
+		return u
 	}
 	return ""
 }

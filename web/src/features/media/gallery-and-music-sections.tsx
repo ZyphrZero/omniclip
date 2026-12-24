@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Copy,
   Disc3,
   Download,
   FileText,
   Images,
+  Loader2,
   Maximize2,
   Music2,
   Radio,
@@ -23,9 +24,17 @@ import {
   buildProxyUrl,
   disposeMediaWithin,
   isSafeHttpUrl,
-  triggerStaggeredDownloads,
 } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
+import {
+  dispatchMediaDownloads,
+  getFormatShortLabel,
+  IMAGE_DOWNLOAD_FORMAT_OPTIONS,
+  useImageDownloadFormat,
+  type ImageDownloadFormat,
+  type ImageDownloadScope,
+  type MediaDownloadItem,
+} from '@/lib/image-download'
 import {
   buildSanitizedFilename,
   copyTextToClipboard,
@@ -60,7 +69,42 @@ export interface ImageGallerySectionProps {
   images: string[]
   platform: string
   workTitle?: string
+  formatScope?: ImageDownloadScope
+  isolatedFormat?: boolean
 }
+
+function useScopedOrIsolatedImageFormat(
+  scope: ImageDownloadScope,
+  isolated: boolean,
+  seedKey: unknown,
+): readonly [ImageDownloadFormat, (next: ImageDownloadFormat) => void] {
+  const [scopedFormat, setScopedFormat] = useImageDownloadFormat(scope)
+  const [localOverride, setLocalOverride] = useState<{
+    seedKey: unknown
+    format: ImageDownloadFormat
+  } | null>(null)
+
+  const format: ImageDownloadFormat = isolated
+    ? localOverride && localOverride.seedKey === seedKey
+      ? localOverride.format
+      : scopedFormat
+    : scopedFormat
+
+  const updateFormat = useCallback(
+    (next: ImageDownloadFormat) => {
+      if (isolated) {
+        setLocalOverride({ seedKey, format: next })
+      } else {
+        setScopedFormat(next)
+      }
+    },
+    [isolated, seedKey, setScopedFormat],
+  )
+
+  return [format, updateFormat] as const
+}
+
+const GALLERY_IMAGE_MAX_RETRIES = 2
 
 function ProxiedGalleryImage({
   src,
@@ -69,17 +113,73 @@ function ProxiedGalleryImage({
   src: string
   alt: string
 }) {
-  const [failed, setFailed] = useState(false)
+  const [retryState, setRetryState] = useState<{
+    round: number
+    retrying: boolean
+    failed: boolean
+  }>({
+    round: 0,
+    retrying: false,
+    failed: false,
+  })
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current)
+      }
+    }
+  }, [])
+
+  const handleError = useCallback(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+    if (retryState.round < GALLERY_IMAGE_MAX_RETRIES && src) {
+      setRetryState((prev) => ({ ...prev, retrying: true }))
+      const delayMs =
+        750 * (retryState.round + 1) + Math.floor(Math.random() * 450)
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        setRetryState((prev) => ({
+          round: prev.round + 1,
+          retrying: false,
+          failed: false,
+        }))
+      }, delayMs)
+      return
+    }
+    setRetryState((prev) => ({ ...prev, retrying: false, failed: true }))
+  }, [retryState.round, src])
+
+  if (retryState.retrying) {
+    return (
+      <div
+        aria-hidden="true"
+        className="absolute inset-0 block size-full animate-pulse bg-[var(--bg-elevated)]"
+      />
+    )
+  }
+
+  const effectiveSrc = retryState.failed
+    ? TRANSPARENT_PIXEL
+    : retryState.round > 0
+      ? `${src}${src.includes('?') ? '&' : '?'}_r=${retryState.round}`
+      : src
 
   return (
     <img
+      key={effectiveSrc}
       loading="lazy"
-      alt={failed ? '' : alt}
-      src={failed ? TRANSPARENT_PIXEL : src}
-      onError={() => setFailed(true)}
+      decoding="async"
+      alt={retryState.failed ? '' : alt}
+      src={effectiveSrc}
+      onError={handleError}
       className={cn(
-        'block size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]',
-        failed && 'img-fallback-placeholder',
+        'absolute inset-0 block size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]',
+        retryState.failed && 'img-fallback-placeholder',
       )}
     />
   )
@@ -89,8 +189,17 @@ export function ImageGallerySection({
   images,
   platform,
   workTitle,
+  formatScope = 'single',
+  isolatedFormat = false,
 }: ImageGallerySectionProps) {
   const { openLightbox } = useApp()
+  const [imageFormat, setImageFormat] = useScopedOrIsolatedImageFormat(
+    formatScope,
+    isolatedFormat,
+    images,
+  )
+  const [isDownloadingAll, setIsDownloadingAll] = useState(false)
+  const [downloadingIndex, setDownloadingIndex] = useState<number | null>(null)
 
   const validImages = useMemo(
     () => images.filter((u): u is string => isSafeHttpUrl(u)),
@@ -99,17 +208,49 @@ export function ImageGallerySection({
 
   if (validImages.length === 0) return null
 
-  const handleDownloadAll = () => {
-    const dlHrefs = validImages.map((u, idx) =>
-      buildProxyUrl(u, {
-        platform,
-        mediaType: 'image',
-        filename: buildSanitizedFilename([workTitle, idx + 1], 'image'),
-        download: true,
-      }),
+  const formatBadge = getFormatShortLabel(imageFormat)
+
+  const handleDownloadSingle = async (imgUrl: string, idx: number) => {
+    setDownloadingIndex(idx)
+    try {
+      await dispatchMediaDownloads(
+        [
+          {
+            url: imgUrl,
+            platform,
+            mediaType: 'image',
+            filename: buildSanitizedFilename([workTitle, idx + 1], 'image'),
+          },
+        ],
+        imageFormat,
+        0,
+      )
+    } finally {
+      setDownloadingIndex((prev) => (prev === idx ? null : prev))
+    }
+  }
+
+  const handleDownloadAll = async () => {
+    if (isDownloadingAll) return
+    setIsDownloadingAll(true)
+    showToast(
+      `已开始下载 ${validImages.length} 张无水印原图（格式：${formatBadge}）`,
+      'info',
     )
-    triggerStaggeredDownloads(dlHrefs, 280)
-    showToast(`已触发 ${dlHrefs.length} 张无水印原图下载`, 'info')
+    try {
+      await dispatchMediaDownloads(
+        validImages.map((u, idx) => ({
+          url: u,
+          platform,
+          mediaType: 'image' as const,
+          filename: buildSanitizedFilename([workTitle, idx + 1], 'image'),
+        })),
+        imageFormat,
+        260,
+      )
+    } finally {
+      setIsDownloadingAll(false)
+    }
   }
 
   const handleCopyAll = async () => {
@@ -131,6 +272,26 @@ export function ImageGallerySection({
         </strong>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={imageFormat}
+            onValueChange={(val) => setImageFormat(val as ImageDownloadFormat)}
+          >
+            <SelectTrigger
+              aria-label="选择图集下载格式"
+              size="sm"
+              className="h-8 w-[142px] text-xs"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {IMAGE_DOWNLOAD_FORMAT_OPTIONS.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
           <Button
             type="button"
             variant="secondary"
@@ -144,37 +305,40 @@ export function ImageGallerySection({
             type="button"
             variant="primary"
             size="sm"
-            onClick={handleDownloadAll}
+            disabled={isDownloadingAll}
+            onClick={() => void handleDownloadAll()}
           >
-            <Download className="size-3.5" />
-            <span>批量下载全部 ({validImages.length})</span>
+            {isDownloadingAll ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Download className="size-3.5" />
+            )}
+            <span>
+              批量下载 {formatBadge} ({validImages.length})
+            </span>
           </Button>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-x-3.5 gap-y-4 sm:grid-cols-3 lg:grid-cols-4">
         {validImages.map((imgUrl, idx) => {
           const proxySrc = buildProxyUrl(imgUrl, {
             platform,
             mediaType: 'image',
           })
-          const dlHref = buildProxyUrl(imgUrl, {
-            platform,
-            mediaType: 'image',
-            filename: buildSanitizedFilename([workTitle, idx + 1], 'image'),
-            download: true,
-          })
 
           return (
             <div
               key={`img-${idx}-${imgUrl}`}
-              className="group relative flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[var(--accent-border)] hover:shadow-[var(--shadow-pop)]"
+              className="group flex flex-col gap-1.5"
             >
               <button
                 type="button"
-                onClick={() => openLightbox(validImages, idx, platform)}
+                onClick={() =>
+                  openLightbox(validImages, idx, platform, imageFormat)
+                }
                 title="点击全屏放大预览"
-                className="relative aspect-[3/4] w-full cursor-zoom-in overflow-hidden bg-[#0b0f17] p-0 text-left"
+                className="relative aspect-[3/4] min-h-0 w-full shrink-0 cursor-zoom-in overflow-clip rounded-[13px] bg-[#0b0f17] p-0 text-left ring-1 ring-black/6 transition-all duration-200 group-hover:-translate-y-0.5 group-hover:shadow-[var(--shadow-pop)] dark:ring-white/8"
               >
                 <span className="absolute top-2.5 right-2.5 z-10 rounded-full bg-slate-900/65 px-2 py-0.5 text-[0.7rem] font-semibold text-white backdrop-blur-sm">
                   #{idx + 1}
@@ -188,22 +352,31 @@ export function ImageGallerySection({
                 />
               </button>
 
-              <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] px-2.5 py-2">
+              <div className="flex items-center justify-between gap-1 px-0.5">
                 <Button
-                  asChild
-                  variant="subtle"
+                  type="button"
+                  variant="ghost"
                   size="xs"
-                  className="flex-1"
+                  disabled={downloadingIndex === idx}
+                  onClick={() => void handleDownloadSingle(imgUrl, idx)}
+                  className="h-7 flex-1 justify-center bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                 >
-                  <a href={dlHref} download="">
+                  {downloadingIndex === idx ? (
+                    <Loader2 className="size-3 animate-spin" />
+                  ) : (
                     <Download className="size-3" />
-                    <span>下载原图</span>
-                  </a>
+                  )}
+                  <span>
+                    {imageFormat === 'original'
+                      ? '下载原图'
+                      : `下载 ${formatBadge}`}
+                  </span>
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
+                  className="h-7 px-2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   onClick={async () => {
                     const ok = await copyTextToClipboard(imgUrl)
                     showToast(
@@ -230,6 +403,7 @@ interface LivePhotoCardItemProps {
   index: number
   platform: string
   workTitle?: string
+  imageFormat: ImageDownloadFormat
   onOpenLightbox: () => void
 }
 
@@ -238,6 +412,7 @@ function LivePhotoCardItem({
   index,
   platform,
   workTitle,
+  imageFormat,
   onOpenLightbox,
 }: LivePhotoCardItemProps) {
   const cardRef = useRef<HTMLDivElement | null>(null)
@@ -298,18 +473,6 @@ function LivePhotoCardItem({
     }
   }
 
-  const imageDlHref = hasImage
-    ? buildProxyUrl(pair.image, {
-        platform,
-        mediaType: 'image',
-        filename: buildSanitizedFilename(
-          [workTitle, `live_${index + 1}_photo`],
-          'live_photo',
-        ),
-        download: true,
-      })
-    : ''
-
   const videoDlHref = hasVideo
     ? buildProxyUrl(pair.video, {
         platform,
@@ -327,7 +490,7 @@ function LivePhotoCardItem({
       ref={cardRef}
       onMouseEnter={startLive}
       onMouseLeave={stopLive}
-      className="group relative flex flex-col overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[var(--accent-border)] hover:shadow-[var(--shadow-pop)]"
+      className="group flex flex-col gap-1.5"
     >
       <div
         role="button"
@@ -344,7 +507,7 @@ function LivePhotoCardItem({
             onOpenLightbox()
           }
         }}
-        className="relative aspect-[3/4] w-full cursor-zoom-in overflow-hidden bg-[#0b0f17]"
+        className="relative aspect-[3/4] min-h-0 w-full shrink-0 cursor-zoom-in overflow-clip rounded-[13px] bg-[#0b0f17] ring-1 ring-black/6 transition-all duration-200 group-hover:-translate-y-0.5 group-hover:shadow-[var(--shadow-pop)] dark:ring-white/8"
       >
         <button
           type="button"
@@ -379,7 +542,7 @@ function LivePhotoCardItem({
             src={imgFailed ? TRANSPARENT_PIXEL : imageProxySrc}
             onError={() => setImgFailed(true)}
             className={cn(
-              'block size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]',
+              'absolute inset-0 block size-full object-cover transition-transform duration-300 group-hover:scale-[1.03]',
               imgFailed && 'img-fallback-placeholder',
             )}
           />
@@ -400,12 +563,32 @@ function LivePhotoCardItem({
         )}
       </div>
 
-      <div className="flex items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] px-2.5 py-2">
-        {imageDlHref && (
-          <Button asChild variant="subtle" size="xs" className="flex-1">
-            <a href={imageDlHref} download="">
-              静态图
-            </a>
+      <div className="flex items-center justify-between gap-1.5 px-0.5">
+        {hasImage && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            className="h-7 flex-1 bg-[var(--bg-subtle)] text-[var(--text-primary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+            onClick={() =>
+              void dispatchMediaDownloads(
+                [
+                  {
+                    url: pair.image,
+                    platform,
+                    mediaType: 'image',
+                    filename: buildSanitizedFilename(
+                      [workTitle, `live_${index + 1}_photo`],
+                      'live_photo',
+                    ),
+                  },
+                ],
+                imageFormat,
+                0,
+              )
+            }
+          >
+            静态图 ({getFormatShortLabel(imageFormat)})
           </Button>
         )}
         {videoDlHref && (
@@ -424,14 +607,23 @@ export interface LivePhotoSectionProps {
   livePhotos: LivePhotoItem[]
   platform: string
   workTitle?: string
+  formatScope?: ImageDownloadScope
+  isolatedFormat?: boolean
 }
 
 export function LivePhotoSection({
   livePhotos,
   platform,
   workTitle,
+  formatScope = 'single',
+  isolatedFormat = false,
 }: LivePhotoSectionProps) {
   const { openLightbox } = useApp()
+  const [imageFormat, setImageFormat] = useScopedOrIsolatedImageFormat(
+    formatScope,
+    isolatedFormat,
+    livePhotos,
+  )
 
   const validItems = useMemo(
     () =>
@@ -448,38 +640,37 @@ export function LivePhotoSection({
 
   if (validItems.length === 0) return null
 
-  const handleDownloadAllLive = () => {
-    const hrefs: string[] = []
+  const handleDownloadAllLive = async () => {
+    const tasks: MediaDownloadItem[] = []
     validItems.forEach((pair, idx) => {
       if (isSafeHttpUrl(pair.image)) {
-        hrefs.push(
-          buildProxyUrl(pair.image, {
-            platform,
-            mediaType: 'image',
-            filename: buildSanitizedFilename(
-              [workTitle, `live_${idx + 1}_photo`],
-              'live_photo',
-            ),
-            download: true,
-          }),
-        )
+        tasks.push({
+          url: pair.image,
+          platform,
+          mediaType: 'image',
+          filename: buildSanitizedFilename(
+            [workTitle, `live_${idx + 1}_photo`],
+            'live_photo',
+          ),
+        })
       }
       if (isSafeHttpUrl(pair.video)) {
-        hrefs.push(
-          buildProxyUrl(pair.video, {
-            platform,
-            mediaType: 'video',
-            filename: buildSanitizedFilename(
-              [workTitle, `live_${idx + 1}_video`],
-              'live_video',
-            ),
-            download: true,
-          }),
-        )
+        tasks.push({
+          url: pair.video,
+          platform,
+          mediaType: 'video',
+          filename: buildSanitizedFilename(
+            [workTitle, `live_${idx + 1}_video`],
+            'live_video',
+          ),
+        })
       }
     })
-    triggerStaggeredDownloads(hrefs, 280)
-    showToast(`已触发 ${hrefs.length} 个实况媒体文件下载`, 'info')
+    showToast(
+      `已触发 ${tasks.length} 个实况媒体文件下载（静态图格式：${getFormatShortLabel(imageFormat)}）`,
+      'info',
+    )
+    await dispatchMediaDownloads(tasks, imageFormat, 260)
   }
 
   const handleCopyAllLiveLinks = async () => {
@@ -507,6 +698,26 @@ export function LivePhotoSection({
         </strong>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={imageFormat}
+            onValueChange={(val) => setImageFormat(val as ImageDownloadFormat)}
+          >
+            <SelectTrigger
+              aria-label="选择实况静态图下载格式"
+              size="sm"
+              className="h-8 w-[142px] text-xs"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {IMAGE_DOWNLOAD_FORMAT_OPTIONS.map((opt) => (
+                <SelectItem key={opt.value} value={opt.value}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
           <Button
             type="button"
             variant="secondary"
@@ -520,7 +731,7 @@ export function LivePhotoSection({
             type="button"
             variant="primary"
             size="sm"
-            onClick={handleDownloadAllLive}
+            onClick={() => void handleDownloadAllLive()}
           >
             <Download className="size-3.5" />
             <span>批量下载全部实况视频+原图</span>
@@ -528,7 +739,7 @@ export function LivePhotoSection({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-x-3.5 gap-y-4 sm:grid-cols-3 lg:grid-cols-4">
         {validItems.map((pair, idx) => (
           <LivePhotoCardItem
             key={`live-${idx}-${pair.image || pair.video}`}
@@ -536,7 +747,10 @@ export function LivePhotoSection({
             index={idx}
             platform={platform}
             workTitle={workTitle}
-            onOpenLightbox={() => openLightbox(lightboxItems, idx, platform)}
+            imageFormat={imageFormat}
+            onOpenLightbox={() =>
+              openLightbox(lightboxItems, idx, platform, imageFormat)
+            }
           />
         ))}
       </div>
@@ -682,7 +896,7 @@ export function NeteaseMusicSection({
   return (
     <div
       ref={studioRef}
-      className="grid grid-cols-1 gap-5 rounded-[16px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-4.5 lg:grid-cols-[300px_minmax(0,1fr)]"
+      className="grid grid-cols-1 gap-5 rounded-[16px] bg-[var(--bg-subtle)] p-4.5 lg:grid-cols-[300px_minmax(0,1fr)]"
     >
       {/* Left Column: Vinyl Cover + Metadata + Player + Quality Selector */}
       <div className="flex flex-col items-center gap-3 text-center">
@@ -925,7 +1139,7 @@ export function BgmAudioStrip({
   return (
     <div
       ref={barRef}
-      className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] bg-[var(--bg-subtle)] px-3.5 py-2.5"
     >
       <div className="flex min-w-0 items-center gap-2.5 text-sm">
         <Badge variant="neutral">

@@ -20,6 +20,7 @@ export type RenderMediaCardFn = (props: {
     },
   ) => void
   compact?: boolean
+  hidePlatformBadge?: boolean
   sourceUrl?: string
   previewOnly?: boolean
 }) => ReactNode

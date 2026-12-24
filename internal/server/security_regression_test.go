@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/netip"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -18,7 +20,9 @@ import (
 	"github.com/ZyphrZero/omniclip/internal/contract"
 	"github.com/ZyphrZero/omniclip/internal/httpx/httpxtest"
 	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
+	"github.com/ZyphrZero/omniclip/internal/proxy"
 	"github.com/ZyphrZero/omniclip/internal/registry"
+	"github.com/ZyphrZero/omniclip/internal/ssrf"
 )
 
 type wireEnvelope struct {
@@ -1567,5 +1571,89 @@ func TestSecurityE2E_APIKeyBypassVectorsAndBruteForceThrottle(t *testing.T) {
 	var legitEnv wireEnvelope
 	if err := json.Unmarshal(legitRec.Body.Bytes(), &legitEnv); err != nil || legitEnv.Code != contract.CodeOK {
 		t.Fatalf("legit IP with valid API_KEY failed: HTTP %d body=%s", legitRec.Code, legitRec.Body.String())
+	}
+}
+
+func TestSecurityE2E_ProxyDedicatedMediaRateLimiterPreventsGalleryGridStarvation(t *testing.T) {
+	// Embedded minimal 1x1 GIF payload served offline via HostRewriteTransport.
+	gif1x1 := []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/gif")
+		_, _ = w.Write(gif1x1)
+	}))
+	defer cdn.Close()
+
+	guard := ssrf.NewGuard(ssrf.Config{
+		LookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	})
+	cdnTarget, err := url.Parse(cdn.URL)
+	if err != nil {
+		t.Fatalf("parse cdn.URL: %v", err)
+	}
+	proxyHandler := proxy.NewHandler(proxy.Config{
+		Guard: guard,
+		Transport: &httpxtest.HostRewriteTransport{
+			Target: cdnTarget,
+			Base:   cdn.Client().Transport,
+		},
+	})
+
+	srv, err := New(Dependencies{
+		Config: Config{
+			APIKey:         "GalleryGridSecret!2026",
+			RateLimitRPS:   30,
+			RateLimitBurst: 60,
+		},
+		Registry:     NewDefaultRegistry(nil),
+		ProxyHandler: proxyHandler,
+		Logger:       newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	h := srv.Handler()
+
+	clientIP := "198.51.100.88:52000"
+
+	// 1. Bursting 120 proxied gallery thumbnails (e.g. 30 multi-image cards x 4 tiles) succeeds cleanly
+	// without false-429 thumbnail drops AND without exhausting the 60-burst JSON API token bucket.
+	for i := 0; i < 120; i++ {
+		target := fmt.Sprintf("https://p3-pc-sign.douyinpic.com/tos-cn-i-0813/tile_%d.webp", i)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url="+url.QueryEscape(target)+"&type=douyin&mediatype=image&key=GalleryGridSecret!2026", nil)
+		req.RemoteAddr = clientIP
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/gif" {
+			t.Fatalf("thumbnail #%d failed unexpectedly: HTTP %d ct=%q body=%s", i, rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+		}
+	}
+
+	// 2. Same client IP still has its full JSON API rate-limit budget for pagination / parsing.
+	apiReq := httptest.NewRequest(http.MethodGet, "/api/v1/platforms", nil)
+	apiReq.RemoteAddr = clientIP
+	apiReq.Header.Set("X-API-Key", "GalleryGridSecret!2026")
+	apiRec := httptest.NewRecorder()
+	h.ServeHTTP(apiRec, apiReq)
+	if !strings.Contains(apiRec.Body.String(), `"code":200`) {
+		t.Fatalf("expected JSON API bucket unaffected by proxy thumbnail burst, got %s", apiRec.Body.String())
+	}
+
+	// 3. Flooding `/api/v1/proxy` past its dedicated 300-burst cap still trips code:429 rate limiting.
+	gotProxy429 := false
+	for i := 0; i < 220; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/proxy?url=https%3A%2F%2Fp3-pc-sign.douyinpic.com%2Fflood.webp&key=GalleryGridSecret!2026", nil)
+		req.RemoteAddr = clientIP
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if strings.Contains(rec.Body.String(), `"code":429`) {
+			gotProxy429 = true
+			break
+		}
+	}
+	if !gotProxy429 {
+		t.Fatal("expected dedicated proxy rate limiter to enforce 429 once media burst cap is exceeded")
 	}
 }

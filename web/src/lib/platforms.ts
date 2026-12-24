@@ -1070,6 +1070,7 @@ export const ADVANCED_OPTION_SCOPES = {
   videoQuality: ['bilibili', 'xiaohongshu', 'douyin', 'weibo', 'toutiao'],
   codec: ['bilibili', 'xiaohongshu'],
   bilibiliStream: ['bilibili'],
+  imageFormat: ['douyin', 'xiaohongshu'],
   xiaohongshuImage: ['xiaohongshu'],
   comments: ['douyin', 'xiaohongshu'],
   neteaseAudio: ['netease'],
@@ -1201,6 +1202,7 @@ export interface VisibleAdvancedGroups {
   videoQuality: boolean
   codec: boolean
   bilibiliStream: boolean
+  imageFormat: boolean
   xiaohongshuImage: boolean
   comments: boolean
   neteaseAudio: boolean
@@ -1221,6 +1223,7 @@ export function getVisibleAdvancedGroups(
   const videoQuality = match(ADVANCED_OPTION_SCOPES.videoQuality)
   const codec = match(ADVANCED_OPTION_SCOPES.codec)
   const bilibiliStream = match(ADVANCED_OPTION_SCOPES.bilibiliStream)
+  const imageFormat = match(ADVANCED_OPTION_SCOPES.imageFormat)
   const xiaohongshuImage = match(ADVANCED_OPTION_SCOPES.xiaohongshuImage)
   const comments = match(ADVANCED_OPTION_SCOPES.comments)
   const neteaseAudio = match(ADVANCED_OPTION_SCOPES.neteaseAudio)
@@ -1231,7 +1234,7 @@ export function getVisibleAdvancedGroups(
   const visibleGroupCount = [
     videoQuality,
     bilibiliStream,
-    xiaohongshuImage,
+    imageFormat || xiaohongshuImage,
     comments,
     neteaseAudio,
     doubaoMode,
@@ -1249,6 +1252,7 @@ export function getVisibleAdvancedGroups(
     videoQuality,
     codec,
     bilibiliStream,
+    imageFormat,
     xiaohongshuImage,
     comments,
     neteaseAudio,
@@ -1306,9 +1310,14 @@ export function hasActiveAdvancedOptions(
         opts.codec) ||
       (platformMatchesScope(
         effectivePlat,
+        ADVANCED_OPTION_SCOPES.imageFormat,
+      ) &&
+        opts.image_format) ||
+      (platformMatchesScope(
+        effectivePlat,
         ADVANCED_OPTION_SCOPES.xiaohongshuImage,
       ) &&
-        (opts.image_format || opts.probe_size || opts.initial_state.trim())) ||
+        (opts.probe_size || opts.initial_state.trim())) ||
       (platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.doubaoMode) &&
         opts.mode),
   )
@@ -1377,9 +1386,14 @@ export function buildSingleParseRequest(
   }
 
   if (
-    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.xiaohongshuImage)
+    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.imageFormat)
   ) {
     if (opts.image_format) body.image_format = opts.image_format
+  }
+
+  if (
+    platformMatchesScope(effectivePlat, ADVANCED_OPTION_SCOPES.xiaohongshuImage)
+  ) {
     if (opts.probe_size) body.probe_size = '1'
     if (opts.initial_state.trim()) {
       body.initial_state = opts.initial_state.trim()

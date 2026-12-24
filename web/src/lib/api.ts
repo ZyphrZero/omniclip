@@ -926,6 +926,9 @@ export async function parseDouyinHome(
   if (params.id) {
     body.id = params.id
   }
+  if (params.image_format) {
+    body.image_format = params.image_format
+  }
 
   const res = await apiRequest<MediaData[]>('/api/v1/parse/douyinhome', {
     method: 'POST',

@@ -41,6 +41,10 @@ const (
 	authQRCreateRateLimitBurst = 3
 	authFailRateLimitRPS       = 0.5
 	authFailRateLimitBurst     = 10
+	minProxyRateLimitRPS       = 120.0
+	minProxyRateLimitBurst     = 300
+	proxyRateLimitScale        = 4
+	proxyRateLimitBurstScale   = 5
 )
 
 // Dependencies bundles components injected into Server.
@@ -62,6 +66,7 @@ type Server struct {
 	closeOnce             sync.Once
 	logger                *slog.Logger
 	limiter               *RateLimiter
+	proxyLimiter          *RateLimiter
 	authFailLimiter       *RateLimiter
 	qrCreateLimiter       *RateLimiter
 	downloadCreateLimiter *RateLimiter
@@ -123,10 +128,20 @@ func New(deps Dependencies) (*Server, error) {
 		biliDownloads = dm
 	}
 
+	var proxyLimiter *RateLimiter
 	var authFailLimiter *RateLimiter
 	var qrCreateLimiter *RateLimiter
 	var downloadCreateLimiter *RateLimiter
 	if cfg.RateLimitRPS > 0 {
+		proxyRPS := cfg.RateLimitRPS * proxyRateLimitScale
+		if proxyRPS < minProxyRateLimitRPS {
+			proxyRPS = minProxyRateLimitRPS
+		}
+		proxyBurst := cfg.RateLimitBurst * proxyRateLimitBurstScale
+		if proxyBurst < minProxyRateLimitBurst {
+			proxyBurst = minProxyRateLimitBurst
+		}
+		proxyLimiter = NewRateLimiter(proxyRPS, proxyBurst)
 		if cfg.APIKey != "" {
 			authFailLimiter = NewRateLimiter(authFailRateLimitRPS, authFailRateLimitBurst)
 		}
@@ -141,6 +156,7 @@ func New(deps Dependencies) (*Server, error) {
 		biliDownloads:         biliDownloads,
 		logger:                logger,
 		limiter:               NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst),
+		proxyLimiter:          proxyLimiter,
 		authFailLimiter:       authFailLimiter,
 		qrCreateLimiter:       qrCreateLimiter,
 		downloadCreateLimiter: downloadCreateLimiter,
@@ -535,9 +551,14 @@ func (s *Server) withMiddlewares(next http.Handler) http.Handler {
 			return
 		}
 
-		// 3. Per-IP Token Bucket rate limiting
+		// 3. Per-IP Token Bucket rate limiting (`/api/v1/proxy` uses a dedicated higher-burst media bucket
+		// so multi-image gallery grids never starve parse APIs or trigger false-429 thumbnail drops).
 		clientIP := extractClientIP(r, s.cfg.TrustProxyHeaders)
-		if !s.limiter.Allow(clientIP, start) {
+		activeLimiter := s.limiter
+		if isProxyPath(r.URL.Path) && s.proxyLimiter != nil {
+			activeLimiter = s.proxyLimiter
+		}
+		if !activeLimiter.Allow(clientIP, start) {
 			rec.Header().Set("Retry-After", "1")
 			writeJSON(rec, http.StatusOK, contract.Fail(contract.CodeTooManyRequests, "请求受限，请稍后重试"))
 			return

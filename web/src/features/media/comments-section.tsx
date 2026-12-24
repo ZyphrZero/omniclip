@@ -189,8 +189,9 @@ function CommentCardNode({
   return (
     <div
       className={cn(
-        'rounded-[12px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]',
-        isSub ? 'px-3 py-2.5' : 'px-3.5 py-3',
+        isSub
+          ? 'rounded-[8px] py-1.5'
+          : 'rounded-[12px] bg-[var(--bg-subtle)] px-3.5 py-3',
       )}
     >
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">

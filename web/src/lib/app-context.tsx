@@ -277,6 +277,7 @@ export interface AppContextValue {
     items: LightboxInputItem[],
     startIndex?: number,
     platform?: PlatformId | 'auto' | string,
+    initialFormat?: 'jpg' | 'png' | 'webp' | 'original',
   ) => void
   closeLightbox: () => void
   stepLightbox: (delta: number) => void
@@ -861,6 +862,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       items: LightboxInputItem[],
       startIndex = 0,
       platform: PlatformId | 'auto' | string = 'auto',
+      initialFormat?: 'jpg' | 'png' | 'webp' | 'original',
     ) => {
       const valid = (items || [])
         .map(normalizeLightboxItem)
@@ -873,6 +875,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         index: clampedIndex,
         platform,
         liveOn: true,
+        initialFormat,
       })
     },
     [],

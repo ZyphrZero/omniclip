@@ -1,9 +1,10 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import {
   ChevronLeft,
   ChevronRight,
   ImageDown,
+  Loader2,
   Radio,
   Video,
   X,
@@ -12,20 +13,44 @@ import {
 import { Button } from '@/components/ui/button'
 import { buildProxyUrl, disposeMediaWithin, isSafeHttpUrl } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
+import {
+  dispatchMediaDownloads,
+  getFormatShortLabel,
+  getImageDownloadFormat,
+  IMAGE_DOWNLOAD_FORMAT_OPTIONS,
+  resolveImageDownloadScope,
+  type ImageDownloadFormat,
+} from '@/lib/image-download'
+import type { LightboxMediaItem } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export function LightboxModal() {
   const {
     closeLightbox,
     lightbox,
+    route,
     stepLightbox,
     toggleLightboxLive,
   } = useApp()
 
   const stageRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const [formatOverride, setFormatOverride] = useState<{
+    forItems: LightboxMediaItem[]
+    format: ImageDownloadFormat
+  } | null>(null)
+  const [isSavingImage, setIsSavingImage] = useState(false)
 
-  const { items, index, liveOn, open, platform } = lightbox
+  const { items, index, liveOn, open, platform, initialFormat } = lightbox
+  const defaultFormat =
+    initialFormat || getImageDownloadFormat(resolveImageDownloadScope(route))
+  const imageFormat: ImageDownloadFormat =
+    formatOverride && formatOverride.forItems === items
+      ? formatOverride.format
+      : defaultFormat
+  const setImageFormat = (next: ImageDownloadFormat) => {
+    setFormatOverride({ forItems: items, format: next })
+  }
   const item = open && items.length > 0 ? items[index] || null : null
   const hasImage = Boolean(item && isSafeHttpUrl(item.image))
   const isLive = Boolean(item && isSafeHttpUrl(item.video))
@@ -40,15 +65,6 @@ export function LightboxModal() {
   const videoProxySrc =
     item && isLive
       ? buildProxyUrl(item.video, { platform, mediaType: 'video' })
-      : ''
-
-  const imageDownloadHref =
-    item && hasImage
-      ? buildProxyUrl(item.image, {
-          platform,
-          mediaType: 'image',
-          download: true,
-        })
       : ''
 
   const videoDownloadHref =
@@ -178,22 +194,72 @@ export function LightboxModal() {
                 </Button>
               )}
 
-              {hasImage && imageDownloadHref && (
-                <Button
-                  asChild
-                  variant={isLive ? 'ghost-light' : 'primary'}
-                  size="sm"
-                >
-                  <a
-                    href={imageDownloadHref}
-                    download=""
+              {hasImage && item && (
+                <div className="inline-flex items-center gap-1.5">
+                  <div
+                    role="group"
+                    aria-label="选择下载图片格式"
+                    className="hidden items-center rounded-lg border border-white/18 bg-white/8 p-0.5 sm:inline-flex"
+                  >
+                    {IMAGE_DOWNLOAD_FORMAT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          setImageFormat(opt.value as ImageDownloadFormat)
+                        }
+                        className={cn(
+                          'cursor-pointer rounded-md px-2 py-0.5 text-[0.7rem] font-semibold transition-colors',
+                          imageFormat === opt.value
+                            ? 'bg-white text-slate-950'
+                            : 'text-white/80 hover:bg-white/12 hover:text-white',
+                        )}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+
+                  <Button
+                    type="button"
+                    variant={isLive ? 'ghost-light' : 'primary'}
+                    size="sm"
+                    disabled={isSavingImage}
                     title={isLive ? '下载静态图' : '下载无水印原图'}
                     aria-label={isLive ? '下载静态图' : '下载无水印原图'}
+                    onClick={async () => {
+                      if (!item || !isSafeHttpUrl(item.image)) return
+                      setIsSavingImage(true)
+                      try {
+                        await dispatchMediaDownloads(
+                          [
+                            {
+                              url: item.image,
+                              platform: platform || 'auto',
+                              mediaType: 'image',
+                              filename: `${platform || 'omniclip'}_image_${index + 1}`,
+                            },
+                          ],
+                          imageFormat,
+                          0,
+                        )
+                      } finally {
+                        setIsSavingImage(false)
+                      }
+                    }}
                   >
-                    <ImageDown className="size-4" />
-                    <span>{isLive ? '下载静态图' : '下载无水印原图'}</span>
-                  </a>
-                </Button>
+                    {isSavingImage ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <ImageDown className="size-4" />
+                    )}
+                    <span>
+                      {isLive
+                        ? `下载静态图 (${getFormatShortLabel(imageFormat)})`
+                        : `下载原图 (${getFormatShortLabel(imageFormat)})`}
+                    </span>
+                  </Button>
+                </div>
               )}
 
               <Button

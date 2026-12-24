@@ -166,7 +166,7 @@ func TestParseVideo_ShortLinkAndOriginal302(t *testing.T) {
 	if !strings.Contains(m.VideoBackup[1].URL, "v26-luna.douyinvod.com") || m.VideoBackup[1].QualityType != contract.QualityType720P {
 		t.Errorf("unexpected backup[1] (v26 host rewrite): %+v", m.VideoBackup[1])
 	}
-	if m.Extra["aweme_id"] != awemeID || m.Extra["video_id"] != vid {
+	if m.Extra["aweme_id"] != awemeID || m.Extra["video_id"] != vid || m.Extra["share_url"] != "https://www.douyin.com/video/"+awemeID {
 		t.Errorf("unexpected extra: %+v", m.Extra)
 	}
 }
@@ -305,6 +305,9 @@ func TestParseImageGallery_And_LivePhoto(t *testing.T) {
 	if imgRes.Media.Type != contract.MediaTypeImage || len(imgRes.Media.Images) != 2 {
 		t.Fatalf("unexpected gallery result: %+v", imgRes.Media)
 	}
+	if imgRes.Media.Extra["share_url"] != "https://www.douyin.com/note/"+galleryID {
+		t.Errorf("unexpected gallery share_url: %v", imgRes.Media.Extra["share_url"])
+	}
 	rawJSON, err := contract.Marshal(imgRes.ToResponse())
 	if err != nil {
 		t.Fatalf("marshal gallery response: %v", err)
@@ -328,6 +331,9 @@ func TestParseImageGallery_And_LivePhoto(t *testing.T) {
 	}
 	if liveRes.Media.Type != contract.MediaTypeLive || len(liveRes.Media.LivePhoto) != 2 {
 		t.Fatalf("expected type=live with 2 pairs, got %+v", liveRes.Media)
+	}
+	if liveRes.Media.Extra["share_url"] != "https://www.douyin.com/note/"+liveID {
+		t.Errorf("unexpected live share_url: %v", liveRes.Media.Extra["share_url"])
 	}
 	if liveRes.Media.LivePhoto[0].Video != "https://v3-default.douyinvod.com/orig/live1.mp4?mime_type=video_mp4" {
 		t.Errorf("unexpected live_photo[0].video: %s", liveRes.Media.LivePhoto[0].Video)
@@ -1280,5 +1286,73 @@ func TestMaskedZeroPlayCountOmittedOnGalleryAID6383(t *testing.T) {
 	}
 	if stats["digg_count"].(float64) != 204782 {
 		t.Fatalf("expected digg_count=204782 preserved, got %+v", stats)
+	}
+}
+
+func TestFormatAwemeDetail_PrefersRenderableNonHEICNonWatermarkedImages(t *testing.T) {
+	detail := map[string]any{
+		"aweme_id":    "7668637484440410342",
+		"desc":        "多图格式择优测试",
+		"create_time": int64(1785493802),
+		"author": map[string]any{
+			"uid":      "83563846448",
+			"nickname": "GRZB",
+			"avatar_thumb": map[string]any{
+				"url_list": []any{
+					"http://p3-pc.douyinpic.com/avatar~tplv.heic",
+					"http://p3-pc.douyinpic.com/avatar~noop.jpeg",
+				},
+			},
+		},
+		"video": map[string]any{
+			"origin_cover": map[string]any{
+				"url_list": []any{
+					"http://p3-pc-sign.douyinpic.com/tos-cn-i-0813/cover1~tplv.heic?x-expires=1",
+					"http://p9-pc-sign.douyinpic.com/tos-cn-i-0813/cover1~noop.jpeg?x-expires=1",
+				},
+			},
+		},
+		"images": []any{
+			map[string]any{
+				"url_list": []any{
+					"http://p3-pc-sign.douyinpic.com/tos-cn-i-0813/img1~tplv-dy-aweme-images:q75.heic?x-expires=1",
+					"http://p3-pc-sign.douyinpic.com/tos-cn-i-0813/img1~tplv-dy-water-v2:watermark.jpeg?x-expires=1",
+					"http://p9-pc-sign.douyinpic.com/tos-cn-i-0813/img1~tplv-dy-aweme-images:q75.webp?x-expires=1",
+					"http://p9-pc-sign.douyinpic.com/tos-cn-i-0813/img1~tplv-dy-aweme-images:q75.jpeg?x-expires=1",
+				},
+			},
+			map[string]any{
+				// Fallback when only HEIC URLs are provided
+				"url_list": []any{
+					"http://p3-pc-sign.douyinpic.com/tos-cn-i-0813/img2_only.heic?x-expires=1",
+				},
+			},
+		},
+	}
+
+	// 1. Default format ("jpeg") prioritizes official signed non-watermarked .jpeg over lossy .webp and .heic.
+	media := FormatAwemeDetailWithResolver(context.Background(), detail, "", "", nil)
+	if media.Author.Avatar != "https://p3-pc.douyinpic.com/avatar~noop.jpeg" {
+		t.Errorf("Avatar = %q, want non-HEIC jpeg fallback", media.Author.Avatar)
+	}
+	if media.Cover != "https://p9-pc-sign.douyinpic.com/tos-cn-i-0813/cover1~noop.jpeg?x-expires=1" {
+		t.Errorf("Cover = %q, want non-HEIC jpeg cover", media.Cover)
+	}
+	if len(media.Images) != 2 {
+		t.Fatalf("len(Images) = %d, want 2", len(media.Images))
+	}
+	if media.Images[0] != "https://p9-pc-sign.douyinpic.com/tos-cn-i-0813/img1~tplv-dy-aweme-images:q75.jpeg?x-expires=1" {
+		t.Errorf("default Images[0] = %q, want non-watermarked .jpeg", media.Images[0])
+	}
+	if media.Images[1] != "https://p3-pc-sign.douyinpic.com/tos-cn-i-0813/img2_only.heic?x-expires=1" {
+		t.Errorf("Images[1] = %q, want graceful HEIC fallback when no web format exists", media.Images[1])
+	}
+
+	// 2. Explicit image_format="webp" selects the non-watermarked .webp candidate.
+	webpMedia := FormatAwemeDetailWithOptions(context.Background(), detail, "", AwemeFormatOptions{
+		ImageFormat: "webp",
+	})
+	if webpMedia.Images[0] != "https://p9-pc-sign.douyinpic.com/tos-cn-i-0813/img1~tplv-dy-aweme-images:q75.webp?x-expires=1" {
+		t.Errorf("webp Images[0] = %q, want non-watermarked .webp", webpMedia.Images[0])
 	}
 }

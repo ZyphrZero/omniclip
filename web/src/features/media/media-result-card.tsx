@@ -5,9 +5,11 @@ import {
   Clock,
   Code2,
   Copy,
+  ExternalLink,
   Eye,
   FileText,
   Heart,
+  Link2,
   Loader2,
   MessageCircle,
   Share2,
@@ -32,6 +34,7 @@ import {
   parseByPlatform,
 } from '@/lib/api'
 import { useApp } from '@/lib/app-context'
+import { resolveImageDownloadScope } from '@/lib/image-download'
 import {
   copyTextToClipboard,
   formatCount,
@@ -73,6 +76,7 @@ import {
   resolveCanonicalBilibiliUrl,
   resolveDouyinAuthorTarget,
   resolveMediaPlatform,
+  resolveWorkPageUrl,
 } from './media-helpers'
 import { VideoPlayerSection } from './video-player-section'
 
@@ -90,6 +94,9 @@ export interface MediaResultCardProps {
     },
   ) => void
   compact?: boolean
+  isolatedImageFormat?: boolean
+  hideInlineJsonToggle?: boolean
+  hidePlatformBadge?: boolean
   previewOnly?: boolean
   sourceUrl?: string
   returnRoute?: StudioRoute
@@ -109,6 +116,9 @@ export function MediaResultCard({
   rawResponse: propRawResponse,
   onReparseEpisode,
   compact = false,
+  isolatedImageFormat = false,
+  hideInlineJsonToggle = false,
+  hidePlatformBadge = false,
   previewOnly = false,
   sourceUrl,
   returnRoute,
@@ -116,6 +126,7 @@ export function MediaResultCard({
   onReparseWithParams,
 }: MediaResultCardProps) {
   const {
+    closeWorkDetail,
     navigateToDouyinHome,
     openApiKeyPrompt,
     openAuthForPlatform,
@@ -197,8 +208,13 @@ export function MediaResultCard({
     () => (isDouyin ? resolveDouyinAuthorTarget(media) : ''),
     [isDouyin, media],
   )
+  const workPageUrl = useMemo(
+    () => resolveWorkPageUrl(media, sourceUrl),
+    [media, sourceUrl],
+  )
 
   const effectiveReturnRoute: StudioRoute = returnRoute || route
+  const imageFormatScope = resolveImageDownloadScope(effectiveReturnRoute)
 
   // Compute normalized video streams & Bilibili DASH audio tracks
   const videoStreams = useMemo(() => {
@@ -601,14 +617,14 @@ export function MediaResultCard({
     })
   }
 
+  const RootContainer = compact ? 'div' : Card
+
   return (
-    <Card
+    <RootContainer
       ref={cardRef}
       className={cn(
         'relative flex flex-col gap-3.5',
-        compact
-          ? 'border-0 bg-transparent p-0 shadow-none backdrop-blur-none'
-          : 'p-4.5 sm:p-5',
+        !compact && 'p-4.5 sm:p-5',
       )}
     >
       {reparseLoading && (
@@ -645,7 +661,7 @@ export function MediaResultCard({
               <h2 className="m-0 truncate text-[0.98rem] font-bold text-[var(--text-primary)]">
                 {authorName}
               </h2>
-              {platform && platform !== 'auto' && (
+              {!hidePlatformBadge && platform && platform !== 'auto' && (
                 <Badge platform={platform} className="px-2 py-0 text-[0.7rem]">
                   {getPlatformLabel(platform)}
                 </Badge>
@@ -696,12 +712,53 @@ export function MediaResultCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {workPageUrl && (
+            <>
+              <Button
+                type="button"
+                variant="subtle"
+                size="sm"
+                title="复制当前作品的原帖页面链接"
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(workPageUrl)
+                  showToast(
+                    ok ? '已复制作品链接' : '复制失败',
+                    ok ? 'success' : 'error',
+                  )
+                }}
+              >
+                <Link2 className="size-3.5" />
+                <span>复制作品链接</span>
+              </Button>
+              <Button
+                asChild
+                variant="ghost"
+                size="sm"
+                title="在新标签页打开原作品页面"
+              >
+                <a
+                  href={workPageUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExternalLink className="size-3.5" />
+                  <span>原帖</span>
+                </a>
+              </Button>
+            </>
+          )}
+
           {isDouyin && (
             <Button
               type="button"
-              variant="secondary"
+              variant="subtle"
               size="sm"
-              onClick={() => navigateToDouyinHome(douyinAuthorTarget)}
+              onClick={() => {
+                if (compact) {
+                  closeWorkDetail()
+                }
+                navigateToDouyinHome(douyinAuthorTarget)
+              }}
               title="跳转至「媒体解析中心 · 作者主页采集」拉取该创作者作品"
             >
               <UserRoundSearch className="size-3.5" />
@@ -709,17 +766,19 @@ export function MediaResultCard({
             </Button>
           )}
 
-          <Button
-            type="button"
-            variant="subtle"
-            size="sm"
-            onClick={() => setJsonOpen((prev) => !prev)}
-          >
-            <Code2 className="size-3.5" />
-            <span>
-              {jsonOpen ? '收起 3.0 JSON' : '查看 3.0 JSON'}
-            </span>
-          </Button>
+          {!hideInlineJsonToggle && (
+            <Button
+              type="button"
+              variant="subtle"
+              size="sm"
+              onClick={() => setJsonOpen((prev) => !prev)}
+            >
+              <Code2 className="size-3.5" />
+              <span>
+                {jsonOpen ? '收起 3.0 JSON' : '查看 3.0 JSON'}
+              </span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -728,7 +787,7 @@ export function MediaResultCard({
         <Collapsible
           open={copywritingOpen}
           onOpenChange={setCopywritingOpen}
-          className="overflow-hidden rounded-[13px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+          className="overflow-hidden rounded-[12px] bg-[var(--bg-subtle)]"
         >
           <div className="flex items-center gap-2 px-3 py-2">
             <CollapsibleTrigger asChild>
@@ -808,7 +867,7 @@ export function MediaResultCard({
           </div>
 
           <CollapsibleContent>
-            <div className="border-t border-[var(--border-subtle)] px-4 pt-3 pb-3.5">
+            <div className="px-3.5 pt-1 pb-3.5">
               {trimmedTitle && (
                 <h3 className="m-0 text-[0.98rem] leading-snug font-bold text-[var(--text-primary)]">
                   {media.title}
@@ -955,6 +1014,8 @@ export function MediaResultCard({
             livePhotos={media.live_photo}
             platform={platform}
             workTitle={media.title}
+            formatScope={imageFormatScope}
+            isolatedFormat={isolatedImageFormat}
           />
         )}
 
@@ -964,6 +1025,8 @@ export function MediaResultCard({
           images={media.images}
           platform={platform}
           workTitle={media.title}
+          formatScope={imageFormatScope}
+          isolatedFormat={isolatedImageFormat}
         />
       )}
 
@@ -975,7 +1038,7 @@ export function MediaResultCard({
             return (
               <div
                 key={st.key}
-                className="inline-flex items-center gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1.5"
+                className="inline-flex items-center gap-2 rounded-[10px] bg-[var(--bg-subtle)] px-3 py-1.5"
               >
                 <span className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)]">
                   <Icon className="size-3.25" />
@@ -1029,7 +1092,9 @@ export function MediaResultCard({
       )}
 
       {/* 8. Collapsible Raw JSON 3.0 View */}
-      {jsonOpen && <JsonViewer data={effectiveRawResponse} />}
-    </Card>
+      {!hideInlineJsonToggle && jsonOpen && (
+        <JsonViewer data={effectiveRawResponse} />
+      )}
+    </RootContainer>
   )
 }

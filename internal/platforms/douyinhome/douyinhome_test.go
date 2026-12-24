@@ -846,3 +846,180 @@ func TestParse_EnrichesZeroVideoPlayCountViaCookieFreeAID392139AndOmitsMaskedGal
 		t.Fatalf("expected gallery digg_count=204782 preserved, got %+v", imgStats)
 	}
 }
+
+func TestParse_PinnedOverflowTruncationRewindsMaxCursorWithoutDroppingWorks(t *testing.T) {
+	const secUID = "MS4wLjABAAAAY6Qwlsihn2FMHkGABTlwOQvKDZXTmnWKz1UXEhTn_4E"
+	t.Setenv("DOUYIN_COOKIE", "sessionid=pinned_overflow_test")
+
+	// Simulate an author homepage with 2 pinned works + 3 regular works returned on cursor=0 (5 items total)
+	// when the caller requests count=4. Upstream reports max_cursor for item #5 (1782059543000), which gets
+	// truncated on page 1; the parser must rewind max_cursor to item #4 (1784378514000) and force has_more=true
+	// so page 2 fetches item #5 instead of permanently skipping it.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		if origHost != "www.douyin.com" || r.URL.Path != "/aweme/v1/web/aweme/post/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("max_cursor") {
+		case "0":
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"has_more": 0,
+				"max_cursor": 1782059543000,
+				"aweme_list": [
+					{"aweme_id": "7700000000000000001", "desc": "置顶1", "is_top": 1, "create_time": 1795359106, "images": [{"url_list": ["https://p3-sign.douyinpic.com/p1.webp"]}]},
+					{"aweme_id": "7700000000000000002", "desc": "置顶2", "is_top": 1, "create_time": 1768007152, "images": [{"url_list": ["https://p3-sign.douyinpic.com/p2.webp"]}]},
+					{"aweme_id": "7700000000000000003", "desc": "跟得上吗", "is_top": 0, "create_time": 1784461125, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r1.webp"]}]},
+					{"aweme_id": "7700000000000000004", "desc": "在梦中窥见", "is_top": 0, "create_time": 1784378514, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r2.webp"]}]},
+					{"aweme_id": "7700000000000000005", "desc": "潜藏在暗处的", "is_top": 0, "create_time": 1782059543, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r3.webp"]}]}
+				]
+			}`))
+		case "1784378514000":
+			_, _ = w.Write([]byte(`{
+				"status_code": 0,
+				"has_more": 0,
+				"max_cursor": 1780665039000,
+				"aweme_list": [
+					{"aweme_id": "7700000000000000005", "desc": "潜藏在暗处的", "is_top": 0, "create_time": 1782059543, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r3.webp"]}]},
+					{"aweme_id": "7700000000000000006", "desc": "吃掉你的灵魂", "is_top": 0, "create_time": 1780665039, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r4.webp"]}]}
+				]
+			}`))
+		default:
+			t.Fatalf("unexpected max_cursor query: %q", r.URL.Query().Get("max_cursor"))
+		}
+	}))
+	defer srv.Close()
+
+	zeroDelay := time.Duration(0)
+	noEnrich := false
+	parser := NewWithOptions(Options{
+		Client:          httpxtest.NewHostRewriteClient(srv),
+		PageDelay:       &zeroDelay,
+		EnrichPlayCount: &noEnrich,
+	})
+
+	// Page 1: count=4 trims 5 items -> 4 items, rewinds max_cursor to item #4 (1784378514000), sets has_more=true.
+	res1, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		ID:    secUID,
+		Count: 4,
+	})
+	if err != nil {
+		t.Fatalf("Page 1 Parse failed: %v", err)
+	}
+	items1 := res1.CustomData.([]*contract.MediaData)
+	if len(items1) != 4 {
+		t.Fatalf("expected 4 items on page 1, got %d", len(items1))
+	}
+	pag1 := res1.ExtraFields["pagination"].(Pagination)
+	if !pag1.HasMore || pag1.MaxCursor != 1784378514000 {
+		t.Fatalf("expected rewound pagination {HasMore:true, MaxCursor:1784378514000}, got %+v", pag1)
+	}
+
+	// Page 2 using rewound cursor recovers the truncated 5th item ("潜藏在暗处的").
+	res2, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		ID:    secUID,
+		Count: 4,
+		Params: map[string]string{
+			"max_cursor": "1784378514000",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Page 2 Parse failed: %v", err)
+	}
+	items2 := res2.CustomData.([]*contract.MediaData)
+	if len(items2) != 2 || items2[0].Title != "潜藏在暗处的" {
+		t.Fatalf("expected page 2 to start with recovered item '潜藏在暗处的', got %+v", items2)
+	}
+
+	// Also verify CDP payload parser applies the same cursor rewind.
+	cdpItems, cdpHasMore, cdpCursor, _, err := parseHomeWorksPayload(
+		context.Background(),
+		`{
+			"resolved_sec_uid": "`+secUID+`",
+			"http_status": 200,
+			"status_code": 0,
+			"has_more": false,
+			"max_cursor": 1782059543000,
+			"has_aweme_list": true,
+			"aweme_list": [
+				{"aweme_id": "1", "desc": "置顶", "is_top": true, "create_time": 1795359106, "images": [{"url_list": ["https://p3-sign.douyinpic.com/p1.webp"]}]},
+				{"aweme_id": "2", "desc": "普通A", "is_top": false, "create_time": 1784378514, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r2.webp"]}]},
+				{"aweme_id": "3", "desc": "普通B", "is_top": false, "create_time": 1782059543, "images": [{"url_list": ["https://p3-sign.douyinpic.com/r3.webp"]}]}
+			]
+		}`,
+		secUID,
+		"618554732",
+		2,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("parseHomeWorksPayload failed: %v", err)
+	}
+	if len(cdpItems) != 2 || !cdpHasMore || cdpCursor != 1784378514000 {
+		t.Fatalf("unexpected CDP rewound cursor state: len=%d hasMore=%v cursor=%d", len(cdpItems), cdpHasMore, cdpCursor)
+	}
+}
+
+func TestParse_HomeImageFormatDefaultsToJPEGAndHonorsWebPOverride(t *testing.T) {
+	const secUID = "MS4wLjABAAAA_home_img_fmt_test"
+	t.Setenv("DOUYIN_COOKIE", "sessionid=img_fmt_cookie")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"status_code": 0,
+			"has_more": 0,
+			"max_cursor": 0,
+			"aweme_list": [
+				{
+					"aweme_id": "7668637484440410342",
+					"desc": "主页多格式图集",
+					"create_time": 1785493802,
+					"images": [
+						{
+							"url_list": [
+								"https://p9-pc-sign.douyinpic.com/tos-cn-i-0813/pic1~tplv-dy-aweme-images:q75.webp",
+								"https://p3-pc-sign.douyinpic.com/tos-cn-i-0813/pic1~tplv-dy-aweme-images:q75.webp",
+								"https://p9-pc-sign.douyinpic.com/tos-cn-i-0813/pic1~tplv-dy-aweme-images:q75.jpeg"
+							]
+						}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	zeroDelay := time.Duration(0)
+	noEnrich := false
+	parser := NewWithOptions(Options{
+		Client:          httpxtest.NewHostRewriteClient(srv),
+		PageDelay:       &zeroDelay,
+		EnrichPlayCount: &noEnrich,
+	})
+
+	// Default -> selects .jpeg
+	resDefault, err := parser.Parse(context.Background(), &registry.ParseRequest{ID: secUID})
+	if err != nil {
+		t.Fatalf("default Parse failed: %v", err)
+	}
+	itemsDefault := resDefault.CustomData.([]*contract.MediaData)
+	if len(itemsDefault) != 1 || len(itemsDefault[0].Images) != 1 || !strings.HasSuffix(itemsDefault[0].Images[0], ".jpeg") {
+		t.Fatalf("expected default douyinhome image to select .jpeg, got %+v", itemsDefault[0].Images)
+	}
+
+	// Explicit image_format=webp -> selects .webp
+	resWebP, err := parser.Parse(context.Background(), &registry.ParseRequest{
+		ID:     secUID,
+		Params: map[string]string{"image_format": "webp"},
+	})
+	if err != nil {
+		t.Fatalf("webp Parse failed: %v", err)
+	}
+	itemsWebP := resWebP.CustomData.([]*contract.MediaData)
+	if len(itemsWebP) != 1 || len(itemsWebP[0].Images) != 1 || !strings.HasSuffix(itemsWebP[0].Images[0], ".webp") {
+		t.Fatalf("expected image_format=webp to select .webp, got %+v", itemsWebP[0].Images)
+	}
+}

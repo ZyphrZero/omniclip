@@ -89,6 +89,77 @@ export function resolveDouyinAuthorTarget(media?: MediaData | null): string {
   return ''
 }
 
+const EMBEDDED_HTTP_URL_RE = /https?:\/\/[^\s"'<>，。！？；：）】》、]+/i
+
+function extractFirstSafeHttpUrl(raw?: string | null): string {
+  if (!raw) return ''
+  if (isSafeHttpUrl(raw)) return raw.trim()
+  const matched = EMBEDDED_HTTP_URL_RE.exec(raw)
+  if (!matched?.[0]) return ''
+  const cleaned = matched[0].replace(/[.,;:!?)\]}>]+$/, '')
+  return isSafeHttpUrl(cleaned) ? cleaned : ''
+}
+
+export function resolveWorkPageUrl(
+  media?: MediaData | null,
+  sourceUrl?: string,
+): string {
+  if (media) {
+    const extra = (media.extra || {}) as MediaExtra & Record<string, unknown>
+
+    if (typeof extra.share_url === 'string' && isSafeHttpUrl(extra.share_url)) {
+      return extra.share_url.trim()
+    }
+    if (
+      typeof extra.canonical_url === 'string' &&
+      isSafeHttpUrl(extra.canonical_url)
+    ) {
+      return extra.canonical_url.trim()
+    }
+
+    const awemeId =
+      typeof extra.aweme_id === 'string' ? extra.aweme_id.trim() : ''
+    if (awemeId && /^\d+$/.test(awemeId)) {
+      const pathKind =
+        media.type === 'image' || media.type === 'live' ? 'note' : 'video'
+      return `https://www.douyin.com/${pathKind}/${awemeId}`
+    }
+
+    const noteId = typeof extra.note_id === 'string' ? extra.note_id.trim() : ''
+    if (noteId && /^[0-9a-fA-F]{24}$/.test(noteId)) {
+      const xsecToken =
+        typeof extra.xsec_token === 'string' ? extra.xsec_token.trim() : ''
+      const xsecSource =
+        typeof extra.xsec_source === 'string' ? extra.xsec_source.trim() : ''
+      if (xsecToken) {
+        const qs = new URLSearchParams({ xsec_token: xsecToken })
+        if (xsecSource) qs.set('xsec_source', xsecSource)
+        return `https://www.xiaohongshu.com/explore/${noteId}?${qs.toString()}`
+      }
+      return `https://www.xiaohongshu.com/explore/${noteId}`
+    }
+
+    if (
+      typeof extra.webpage_url === 'string' &&
+      isSafeHttpUrl(extra.webpage_url)
+    ) {
+      return extra.webpage_url.trim()
+    }
+
+    if (isBilibiliPayload(media)) {
+      const biliUrl = resolveCanonicalBilibiliUrl(media, extra, sourceUrl)
+      if (isSafeHttpUrl(biliUrl)) return biliUrl
+    }
+
+    const songId = typeof extra.song_id === 'string' ? extra.song_id.trim() : ''
+    if (songId && isNeteaseMusicPayload(media)) {
+      return `https://music.163.com/#/song?id=${songId}`
+    }
+  }
+
+  return extractFirstSafeHttpUrl(sourceUrl)
+}
+
 export function resolveMediaPlatform(
   media: MediaData,
   platformHint?: string,

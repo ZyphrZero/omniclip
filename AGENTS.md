@@ -120,14 +120,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dis
 
 ## 6. Commit & Pull Request Guidelines
 
-- Use **English Conventional Commit** messages with an emoji prefix.
-- Preferred format: `<emoji> <type>(<scope>): <imperative summary>`
+- Use **Chinese Conventional Commit** messages with an emoji prefix (简体中文提交说明).
+- Preferred format: `<emoji> <type>(<scope>): <中文简要说明>`
   - Examples:
-    - `🍒 feat(core): add bootstrap runtime`
-    - `♻️ refactor(auth): simplify session flow`
-    - `📦 build(deps): update vite vendor split`
-    - `🔥 chore(tools): remove archived xhsapp prototype`
-- Keep `<type>` lowercase, keep `<scope>` short and lowercase when used, and write `<imperative summary>` in English imperative mood.
+    - `✨ feat(webui): 新增前端 Commit 更新记录列表`
+    - `🐛 fix(douyinhome): 修复主页游标分页遗漏尾部作品问题`
+    - `♻️ refactor(auth): 简化平台扫码登录会话流程`
+    - `📝 docs(repo): 更新中文提交信息规范`
+- Keep `<type>` lowercase (`feat`, `fix`, `refactor`, `style`, `docs`, `perf`, `test`, `build`, `ci`, `chore`, etc.) and keep optional `<scope>` short and lowercase so frontend changelog categorization stays consistent; write the summary and optional multi-line body in concise Simplified Chinese.
 - PRs should:
   - Clearly explain the change and motivation.
   - Note any migration or `.env` / environment variable impact (e.g., new or changed vars in `internal/server/config.go` or `docs/USAGE.md`).

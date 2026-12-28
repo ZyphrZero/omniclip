@@ -54,6 +54,7 @@ import {
   getVisibleAdvancedGroups,
   hasActiveAdvancedOptions,
   isQRAuthPlatform,
+  isTwitterAuthorOrSearchInput,
   PLATFORM_IDS,
   PLATFORM_META,
   platformMatchesScope,
@@ -402,11 +403,19 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         return
       }
 
-      // Smoothly route Douyin user homepage URLs in auto mode to Author Collection (`parse/author`)
+      // Smoothly route Douyin user homepage URLs or X (Twitter) timeline/search URLs in auto mode to Author Collection (`parse/author`)
       if (req.isDouyinHomeRedirect) {
         navigateToDouyinHome(req.rawInput)
         showToast(
           '识别为抖音用户主页链接，已自动切换至「作者主页采集」提取作品',
+          'info',
+        )
+        return
+      }
+      if (req.isTwitterHomeRedirect) {
+        navigateToDouyinHome(req.rawInput)
+        showToast(
+          '识别为 X (Twitter) 主页或搜索链接，已自动切换至「作者主页采集」批量提取',
           'info',
         )
         return
@@ -652,7 +661,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
         </div>
         <div className="flex items-center gap-1.5">
           <Badge variant="neutral" className="text-[0.68rem]">
-            13 平台无状态直解
+            14 平台无状态直解
           </Badge>
           <Badge variant="accent" className="text-[0.68rem]">
             JSON 3.0
@@ -704,7 +713,9 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
               >
                 {detectedHint.text}
               </Badge>
-              {detectedHint.detected === 'douyinhome' && (
+              {(detectedHint.detected === 'douyinhome' ||
+                (detectedHint.detected === 'twitter' &&
+                  isTwitterAuthorOrSearchInput(inputText))) && (
                 <Button
                   type="button"
                   variant="primary"
@@ -727,7 +738,9 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
               <span>{routeMismatch.message}</span>
             </div>
             <div className="flex items-center gap-2">
-              {routeMismatch.detected === 'douyinhome' && (
+              {(routeMismatch.detected === 'douyinhome' ||
+                (routeMismatch.detected === 'twitter' &&
+                  isTwitterAuthorOrSearchInput(inputText))) && (
                 <Button
                   type="button"
                   variant="primary"
@@ -781,7 +794,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
               spellCheck={false}
               className="min-h-[108px] resize-y text-[0.93rem] leading-relaxed"
               placeholder={
-                '在此粘贴分享文案或链接，例如：\n• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链\n• B站视频 / 番剧(ep/ss/md) / 课堂 / UP空间 / 收藏夹 / 合集 / BV·av 号 (支持 b23.tv / bili2233.cn / bili.im)\n• 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID'
+                '在此粘贴分享文案或链接，例如：\n• 抖音 / 小红书 / 快手 / 微博 / 皮皮虾 / 最右 分享文本或短链\n• X (Twitter) 推文链接 (x.com / twitter.com / t.co) 或推文 ID（支持免 Cookie 直解与评论提取）\n• B站视频 / 番剧(ep/ss/md) / 课堂 / UP空间 / 收藏夹 / 合集 / BV·av 号 (支持 b23.tv / bili2233.cn / bili.im)\n• 豆包 AI / 即梦 AI 分享链接 · 网易云音乐链接或歌曲 ID'
               }
               value={inputText}
               onChange={(e) => handleManualInputChange(e.target.value)}
@@ -908,7 +921,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
           </CollapsibleContent>
         </Collapsible>
 
-        {/* 13-Platform Quick-Picker Chips Bar */}
+        {/* 14-Platform Quick-Picker Chips Bar */}
         <div className="mt-4 flex flex-col gap-2.5 border-t border-[var(--border-subtle)] pt-3.5 sm:flex-row sm:items-start">
           <span className="shrink-0 pt-1 text-xs font-semibold text-[var(--text-muted)]">
             快捷选择平台
@@ -928,7 +941,7 @@ export function SingleParsePanel({ renderMediaCard }: SingleParsePanelProps) {
                   : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]',
               )}
             >
-              ✨ 自动识别 (全部 13 平台)
+              ✨ 自动识别 (全部 14 平台)
             </button>
 
             {platformChipList.map((plat) => {

@@ -154,7 +154,7 @@ export function AdvancedOptionsDrawer({
                   视频画质与编码
                 </span>
                 <span className="ml-auto text-[0.7rem] text-[var(--text-muted)]">
-                  B站 · 小红书 · 抖音 · 通用
+                  B站 · 小红书 · 抖音 · X · 通用
                 </span>
               </div>
 
@@ -284,7 +284,7 @@ export function AdvancedOptionsDrawer({
                   图集格式与探测
                 </span>
                 <span className="ml-auto text-[0.7rem] text-[var(--text-muted)]">
-                  抖音 · 小红书
+                  抖音 · 小红书 · X
                 </span>
               </div>
 
@@ -307,8 +307,9 @@ export function AdvancedOptionsDrawer({
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value={AUTO_SENTINEL}>
-                        图格式: 自动 (默认 JPG)
+                        图格式: 自动 (默认 JPG / 原图)
                       </SelectItem>
+                      <SelectItem value="orig">原图 (orig · X 推荐)</SelectItem>
                       <SelectItem value="jpg">JPG</SelectItem>
                       <SelectItem value="png">PNG</SelectItem>
                       <SelectItem value="webp">WebP</SelectItem>
@@ -357,7 +358,7 @@ export function AdvancedOptionsDrawer({
                   评论提取
                 </span>
                 <span className="ml-auto text-[0.7rem] text-[var(--text-muted)]">
-                  抖音 · 小红书
+                  抖音 · 小红书 · X
                 </span>
               </div>
 

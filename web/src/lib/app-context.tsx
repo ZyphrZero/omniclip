@@ -431,7 +431,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // 4. Server health & platform discovery
   const [healthStatus, setHealthStatus] =
     useState<ServerHealthStatus>('connecting')
-  const [platformCount, setPlatformCount] = useState<number>(13)
+  const [platformCount, setPlatformCount] = useState<number>(14)
   const [registeredPlatforms, setRegisteredPlatforms] = useState<
     RegisteredPlatformInfo[]
   >([])

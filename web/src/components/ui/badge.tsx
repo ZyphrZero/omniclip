@@ -19,6 +19,7 @@ const PLATFORM_BADGE_CLASSES: Record<PlatformId, string> = {
   pipixia: 'plat-badge-pipixia',
   pipigx: 'plat-badge-pipigx',
   zuiyou: 'plat-badge-zuiyou',
+  twitter: 'plat-badge-twitter',
 }
 
 const badgeVariants = cva(

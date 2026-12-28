@@ -165,7 +165,7 @@ function UnlockedStudioWorkspace() {
               panelRefs.current.parseAuthor = el
             }}
             role="tabpanel"
-            aria-label="抖音作者主页"
+            aria-label="作者主页与搜索采集"
             data-subview-panel="parse:author"
             hidden={!isParseAuthor}
             className={cn(!isParseAuthor && 'hidden')}

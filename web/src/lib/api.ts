@@ -38,6 +38,7 @@ import type {
   QRCodeStatusData,
   RootServiceInfo,
   SessionCredentials,
+  TwitterTimelineRequestParams,
 } from './types'
 
 const SESSION_STORAGE_KEY = 'sv_studio_session_creds_v1'
@@ -402,7 +403,7 @@ function extractBodyCandidateText(body: unknown): {
   }
   const rec = body as Record<string, unknown>
   const parts: string[] = []
-  for (const key of ['url', 'text', 'id']) {
+  for (const key of ['url', 'text', 'id', 'screen_name', 'query']) {
     if (typeof rec[key] === 'string' && rec[key].trim()) {
       parts.push(rec[key].trim())
     }
@@ -933,6 +934,59 @@ export async function parseDouyinHome(
   const res = await apiRequest<MediaData[]>('/api/v1/parse/douyinhome', {
     method: 'POST',
     body,
+    signal,
+  })
+
+  return {
+    ...res,
+    pagination: (res.raw?.pagination as DouyinHomePagination | undefined) || {},
+  }
+}
+
+// ==================== X (Twitter) Timeline & Advanced Search Cursor Pagination ====================
+
+export async function parseTwitterTimeline(
+  params: TwitterTimelineRequestParams,
+  signal?: AbortSignal,
+): Promise<ApiResult<MediaData[]> & { pagination: DouyinHomePagination }> {
+  const body: Record<string, unknown> = {
+    count: params.count ?? 20,
+  }
+  if (params.mode) {
+    body.mode = params.mode
+  }
+  if (params.url) {
+    body.url = params.url
+  }
+  if (params.id) {
+    body.id = params.id
+  }
+  if (params.screen_name) {
+    body.screen_name = params.screen_name
+  }
+  if (params.user_id) {
+    body.user_id = params.user_id
+  }
+  if (params.query) {
+    body.query = params.query
+  }
+  if (params.filter) {
+    body.filter = params.filter
+  }
+  if (params.cursor) {
+    body.cursor = params.cursor
+  }
+  if (params.time_range) {
+    body.time_range = params.time_range
+  }
+  if (params.image_format) {
+    body.image_format = params.image_format
+  }
+
+  const res = await apiRequest<MediaData[]>('/api/v1/parse/twitter', {
+    method: 'POST',
+    body,
+    credentialPlatform: 'twitter',
     signal,
   })
 

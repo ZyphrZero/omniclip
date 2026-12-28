@@ -69,6 +69,7 @@ import {
   isBilibiliVipQuality,
   isDouyinPayload,
   isNeteaseMusicPayload,
+  isTwitterPayload,
   normalizeBilibiliAudioTracks,
   normalizeBilibiliEpisodes,
   normalizeBilibiliVideoStreams,
@@ -76,7 +77,9 @@ import {
   resolveCanonicalBilibiliUrl,
   resolveDouyinAuthorTarget,
   resolveMediaPlatform,
+  resolveTwitterAuthorTarget,
   resolveWorkPageUrl,
+  extractWorkMediaSlides,
 } from './media-helpers'
 import { VideoPlayerSection } from './video-player-section'
 
@@ -130,6 +133,7 @@ export function MediaResultCard({
     navigateToDouyinHome,
     openApiKeyPrompt,
     openAuthForPlatform,
+    openCredentialsSettings,
     route,
     setAuthRequired,
     stageToBiliDownloader,
@@ -204,10 +208,15 @@ export function MediaResultCard({
     () => isDouyinPayload(media, platform, sourceUrl),
     [media, platform, sourceUrl],
   )
-  const douyinAuthorTarget = useMemo(
-    () => (isDouyin ? resolveDouyinAuthorTarget(media) : ''),
-    [isDouyin, media],
+  const isTwitter = useMemo(
+    () => isTwitterPayload(media, platform, sourceUrl),
+    [media, platform, sourceUrl],
   )
+  const authorCollectionTarget = useMemo(() => {
+    if (isDouyin) return resolveDouyinAuthorTarget(media)
+    if (isTwitter) return resolveTwitterAuthorTarget(media)
+    return ''
+  }, [isDouyin, isTwitter, media])
   const workPageUrl = useMemo(
     () => resolveWorkPageUrl(media, sourceUrl),
     [media, sourceUrl],
@@ -249,6 +258,25 @@ export function MediaResultCard({
     () => (isBili ? normalizeBilibiliEpisodes(extra) : []),
     [extra, isBili],
   )
+
+  // Additional videos or mixed images in multi-media posts (e.g. X tweets with multiple videos or video + images)
+  const galleryImages = useMemo(() => {
+    if (Array.isArray(media.images) && media.images.length > 0) {
+      return media.images
+    }
+    if (Array.isArray(extra.mixed_images) && extra.mixed_images.length > 0) {
+      return extra.mixed_images
+    }
+    return []
+  }, [extra.mixed_images, media.images])
+
+  const secondaryVideos = useMemo(() => {
+    if (isBili || isMusicWork) return []
+    const slides = extractWorkMediaSlides(media).filter((s) => s.kind === 'video')
+    if (slides.length <= 1) return []
+    const primaryClean = (media.url || '').trim()
+    return slides.filter((s, idx) => idx > 0 && s.videoUrl !== primaryClean)
+  }, [isBili, isMusicWork, media])
 
   const showBilibiliEpisodes =
     isBili &&
@@ -319,16 +347,23 @@ export function MediaResultCard({
             openApiKeyPrompt()
             return
           }
-          if (res.code === 401 && isQRAuthPlatform(targetPlatform)) {
-            showToast(res.msg || '需要登录平台账号后解锁', 'error', {
-              actionLabel: '前往扫码登录 →',
-              onAction: () =>
-                openAuthForPlatform(targetPlatform, {
-                  autoStartQR: true,
-                  returnRoute: effectiveReturnRoute,
-                  returnTab,
-                }),
-            })
+          if (res.code === 401) {
+            if (isQRAuthPlatform(targetPlatform)) {
+              showToast(res.msg || '需要登录平台账号后解锁', 'error', {
+                actionLabel: '前往扫码登录 →',
+                onAction: () =>
+                  openAuthForPlatform(targetPlatform, {
+                    autoStartQR: true,
+                    returnRoute: effectiveReturnRoute,
+                    returnTab,
+                  }),
+              })
+            } else {
+              showToast(res.msg || '需要配置平台 Cookie 后解锁', 'error', {
+                actionLabel: '配置平台 Cookie →',
+                onAction: () => openCredentialsSettings(targetPlatform),
+              })
+            }
             return
           }
           showToast(res.msg || '重新解析失败', 'error')
@@ -361,6 +396,7 @@ export function MediaResultCard({
       onReparseWithParams,
       openApiKeyPrompt,
       openAuthForPlatform,
+      openCredentialsSettings,
       platform,
       propMedia,
       returnTab,
@@ -748,7 +784,7 @@ export function MediaResultCard({
             </>
           )}
 
-          {isDouyin && (
+          {(isDouyin || isTwitter) && authorCollectionTarget && (
             <Button
               type="button"
               variant="subtle"
@@ -757,7 +793,7 @@ export function MediaResultCard({
                 if (compact) {
                   closeWorkDetail()
                 }
-                navigateToDouyinHome(douyinAuthorTarget)
+                navigateToDouyinHome(authorCollectionTarget)
               }}
               title="跳转至「媒体解析中心 · 作者主页采集」拉取该创作者作品"
             >
@@ -1006,6 +1042,56 @@ export function MediaResultCard({
           </div>
         )}
 
+      {/* 3B-Extra: Secondary Videos in Multi-Video Posts (e.g. X multi-video tweets) */}
+      {secondaryVideos.length > 0 && (
+        <div className="flex flex-col gap-3">
+          {secondaryVideos.map((vidSlide, vIdx) => {
+            const vidProxy = buildProxyUrl(vidSlide.videoUrl, {
+              platform,
+              mediaType: 'video',
+            })
+            const posterProxy = isSafeHttpUrl(vidSlide.imageUrl)
+              ? buildProxyUrl(vidSlide.imageUrl, {
+                  platform,
+                  mediaType: 'image',
+                })
+              : undefined
+            const dlProxy = buildProxyUrl(vidSlide.videoUrl, {
+              platform,
+              mediaType: 'video',
+              filename: `${(media.title || 'video').slice(0, 40)}_${vIdx + 2}`,
+              download: true,
+            })
+            return (
+              <div
+                key={vidSlide.id}
+                className="flex flex-col gap-2 rounded-[14px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[var(--text-primary)]">
+                    附加视频 #{vIdx + 2}
+                    {vidSlide.qualityLabel ? ` · ${vidSlide.qualityLabel}` : ''}
+                  </span>
+                  <Button asChild variant="primary" size="xs">
+                    <a href={dlProxy} download="">
+                      下载视频 #{vIdx + 2}
+                    </a>
+                  </Button>
+                </div>
+                <video
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={vidProxy}
+                  poster={posterProxy}
+                  className="max-h-[460px] w-full rounded-[10px] bg-black object-contain"
+                />
+              </div>
+            )
+          })}
+        </div>
+      )}
+
       {/* 3C. Live Photo Gallery (non-Bilibili platforms) */}
       {!isBili &&
         Array.isArray(media.live_photo) &&
@@ -1019,10 +1105,10 @@ export function MediaResultCard({
           />
         )}
 
-      {/* 3D. High-Res Image Gallery (non-Bilibili platforms) */}
-      {!isBili && Array.isArray(media.images) && media.images.length > 0 && (
+      {/* 3D. High-Res Image Gallery (non-Bilibili platforms, including mixed video + image posts) */}
+      {!isBili && galleryImages.length > 0 && (
         <ImageGallerySection
-          images={media.images}
+          images={galleryImages}
           platform={platform}
           workTitle={media.title}
           formatScope={imageFormatScope}

@@ -138,6 +138,17 @@ export const PLATFORM_AUTH_CARDS: readonly PlatformAuthCardDefinition[] = [
     supportsTokenSupplement: true,
   },
   {
+    id: 'twitter',
+    label: 'X (Twitter)',
+    shortLabel: 'X',
+    group: 'primary',
+    capabilities: ['敏感推文 / 评论区', '主页 / 亮点 / 搜索'],
+    topBarClass: 'bg-[linear-gradient(90deg,#94a3b8,#e2e8f0,#38bdf8)]',
+    cornerAccentClass: 'border-[#94a3b8]',
+    progressBarClass: 'bg-[linear-gradient(90deg,#94a3b8,#38bdf8)]',
+    cookieScopes: ['twitter'],
+  },
+  {
     id: 'weibo',
     label: '微博',
     shortLabel: '微博',
@@ -349,6 +360,7 @@ export const COOKIE_PLATFORM_KEYS: readonly CookiePlatformKey[] = [
   'rednote',
   'netease',
   'doubao',
+  'twitter',
   'weibo',
   'kuaishou',
   'toutiao',
@@ -361,6 +373,7 @@ export const PRIMARY_COOKIE_TABS: readonly CookiePlatformTabKey[] = [
   'xiaohongshu',
   'netease',
   'doubao',
+  'twitter',
 ] as const
 
 export const SECONDARY_COOKIE_TABS: readonly CookiePlatformTabKey[] = [
@@ -767,6 +780,41 @@ export const PLATFORM_COOKIE_GUIDES: Record<
       },
     ],
   },
+  twitter: {
+    key: 'twitter',
+    tabKey: 'twitter',
+    platformId: 'twitter',
+    label: 'X (Twitter)',
+    shortLabel: 'X',
+    group: 'primary',
+    headerName: 'X-Platform-Cookie',
+    envVar: 'TWITTER_COOKIE',
+    whenNeeded:
+      '公开单条推文默认免填即可解析高清 MP4 与原图；填入 auth_token 与 ct0（或导入 Netscape cookies.txt）后解锁年龄敏感推文、评论区回复提取、用户主页/亮点/喜欢时间线与标签高级搜索',
+    sourceDomain: 'https://x.com',
+    devtoolsPath:
+      '登录 x.com → 按 F12 → Application（应用）→ Cookies → https://x.com → 复制 auth_token 与 ct0 的 Value，或直接用 Get cookies.txt LOCALLY 导出并导入 cookies.txt',
+    defaultInputMode: 'fields',
+    supportsFieldMode: true,
+    rawPlaceholder:
+      '粘贴 auth_token=xxx; ct0=xxx; 整段 Cookie，或直接粘贴 / 导入 Netscape 格式 cookies.txt 内容',
+    fields: [
+      {
+        name: 'auth_token',
+        requirement: 'required',
+        role: 'X 登录会话主凭证',
+        placeholder: '粘贴 x.com 下的 auth_token 值',
+        showInFieldMode: true,
+      },
+      {
+        name: 'ct0',
+        requirement: 'required',
+        role: 'GraphQL CSRF 校验令牌 (x-csrf-token)',
+        placeholder: '粘贴 x.com 下的 ct0 值',
+        showInFieldMode: true,
+      },
+    ],
+  },
 }
 
 // ==================== Platform Normalization & Scope Helpers ====================
@@ -818,6 +866,11 @@ export function normalizeCookiePlatformKey(
     case 'jimengai':
     case 'dreamina':
       return 'jimeng'
+    case 'twitter':
+    case 'x':
+    case 'twitter-home':
+    case 'x-home':
+      return 'twitter'
     default:
       return null
   }
@@ -851,11 +904,83 @@ function stripControlChars(input: string): string {
 }
 
 /**
- * Strips accidental `Cookie:` header prefixes, outer quotes, and HTTP-invalid CR/LF control characters.
+ * Parses Netscape HTTP Cookie File (`cookies.txt`) content into `key=value; ...` string,
+ * optionally scoped to domains matching `domainFilter` (e.g. `['x.com', 'twitter.com']`).
  */
-export function cleanRawCookieHeader(raw: string): string {
+export function parseNetscapeCookieFileText(
+  rawText: string,
+  domainSuffixes?: readonly string[],
+): string {
+  const s = String(rawText || '').replace(/^\ufeff/, '').trim()
+  if (!s) return ''
+  const pairs: CookiePair[] = []
+  const indexByName = new Map<string, number>()
+
+  for (const rawLine of s.split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('#HttpOnly_')) {
+      line = line.slice('#HttpOnly_'.length)
+    } else if (line.startsWith('#')) {
+      continue
+    }
+    const parts = line.split('\t')
+    if (parts.length < 7) continue
+    const domain = parts[0].replace(/^\.+/, '').trim().toLowerCase()
+    const name = stripControlChars(parts[5]).trim()
+    const value = stripControlChars(parts[6]).trim()
+    if (!name || !value || !VALID_COOKIE_KEY_RE.test(name)) continue
+    if (domainSuffixes && domainSuffixes.length > 0) {
+      const matched = domainSuffixes.some(
+        (suf) => domain === suf || domain.endsWith(`.${suf}`),
+      )
+      if (!matched) continue
+    }
+    const existingIdx = indexByName.get(name)
+    if (existingIdx !== undefined) {
+      pairs[existingIdx] = { name, value }
+    } else {
+      indexByName.set(name, pairs.length)
+      pairs.push({ name, value })
+    }
+  }
+  return serializeCookieEntries(pairs)
+}
+
+function looksLikeNetscapeCookieFile(s: string): boolean {
+  if (
+    s.includes('# Netscape HTTP Cookie File') ||
+    s.includes('# HTTP Cookie File')
+  ) {
+    return true
+  }
+  for (const rawLine of s.split(/\r?\n/)) {
+    let line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('#HttpOnly_')) {
+      line = line.slice('#HttpOnly_'.length)
+    } else if (line.startsWith('#')) {
+      continue
+    }
+    if (line.split('\t').length >= 7) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Strips accidental `Cookie:` header prefixes, outer quotes, Netscape `cookies.txt` tab rows, and HTTP-invalid CR/LF control characters.
+ */
+export function cleanRawCookieHeader(
+  raw: string,
+  domainSuffixes?: readonly string[],
+): string {
   let s = String(raw || '').trim()
   if (!s) return ''
+  if (looksLikeNetscapeCookieFile(s)) {
+    return parseNetscapeCookieFileText(s, domainSuffixes)
+  }
   // Strip accidental copied header prefix like `Cookie: SESSDATA=...`
   s = s.replace(/^cookie\s*:\s*/i, '').trim()
   // Strip wrapping matching quotes if copied from curl/JSON
@@ -988,6 +1113,7 @@ export function setCookieFieldValue(
   // 1. Detect accidental full Cookie string paste into a single field
   const looksLikeCookieHeader =
     /^cookie\s*:/i.test(trimmedInput) ||
+    looksLikeNetscapeCookieFile(trimmedInput) ||
     (trimmedInput.includes(';') && trimmedInput.includes('='))
   if (looksLikeCookieHeader) {
     const pastedEntries = parseCookieEntries(trimmedInput)
@@ -1085,11 +1211,30 @@ export function setCookieFieldValue(
  * Normalizes a platform Cookie string for storage/transmission.
  * For NetEase, preserves bare `MUSIC_U` token as canonical `MUSIC_U=<val>` so parsing/inspection stays uniform.
  */
+export const NETSCAPE_DOMAIN_FILTERS: Partial<
+  Record<CookiePlatformKey, readonly string[]>
+> = {
+  twitter: ['x.com', 'twitter.com'],
+  bilibili: ['bilibili.com'],
+  douyin: ['douyin.com', 'iesdouyin.com'],
+  xiaohongshu: ['xiaohongshu.com'],
+  rednote: ['rednote.com'],
+  netease: ['music.163.com', '163.com'],
+  doubao: ['doubao.com'],
+  weibo: ['weibo.com', 'weibo.cn'],
+  kuaishou: ['kuaishou.com'],
+  toutiao: ['toutiao.com'],
+  jimeng: ['jianying.com', 'jimeng.com'],
+}
+
 export function normalizePlatformCookieForStorage(
   platform: CookiePlatformKey,
   rawCookie: string,
 ): string {
-  const cleaned = cleanRawCookieHeader(rawCookie)
+  const cleaned = cleanRawCookieHeader(
+    rawCookie,
+    NETSCAPE_DOMAIN_FILTERS[platform],
+  )
   if (!cleaned) return ''
   const guide = PLATFORM_COOKIE_GUIDES[platform]
   if (
@@ -1124,6 +1269,8 @@ const CROSS_PLATFORM_SIGNATURES: ReadonlyArray<{
   { key: 'web_session', platform: 'xiaohongshu', label: '小红书 / RedNote' },
   { key: 'SUB', platform: 'weibo', label: '微博' },
   { key: 'kuaishou.server.web_st', platform: 'kuaishou', label: '快手' },
+  { key: 'auth_token', platform: 'twitter', label: 'X (Twitter)' },
+  { key: 'ct0', platform: 'twitter', label: 'X (Twitter)' },
 ]
 
 function detectCrossPlatformMistake(
@@ -1156,7 +1303,10 @@ export function validatePlatformCookie(
   platform: CookiePlatformKey,
   rawCookie: string,
 ): CookieValidationResult {
-  const cleaned = cleanRawCookieHeader(rawCookie)
+  const cleaned = cleanRawCookieHeader(
+    rawCookie,
+    NETSCAPE_DOMAIN_FILTERS[platform],
+  )
   if (!cleaned) {
     return {
       status: 'empty',
@@ -1264,6 +1414,15 @@ export function validatePlatformCookie(
     if (!sub) {
       warnings.push('未检测到微博核心身份字段 SUB')
     }
+  } else if (platform === 'twitter') {
+    const hasAuth = entries.some((e) => e.name === 'auth_token')
+    const hasCt0 = entries.some((e) => e.name === 'ct0')
+    if (!hasAuth) {
+      warnings.push('缺少核心字段 auth_token（请在已登录的 x.com 页面复制或导入 cookies.txt）')
+    }
+    if (!hasCt0) {
+      warnings.push('缺少配对 CSRF 字段 ct0（X GraphQL 接口须同时校验 auth_token 与 ct0）')
+    }
   }
 
   // Cross-platform paste mistake hint when required keys are missing (or non-required fallback platforms)
@@ -1332,6 +1491,9 @@ export function inferLegacyPlatformFromCookie(
     (names.has('did') && names.has('kpf'))
   ) {
     return 'kuaishou'
+  }
+  if (names.has('auth_token') && names.has('ct0')) {
+    return 'twitter'
   }
   if (names.has('sessionid') || names.has('sessionid_ss')) {
     return 'douyin'

@@ -14,6 +14,7 @@ export type BrandLogoPlatform =
   | 'kuaishou'
   | 'toutiao'
   | 'jimeng'
+  | 'twitter'
 
 export type PlatformLogoSize = 'xs' | 'sm' | 'md' | 'lg'
 
@@ -82,6 +83,10 @@ const JIMENG_PRIMARY_PATH =
 const JIMENG_SECONDARY_PATH =
   'M19.53 13.695c-2.324 2.863-2.816 5.944-2.378 8.583l.024.16c.117.79-.816 1.277-1.448.788a12.813 12.813 0 00-.093-.072c-2.12-1.614-4.62-2.828-7.948-2.446a27.95 27.95 0 006.086-2.627c2.21-1.275 4.147-2.774 5.756-4.386z'
 
+// X (Twitter) official geometric X mark (24x24)
+const X_TWITTER_PATH =
+  'M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z'
+
 // ==================== Tile Surface & Sizing ====================
 
 const TILE_SIZE_CLASSES: Record<PlatformLogoSize, string> = {
@@ -117,6 +122,8 @@ function toCanonicalBrandKey(
       return 'toutiao'
     case 'jimeng':
       return 'jimeng'
+    case 'twitter':
+      return 'twitter'
     default:
       return 'douyin'
   }
@@ -180,6 +187,12 @@ const GLYPH_SIZE_CLASSES: Record<
     md: 'size-6',
     lg: 'size-7',
   },
+  twitter: {
+    xs: 'size-2.75',
+    sm: 'size-3.75',
+    md: 'size-5',
+    lg: 'size-6',
+  },
 }
 
 const TILE_SURFACE_CLASSES: Record<
@@ -222,6 +235,10 @@ const TILE_SURFACE_CLASSES: Record<
   jimeng: {
     base: 'bg-[linear-gradient(145deg,#181f33_0%,#0c111e_58%,#070a12_100%)] text-white ring-1 ring-inset ring-white/16',
     elevatedShadow: 'shadow-[0_8px_18px_-8px_rgba(39,178,240,0.45)]',
+  },
+  twitter: {
+    base: 'bg-[linear-gradient(145deg,#262a33_0%,#111318_56%,#050608_100%)] text-white ring-1 ring-inset ring-white/20',
+    elevatedShadow: 'shadow-[0_8px_18px_-8px_rgba(15,23,42,0.72)]',
   },
 }
 
@@ -395,6 +412,18 @@ function BrandGlyph({
         </svg>
       )
     }
+
+    case 'twitter':
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          aria-hidden="true"
+          className={cn('shrink-0', svgClassName)}
+        >
+          <path d={X_TWITTER_PATH} fill="currentColor" />
+        </svg>
+      )
   }
 }
 

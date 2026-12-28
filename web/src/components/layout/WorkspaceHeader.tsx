@@ -5,13 +5,17 @@ import {
   Tv2,
 } from 'lucide-react'
 
+import { PlatformLogo } from '@/components/icons/platform-logos'
 import {
   QRPlatformLogo,
   QRPlatformLogoStack,
 } from '@/components/icons/qr-platform-logos'
 import { Badge } from '@/components/ui/badge'
 import { useApp } from '@/lib/app-context'
-import { getConfiguredCredentialPlatforms } from '@/lib/platform-cookies'
+import {
+  getConfiguredCredentialPlatforms,
+  validatePlatformCookie,
+} from '@/lib/platform-cookies'
 import { QR_AUTH_PLATFORMS } from '@/lib/platforms'
 import { cn } from '@/lib/utils'
 
@@ -34,6 +38,7 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
     douyinLoggedIn,
     loggedInCount,
     openAuthForPlatform,
+    openCredentialsSettings,
     biliDownloadConfig,
     biliDownloadEnabled,
     biliConfigLoaded,
@@ -44,6 +49,9 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
   } = useApp()
 
   const configuredCookieCount = getConfiguredCredentialPlatforms(credentials).length
+  const twitterCookieValid =
+    validatePlatformCookie('twitter', credentials.platformCookies.twitter || '')
+      .status === 'ok'
 
   const domain = getDomainDefinition(route.view)
   const activeSub = getSubWorkspaceDefinition(route)
@@ -233,37 +241,65 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
           )}
 
           {route.view === 'parse' && route.sub === 'author' && (
-            <button
-              type="button"
-              onClick={() =>
-                openAuthForPlatform('douyin', {
-                  returnRoute: { view: 'parse', sub: 'author' },
-                })
-              }
-              title="点击前往平台扫码登录管理抖音会话"
-              className={cn(
-                'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.75 py-1 text-xs font-semibold transition-all hover:brightness-108',
-                douyinLoggedIn
-                  ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
-                  : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',
-              )}
-            >
-              <QRPlatformLogo
-                platform="douyin"
-                size="xs"
-                className="size-4 rounded-[4.5px]"
-              />
-              {douyinLoggedIn ? (
-                <>
-                  <span className="max-w-[150px] truncate">
-                    抖音已就绪{douyinNickname ? ` · ${douyinNickname}` : ''}
-                  </span>
-                  <CheckCircle2 className="size-3.5 shrink-0" />
-                </>
-              ) : (
-                <span>抖音未扫码 · 点击配置</span>
-              )}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  openAuthForPlatform('douyin', {
+                    returnRoute: { view: 'parse', sub: 'author' },
+                  })
+                }
+                title="点击前往平台扫码登录管理抖音会话"
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.75 py-1 text-xs font-semibold transition-all hover:brightness-108',
+                  douyinLoggedIn
+                    ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
+                    : 'border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]',
+                )}
+              >
+                <QRPlatformLogo
+                  platform="douyin"
+                  size="xs"
+                  className="size-4 rounded-[4.5px]"
+                />
+                {douyinLoggedIn ? (
+                  <>
+                    <span className="max-w-[130px] truncate">
+                      抖音已就绪{douyinNickname ? ` · ${douyinNickname}` : ''}
+                    </span>
+                    <CheckCircle2 className="size-3.5 shrink-0" />
+                  </>
+                ) : (
+                  <span>抖音未扫码</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openCredentialsSettings('twitter')}
+                title="点击配置 X (Twitter) 临时 Cookie 或导入 cookies.txt"
+                className={cn(
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.75 py-1 text-xs font-semibold transition-all hover:brightness-108',
+                  twitterCookieValid
+                    ? 'border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]'
+                    : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]',
+                )}
+              >
+                <PlatformLogo
+                  platform="twitter"
+                  size="xs"
+                  className="size-4 rounded-[4.5px]"
+                />
+                {twitterCookieValid ? (
+                  <>
+                    <span>X Cookie 已就绪</span>
+                    <CheckCircle2 className="size-3.5 shrink-0" />
+                  </>
+                ) : (
+                  <span>X Cookie 配置</span>
+                )}
+              </button>
+            </>
           )}
 
           {route.view === 'parse' && route.sub !== 'author' && (

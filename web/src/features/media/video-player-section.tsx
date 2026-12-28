@@ -5,9 +5,13 @@ import {
   Copy,
   Cpu,
   Download,
+  FastForward,
   Film,
   ImageDown,
   Lock,
+  Pause,
+  Play,
+  Rewind,
   Sparkles,
 } from 'lucide-react'
 
@@ -41,6 +45,13 @@ import {
   type NormalizedVideoStream,
   type UnifiedBilibiliQualityTier,
 } from './media-helpers'
+import { useXVideoGestures } from './x-video-gestures'
+import {
+  applyVolumeToMediaElement,
+  InlineVolumeControl,
+  syncVolumeStoreFromElement,
+  useMediaVolume,
+} from './media-volume-control'
 
 function formatCompactBiliAudioTitle(track: NormalizedAudioTrack): string {
   switch (track.id) {
@@ -110,6 +121,12 @@ export function VideoPlayerSection({
   const stageRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const dashAudioRef = useRef<HTMLAudioElement | null>(null)
+  const { volume, muted } = useMediaVolume()
+
+  const { holdSide, activeHoldRate, flashAction, gestureProps } =
+    useXVideoGestures({
+      videoRef,
+    })
 
   const pendingVideoResumeRef = useRef<{
     time: number
@@ -179,6 +196,15 @@ export function VideoPlayerSection({
     audioErrorToastedRef.current = false
   }, [dashAudioProxySrc])
 
+  const applyPlayerVolume = useCallback((vol: number, isMuted: boolean) => {
+    applyVolumeToMediaElement(videoRef.current, vol, isMuted)
+    applyVolumeToMediaElement(dashAudioRef.current, vol, isMuted)
+  }, [])
+
+  useEffect(() => {
+    applyPlayerVolume(volume, muted)
+  }, [applyPlayerVolume, muted, volume])
+
   // Hardened dual-element DASH <video> + <audio> synchronization
   const syncAudioClock = useCallback((force = false) => {
     const videoEl = videoRef.current
@@ -227,8 +253,10 @@ export function VideoPlayerSection({
 
   const handleVideoLoadedMetadata = () => {
     const videoEl = videoRef.current
+    if (!videoEl) return
+    applyPlayerVolume(volume, muted)
     const resume = pendingVideoResumeRef.current
-    if (!videoEl || !resume) return
+    if (!resume) return
     pendingVideoResumeRef.current = null
     if (
       resume.time > 0 &&
@@ -252,6 +280,7 @@ export function VideoPlayerSection({
     const videoEl = videoRef.current
     const audioEl = dashAudioRef.current
     if (!audioEl) return
+    applyPlayerVolume(volume, muted)
     audioFailedRef.current = false
     audioErrorToastedRef.current = false
     const resume = pendingAudioResumeRef.current
@@ -502,7 +531,7 @@ export function VideoPlayerSection({
         <div className="flex min-w-0 flex-col gap-2.5">
           <div
             className={cn(
-              'flex items-center justify-center overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-black shadow-[var(--shadow-pop)]',
+              'relative flex items-center justify-center overflow-hidden rounded-[16px] border border-[var(--border-subtle)] bg-black shadow-[var(--shadow-pop)]',
               isPortraitVideo
                 ? 'max-h-[480px] min-h-[320px]'
                 : 'aspect-video max-h-[480px] w-full',
@@ -576,9 +605,12 @@ export function VideoPlayerSection({
                 onVolumeChange={() => {
                   const videoEl = videoRef.current
                   const audioEl = dashAudioRef.current
-                  if (videoEl && audioEl) {
-                    audioEl.volume = videoEl.volume
-                    audioEl.muted = videoEl.muted
+                  if (videoEl) {
+                    syncVolumeStoreFromElement(videoEl)
+                    if (audioEl) {
+                      audioEl.volume = videoEl.volume
+                      audioEl.muted = videoEl.muted
+                    }
                   }
                 }}
                 onTimeUpdate={() => {
@@ -607,6 +639,51 @@ export function VideoPlayerSection({
               <div className="flex h-56 items-center justify-center text-sm text-[var(--text-muted)]">
                 暂无可播放视频流
               </div>
+            )}
+
+            {/* X-Style Video Gesture Zone (leaves top 44px, bottom 72px, and right 56px clear so native <video controls> & vertical volume slider popups work unhindered) */}
+            {videoProxySrc && (
+              <>
+                <div
+                  {...gestureProps}
+                  data-x-video-gesture-zone="true"
+                  className="absolute top-11 right-14 bottom-18 left-0 z-10 select-none [-webkit-touch-callout:none] touch-manipulation"
+                />
+
+                {holdSide && activeHoldRate !== null && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="pointer-events-none absolute top-3 left-1/2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/16 bg-black/72 px-3 py-1 text-xs font-semibold text-white shadow-lg backdrop-blur-md"
+                  >
+                    {holdSide === 'left' ? (
+                      <>
+                        <Rewind className="size-3.5 text-sky-300" />
+                        <span>{activeHoldRate}x 减速播放</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{activeHoldRate}x 倍速播放</span>
+                        <FastForward className="size-3.5 text-amber-300" />
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {flashAction && (
+                  <span
+                    key={flashAction.seq}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute z-20 grid size-13 place-items-center rounded-full border border-white/22 bg-black/62 text-white backdrop-blur-md"
+                  >
+                    {flashAction.kind === 'pause' ? (
+                      <Pause className="size-5.5 fill-current" />
+                    ) : (
+                      <Play className="ml-0.5 size-5.5 fill-current" />
+                    )}
+                  </span>
+                )}
+              </>
             )}
 
             {/* Companion Hidden Bilibili DASH Audio Element */}
@@ -663,7 +740,7 @@ export function VideoPlayerSection({
 
           {/* Integrated Active Stream Info & Primary Action Bar directly below video */}
           <div className="flex flex-col gap-2.5 rounded-[14px] bg-[var(--bg-subtle)] px-3.5 py-2.75">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
                 <Film className="size-3.5 shrink-0 text-[var(--accent-text)]" />
                 <span className="shrink-0 font-bold text-[var(--text-primary)]">
@@ -692,14 +769,19 @@ export function VideoPlayerSection({
                 )}
               </div>
 
-              {isBili && (
-                <Badge
-                  variant="neutral"
-                  className="shrink-0 px-2 py-0 text-[0.66rem] leading-4.5"
-                >
-                  {dashAudioProxySrc ? 'DASH 音画同步' : 'MP4 单流'}
-                </Badge>
-              )}
+              <div className="flex shrink-0 items-center gap-2">
+                {videoProxySrc && (
+                  <InlineVolumeControl onApplyToElements={applyPlayerVolume} />
+                )}
+                {isBili && (
+                  <Badge
+                    variant="neutral"
+                    className="shrink-0 px-2 py-0 text-[0.66rem] leading-4.5"
+                  >
+                    {dashAudioProxySrc ? 'DASH 音画同步' : 'MP4 单流'}
+                  </Badge>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">

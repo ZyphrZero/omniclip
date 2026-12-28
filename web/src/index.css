@@ -328,7 +328,7 @@
 }
 
 /* ==========================================================================
-   13 Platform Accent Badges & Brand Avatars (Dark & Light Parity)
+   14 Platform Accent Badges & Brand Avatars (Dark & Light Parity)
    ========================================================================== */
 /* 1. Douyin (抖音) */
 .plat-badge-douyin {
@@ -553,6 +553,22 @@
 }
 .plat-avatar-zuiyou {
   background: linear-gradient(135deg, #0ea5e9, #38bdf8);
+}
+
+/* 14. X / Twitter */
+.plat-badge-twitter {
+  background: linear-gradient(135deg, rgba(226, 232, 240, 0.15), rgba(56, 189, 248, 0.13));
+  color: #f1f5f9;
+  border-color: rgba(226, 232, 240, 0.34);
+}
+[data-theme="light"] .plat-badge-twitter,
+.light .plat-badge-twitter {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.24);
+}
+.plat-avatar-twitter {
+  background: linear-gradient(135deg, #0f172a, #1e293b 60%, #334155);
 }
 
 /* ==========================================================================

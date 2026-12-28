@@ -1,9 +1,10 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
   Eye,
   EyeOff,
+  FileUp,
   Info,
   QrCode,
   ShieldCheck,
@@ -28,7 +29,9 @@ import { useApp } from '@/lib/app-context'
 import {
   cleanPlatformCookieMap,
   getCookieFieldValue,
+  NETSCAPE_DOMAIN_FILTERS,
   parseCookieEntries,
+  parseNetscapeCookieFileText,
   PLATFORM_COOKIE_GUIDES,
   setCookieFieldValue,
   validatePlatformCookie,
@@ -100,6 +103,7 @@ function PlatformCookieDialogForm({
   >({})
   const [revealed, setRevealed] = useState(false)
   const [tokenRevealed, setTokenRevealed] = useState(false)
+  const cookieFileInputRef = useRef<HTMLInputElement | null>(null)
 
   const guide = PLATFORM_COOKIE_GUIDES[activeScope]
   const rawCookie = draftCookies[activeScope] || ''
@@ -162,6 +166,38 @@ function PlatformCookieDialogForm({
       }
       return next
     })
+  }
+
+  const handleImportCookieFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('cookies.txt 文件过大（上限 2 MB）', 'error')
+      return
+    }
+    try {
+      const text = await file.text()
+      const parsed = parseNetscapeCookieFileText(
+        text,
+        NETSCAPE_DOMAIN_FILTERS[activeScope],
+      )
+      if (!parsed) {
+        showToast(
+          `未在 ${file.name} 中识别到属于 ${guide.label} 的有效 Netscape Cookie 记录`,
+          'error',
+        )
+        return
+      }
+      setScopeCookie(activeScope, parsed)
+      const count = parseCookieEntries(parsed).length
+      showToast(
+        `已从 ${file.name} 导入 ${count} 项 ${guide.shortLabel} Cookie（仅存当前会话内存）`,
+        'success',
+      )
+    } catch {
+      showToast('读取 cookies.txt 文件失败', 'error')
+    }
   }
 
   const handleGuidedFieldChange = (
@@ -512,24 +548,45 @@ function PlatformCookieDialogForm({
               </Label>
             )}
 
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => setRevealed((prev) => !prev)}
-            >
-              {revealed ? (
-                <>
-                  <EyeOff className="size-3.5" />
-                  <span>隐藏密文</span>
-                </>
-              ) : (
-                <>
-                  <Eye className="size-3.5" />
-                  <span>{inputMode === 'raw' ? '展开明文' : '显示明文'}</span>
-                </>
-              )}
-            </Button>
+            <div className="flex items-center gap-1.5">
+              <input
+                ref={cookieFileInputRef}
+                id={`cookieFileUpload-${activeScope}`}
+                type="file"
+                accept=".txt,text/plain"
+                onChange={(e) => void handleImportCookieFile(e)}
+                className="sr-only"
+              />
+              <Button
+                type="button"
+                variant="subtle"
+                size="xs"
+                title="从本地浏览器插件导出的 Netscape 格式 cookies.txt 导入（纯前端解析，不上传落盘）"
+                onClick={() => cookieFileInputRef.current?.click()}
+              >
+                <FileUp className="size-3.5" />
+                <span>导入 cookies.txt</span>
+              </Button>
+
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setRevealed((prev) => !prev)}
+              >
+                {revealed ? (
+                  <>
+                    <EyeOff className="size-3.5" />
+                    <span>隐藏密文</span>
+                  </>
+                ) : (
+                  <>
+                    <Eye className="size-3.5" />
+                    <span>{inputMode === 'raw' ? '展开明文' : '显示明文'}</span>
+                  </>
+                )}
+              </Button>
+            </div>
           </div>
 
           {inputMode === 'fields' && guide.supportsFieldMode ? (

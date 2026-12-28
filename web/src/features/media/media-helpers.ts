@@ -89,6 +89,48 @@ export function resolveDouyinAuthorTarget(media?: MediaData | null): string {
   return ''
 }
 
+export function isTwitterPayload(
+  media?: MediaData | null,
+  platformHint?: string,
+  sourceUrl?: string,
+): boolean {
+  if (platformHint === 'twitter') return true
+  const ex = media?.extra as Record<string, unknown> | undefined
+  if (
+    ex &&
+    (typeof ex.tweet_id === 'string' ||
+      (typeof ex.screen_name === 'string' &&
+        typeof ex.author_rest_id === 'string'))
+  ) {
+    return true
+  }
+  const probe = [sourceUrl, media?.url, media?.cover, media?.images?.[0]]
+    .filter(Boolean)
+    .join(' ')
+  if (/(?:^|[./])twimg\.com\//i.test(probe)) {
+    return true
+  }
+  return detectPlatformHint(probe) === 'twitter'
+}
+
+export function resolveTwitterAuthorTarget(media?: MediaData | null): string {
+  if (!media) return ''
+  const ex = (media.extra || {}) as Record<string, unknown>
+  if (typeof ex.user_home_url === 'string' && isSafeHttpUrl(ex.user_home_url)) {
+    return ex.user_home_url.trim()
+  }
+  const screenNameCandidates = [ex.screen_name, media.author?.id]
+  for (const raw of screenNameCandidates) {
+    if (typeof raw === 'string') {
+      const cleaned = raw.trim().replace(/^@/, '')
+      if (/^[A-Za-z0-9_]{1,15}$/.test(cleaned)) {
+        return `https://x.com/${cleaned}`
+      }
+    }
+  }
+  return ''
+}
+
 const EMBEDDED_HTTP_URL_RE = /https?:\/\/[^\s"'<>，。！？；：）】》、]+/i
 
 function extractFirstSafeHttpUrl(raw?: string | null): string {
@@ -155,6 +197,18 @@ export function resolveWorkPageUrl(
     if (songId && isNeteaseMusicPayload(media)) {
       return `https://music.163.com/#/song?id=${songId}`
     }
+
+    const tweetId =
+      typeof extra.tweet_id === 'string' ? extra.tweet_id.trim() : ''
+    if (tweetId && /^\d+$/.test(tweetId)) {
+      const snRaw =
+        typeof extra.screen_name === 'string' && extra.screen_name.trim()
+          ? extra.screen_name.trim()
+          : media.author?.id || ''
+      const sn = snRaw.replace(/^@/, '')
+      const ownerSeg = /^[A-Za-z0-9_]{1,15}$/.test(sn) ? sn : 'i'
+      return `https://x.com/${ownerSeg}/status/${tweetId}`
+    }
   }
 
   return extractFirstSafeHttpUrl(sourceUrl)
@@ -168,6 +222,7 @@ export function resolveMediaPlatform(
   if (isBilibiliPayload(media, platformHint)) return 'bilibili'
   if (isNeteaseMusicPayload(media, platformHint)) return 'netease'
   if (platformHint && platformHint !== 'auto') return platformHint
+  if (isTwitterPayload(media, platformHint, sourceUrl)) return 'twitter'
   if (isDouyinPayload(media, platformHint, sourceUrl)) return 'douyin'
   const detected =
     detectPlatformHint(sourceUrl || '') ||
@@ -959,4 +1014,265 @@ export function parseBilingualLyrics(
   }
 
   return merged.toSorted((a, b) => a.time - b.time)
+}
+
+// ==================== Unified Multi-Resource Slide Extractor (Immersive Stream & Cards) ====================
+
+export interface WorkMediaSlideItem {
+  id: string
+  kind: 'video' | 'image' | 'live'
+  /** Raw upstream video URL (present for `video` and `live`). */
+  videoUrl: string
+  /** Raw upstream primary image or video poster/cover URL. */
+  imageUrl: string
+  /** Ordered raw HTTP(S) image fallback candidates (e.g. Twitter ?name=orig -> 4096x4096 -> large). */
+  imageFallbacks: string[]
+  width?: number
+  height?: number
+  durationSec?: number
+  qualityLabel?: string
+  isGif?: boolean
+}
+
+export function expandMediaImageFallbacks(rawUrl?: string | null): string[] {
+  if (!isSafeHttpUrl(rawUrl)) return []
+  const trimmed = rawUrl.trim()
+  if (!/pbs\.twimg\.com\/media\//i.test(trimmed)) {
+    return [trimmed]
+  }
+  const out = [trimmed]
+  if (/[?&]name=orig\b/i.test(trimmed)) {
+    out.push(trimmed.replace(/([?&]name=)orig\b/i, '$14096x4096'))
+    out.push(trimmed.replace(/([?&]name=)orig\b/i, '$1large'))
+  }
+  return out
+}
+
+function dedupeSafeHttpUrls(urls: ReadonlyArray<string | undefined | null>): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of urls) {
+    if (!isSafeHttpUrl(raw)) continue
+    const clean = raw.trim()
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      out.push(clean)
+    }
+  }
+  return out
+}
+
+/**
+ * Unpacks ALL non-comment media resources contained inside a single `MediaData` work
+ * in original sequence order — including multi-video tweets, mixed video + photo tweets,
+ * multi-image galleries, and Live Photo pairs.
+ */
+export function extractWorkMediaSlides(
+  work?: MediaData | null,
+): WorkMediaSlideItem[] {
+  if (!work) return []
+  const extra = work.extra && typeof work.extra === 'object' ? work.extra : {}
+  const coverUrl = isSafeHttpUrl(work.cover) ? work.cover.trim() : ''
+  const contentType = String(extra.content_type || '').toLowerCase()
+  const workIsGif = contentType === 'animated_gif' || Boolean(extra.is_gif)
+
+  // 1. Prefer structured `extra.media_items` when non-comment work resources are present
+  // (preserves exact interleaving of mixed video + image posts on X / Douyin).
+  if (Array.isArray(extra.media_items) && extra.media_items.length > 0) {
+    const primaryItems = extra.media_items.filter((it) => {
+      if (!it || typeof it !== 'object') return false
+      if (it.comment_meta) return false
+      const kind = String(it.kind || it.type || '').toLowerCase()
+      return !kind.startsWith('comment_')
+    })
+
+    if (primaryItems.length > 0) {
+      const extracted: WorkMediaSlideItem[] = []
+      primaryItems.forEach((item, idx) => {
+        const rawKind = String(item.kind || item.type || '').toLowerCase()
+        const vidCands = Array.isArray(item.video_candidates)
+          ? item.video_candidates
+          : []
+        const imgCands = Array.isArray(item.image_candidates)
+          ? item.image_candidates
+          : []
+
+        if (rawKind === 'video' || (rawKind !== 'live' && vidCands.length > 0 && imgCands.length === 0)) {
+          const videoUrl =
+            (isSafeHttpUrl(item.original_url) ? item.original_url.trim() : '') ||
+            (isSafeHttpUrl(vidCands[0]?.url) ? vidCands[0].url.trim() : '') ||
+            (idx === 0 && isSafeHttpUrl(work.url) ? work.url.trim() : '')
+          if (!videoUrl) return
+
+          const posterRaw =
+            (isSafeHttpUrl(item.preview_url) ? item.preview_url.trim() : '') ||
+            (idx === 0 ? coverUrl : '')
+          const durMs = vidCands[0]?.duration_ms
+          const durationSec =
+            typeof durMs === 'number' && durMs > 0
+              ? Math.round(durMs / 1000)
+              : idx === 0
+                ? (work.duration ?? undefined)
+                : undefined
+
+          extracted.push({
+            id: item.id || `vid_${idx + 1}`,
+            kind: 'video',
+            videoUrl,
+            imageUrl: posterRaw,
+            imageFallbacks: dedupeSafeHttpUrls([
+              ...expandMediaImageFallbacks(posterRaw),
+              idx === 0 ? coverUrl : '',
+            ]),
+            width: item.width || vidCands[0]?.width,
+            height: item.height || vidCands[0]?.height,
+            durationSec,
+            qualityLabel:
+              vidCands[0]?.quality || (idx === 0 ? work.quality : undefined),
+            isGif: workIsGif && primaryItems.length === 1,
+          })
+          return
+        }
+
+        if (rawKind === 'live') {
+          const lpFallback = work.live_photo?.[idx]
+          const imageUrl =
+            (isSafeHttpUrl(imgCands[0]?.url) ? imgCands[0].url.trim() : '') ||
+            (isSafeHttpUrl(item.preview_url) ? item.preview_url.trim() : '') ||
+            (isSafeHttpUrl(lpFallback?.image) ? lpFallback.image.trim() : '')
+          const videoUrl =
+            (isSafeHttpUrl(vidCands[0]?.url) ? vidCands[0].url.trim() : '') ||
+            (isSafeHttpUrl(item.original_url) ? item.original_url.trim() : '') ||
+            (isSafeHttpUrl(lpFallback?.video) ? lpFallback.video.trim() : '')
+          if (!imageUrl && !videoUrl) return
+
+          extracted.push({
+            id: item.id || `live_${idx + 1}`,
+            kind: 'live',
+            videoUrl,
+            imageUrl,
+            imageFallbacks: dedupeSafeHttpUrls([
+              ...expandMediaImageFallbacks(imageUrl),
+              ...imgCands.map((c) => c.url),
+              item.preview_url,
+              idx === 0 ? coverUrl : '',
+            ]),
+            width: item.width,
+            height: item.height,
+          })
+          return
+        }
+
+        const cands = dedupeSafeHttpUrls([
+          ...expandMediaImageFallbacks(item.original_url),
+          ...imgCands.flatMap((c) => expandMediaImageFallbacks(c.url)),
+          ...expandMediaImageFallbacks(item.preview_url),
+          idx === 0 ? coverUrl : '',
+        ])
+        if (cands.length === 0) return
+
+        extracted.push({
+          id: item.id || `img_${idx + 1}`,
+          kind: 'image',
+          videoUrl: '',
+          imageUrl: cands[0],
+          imageFallbacks: cands,
+          width: item.width || imgCands[0]?.width,
+          height: item.height || imgCands[0]?.height,
+        })
+      })
+
+      if (extracted.length > 0) {
+        return extracted
+      }
+    }
+  }
+
+  // 2. Live Photo array fallback
+  const validLives = Array.isArray(work.live_photo)
+    ? work.live_photo.filter(
+        (lp) => lp && (isSafeHttpUrl(lp.image) || isSafeHttpUrl(lp.video)),
+      )
+    : []
+  if (work.type === 'live' && validLives.length > 0) {
+    return validLives.map((lp, idx) => {
+      const img = isSafeHttpUrl(lp.image)
+        ? lp.image.trim()
+        : isSafeHttpUrl(work.images?.[idx])
+          ? work.images[idx].trim()
+          : ''
+      const vid = isSafeHttpUrl(lp.video) ? lp.video.trim() : ''
+      return {
+        id: `live_${idx + 1}`,
+        kind: 'live' as const,
+        videoUrl: vid,
+        imageUrl: img,
+        imageFallbacks: dedupeSafeHttpUrls([
+          ...expandMediaImageFallbacks(img),
+          work.images?.[idx],
+          idx === 0 ? coverUrl : '',
+        ]),
+      }
+    })
+  }
+
+  // 3. Standard Video + Images / Mixed Images fallback
+  const slides: WorkMediaSlideItem[] = []
+  const isPureAudio = isNeteaseMusicPayload(work)
+
+  if (!isPureAudio && isSafeHttpUrl(work.url)) {
+    slides.push({
+      id: 'vid_primary',
+      kind: 'video',
+      videoUrl: work.url.trim(),
+      imageUrl: coverUrl,
+      imageFallbacks: expandMediaImageFallbacks(coverUrl),
+      durationSec: work.duration ?? undefined,
+      qualityLabel: work.quality || undefined,
+      isGif: workIsGif,
+    })
+  }
+
+  const rawImages =
+    Array.isArray(work.images) && work.images.length > 0
+      ? work.images
+      : Array.isArray(extra.mixed_images)
+        ? extra.mixed_images
+        : []
+
+  rawImages.forEach((rawImg, idx) => {
+    if (!isSafeHttpUrl(rawImg)) return
+    const fallbacks = dedupeSafeHttpUrls([
+      ...expandMediaImageFallbacks(rawImg),
+      idx === 0 && slides.length === 0 ? coverUrl : '',
+    ])
+    if (fallbacks.length === 0) return
+    slides.push({
+      id: `img_${idx + 1}`,
+      kind: 'image',
+      videoUrl: '',
+      imageUrl: fallbacks[0],
+      imageFallbacks: fallbacks,
+    })
+  })
+
+  if (slides.length === 0 && coverUrl) {
+    const fallbacks = expandMediaImageFallbacks(coverUrl)
+    slides.push({
+      id: 'cover_fallback',
+      kind: 'image',
+      videoUrl: '',
+      imageUrl: fallbacks[0] || coverUrl,
+      imageFallbacks: fallbacks.length > 0 ? fallbacks : [coverUrl],
+    })
+  }
+
+  return slides
+}
+
+export function isCoarseOrMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false
+  }
+  return window.matchMedia('(max-width: 767px), (pointer: coarse)').matches
 }

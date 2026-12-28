@@ -1,4 +1,4 @@
-// Platform metadata for all 13 OmniClip platforms, Two-Tier Studio route serializer/migrator,
+// Platform metadata for all 14 OmniClip platforms, Two-Tier Studio route serializer/migrator,
 // Bilibili filename template tokens & AST preview renderer (matching Go `assets/template.go`),
 // share text / URL auto-detection, route-mismatch detection, platform-scoped advanced option filters,
 // Bilibili download preferences, and formatting helpers.
@@ -735,6 +735,7 @@ export const PLATFORM_IDS: readonly PlatformId[] = [
   'pipixia',
   'pipigx',
   'zuiyou',
+  'twitter',
 ] as const
 
 export const SINGLE_ROUTE_PLATFORMS: readonly Exclude<
@@ -753,6 +754,7 @@ export const SINGLE_ROUTE_PLATFORMS: readonly Exclude<
   'pipixia',
   'pipigx',
   'zuiyou',
+  'twitter',
 ] as const
 
 export const QR_AUTH_PLATFORMS: readonly QRAuthPlatform[] = [
@@ -915,6 +917,17 @@ export const PLATFORM_META: Record<PlatformId, PlatformMetaItem> = {
     supportsQRAuth: false,
     domainsHint: 'izuiyou.com, xiaochuankeji.cn',
   },
+  twitter: {
+    id: 'twitter',
+    label: 'X (Twitter)',
+    badge: 'X',
+    monogram: 'X',
+    proxyType: 'twitter',
+    badgeClass: 'plat-badge-twitter',
+    avatarClass: 'plat-avatar-twitter',
+    supportsQRAuth: false,
+    domainsHint: 'x.com, twitter.com, t.co',
+  },
 }
 
 // ==================== Share Text / URL Auto-Detection ====================
@@ -969,6 +982,11 @@ const HOST_HINTS: readonly HostHintRule[] = [
   { pattern: /(?:pipix\.com|pipixia\.com)/i, platform: 'pipixia' },
   { pattern: /(?:ippzone\.com|pipigx\.com)/i, platform: 'pipigx' },
   { pattern: /(?:izuiyou\.com|xiaochuankeji\.cn)/i, platform: 'zuiyou' },
+  {
+    pattern:
+      /(?:(?:^|[^A-Za-z0-9-])(?:www\.|mobile\.|m\.|api\.)?(?:x\.com|twitter\.com)(?:\/|$|[?#\s])|(?:^|[^A-Za-z0-9-])t\.co\/[A-Za-z0-9]+|(?:^|[^A-Za-z0-9-])(?:fxtwitter|vxtwitter|fixupx|fixvx)\.com\/[A-Za-z0-9_]{1,20}\/status(?:es)?\/\d+)/i,
+    platform: 'twitter',
+  },
 ]
 
 export function detectPlatformHint(text?: string | null): PlatformId | null {
@@ -1064,15 +1082,126 @@ export function detectBilibiliSubtypeLabel(rawInput?: string | null): string {
   return ''
 }
 
+const TWITTER_RESERVED_ROUTES = new Set([
+  'home',
+  'explore',
+  'notifications',
+  'messages',
+  'settings',
+  'i',
+  'search',
+  'hashtag',
+  'compose',
+  'login',
+  'logout',
+  'signup',
+  'tos',
+  'privacy',
+  'intent',
+  'share',
+  'account',
+  'jobs',
+  'grok',
+  'communities',
+  'lists',
+  'bookmarks',
+  'about',
+])
+
+const TWITTER_STATUS_URL_RE =
+  /(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com)\/(?:i\/(?:web\/)?status(?:es)?|[A-Za-z0-9_]{1,20}\/status(?:es)?)\/\d{4,25}/i
+const TWITTER_SHORT_URL_RE = /(?:^|[^A-Za-z0-9-])t\.co\/[A-Za-z0-9]+/i
+const TWITTER_PROFILE_PHOTO_URL_RE =
+  /(?:x\.com|twitter\.com)\/[A-Za-z0-9_]{1,15}\/(?:photo|header_photo)(?:\/|$|[?#\s])/i
+const TWITTER_SEARCH_URL_RE =
+  /(?:x\.com|twitter\.com)\/search(?:\?[^\s]*)?(?:$|\s)/i
+const TWITTER_HASHTAG_URL_RE =
+  /(?:x\.com|twitter\.com)\/hashtag\/([^/?#\s]+)/i
+const TWITTER_SELF_LIKES_URL_RE =
+  /(?:x\.com|twitter\.com)\/(?:i\/(?:history\/)?likes|likes|favorites)(?:\/)?(?:$|[?#\s])/i
+const TWITTER_USER_TIMELINE_URL_RE =
+  /(?:x\.com|twitter\.com)\/([A-Za-z0-9_]{1,15})(?:\/(media|with_replies|highlights|likes|favorites))?(?:\/)?(?:$|[?#\s])/i
+
+export function isTwitterAuthorOrSearchInput(
+  rawInput?: string | null,
+): boolean {
+  const s = String(rawInput || '').trim()
+  if (!s) return false
+  if (
+    TWITTER_STATUS_URL_RE.test(s) ||
+    TWITTER_SHORT_URL_RE.test(s) ||
+    TWITTER_PROFILE_PHOTO_URL_RE.test(s)
+  ) {
+    return false
+  }
+  if (
+    TWITTER_HASHTAG_URL_RE.test(s) ||
+    TWITTER_SEARCH_URL_RE.test(s) ||
+    TWITTER_SELF_LIKES_URL_RE.test(s)
+  ) {
+    return true
+  }
+  const userMatch = TWITTER_USER_TIMELINE_URL_RE.exec(s)
+  if (userMatch && userMatch[1]) {
+    if (!TWITTER_RESERVED_ROUTES.has(userMatch[1].toLowerCase())) {
+      return true
+    }
+  }
+  if (/^@[A-Za-z0-9_]{1,15}$/.test(s)) {
+    return !TWITTER_RESERVED_ROUTES.has(s.slice(1).toLowerCase())
+  }
+  if (/^#[^\s#]+$/.test(s)) {
+    return true
+  }
+  return false
+}
+
+export function detectTwitterSubtypeLabel(rawInput?: string | null): string {
+  const s = String(rawInput || '').trim()
+  if (!s) return ''
+  if (TWITTER_STATUS_URL_RE.test(s) || /^\d{10,25}$/.test(s)) return '推文'
+  if (TWITTER_SHORT_URL_RE.test(s)) return '短链分享'
+  if (TWITTER_PROFILE_PHOTO_URL_RE.test(s)) return '账号头像 / 横幅'
+  if (TWITTER_HASHTAG_URL_RE.test(s) || /^#[^\s#]+$/.test(s)) return '标签搜索'
+  if (TWITTER_SEARCH_URL_RE.test(s)) return '高级搜索'
+  if (TWITTER_SELF_LIKES_URL_RE.test(s)) return '我的喜欢'
+  const userMatch = TWITTER_USER_TIMELINE_URL_RE.exec(s)
+  if (
+    userMatch &&
+    userMatch[1] &&
+    !TWITTER_RESERVED_ROUTES.has(userMatch[1].toLowerCase())
+  ) {
+    const sub = (userMatch[2] || '').toLowerCase()
+    if (sub === 'highlights') return '用户亮点'
+    if (sub === 'likes' || sub === 'favorites') return '用户喜欢'
+    if (sub === 'with_replies') return '主页含转推'
+    return '用户主页媒体'
+  }
+  if (
+    /^@[A-Za-z0-9_]{1,15}$/.test(s) &&
+    !TWITTER_RESERVED_ROUTES.has(s.slice(1).toLowerCase())
+  ) {
+    return '用户主页媒体'
+  }
+  return ''
+}
+
 // ==================== Route-Mismatch & Platform-Scoped Option Filters ====================
 
 export const ADVANCED_OPTION_SCOPES = {
-  videoQuality: ['bilibili', 'xiaohongshu', 'douyin', 'weibo', 'toutiao'],
+  videoQuality: [
+    'bilibili',
+    'xiaohongshu',
+    'douyin',
+    'weibo',
+    'toutiao',
+    'twitter',
+  ],
   codec: ['bilibili', 'xiaohongshu'],
   bilibiliStream: ['bilibili'],
-  imageFormat: ['douyin', 'xiaohongshu'],
+  imageFormat: ['douyin', 'xiaohongshu', 'twitter'],
   xiaohongshuImage: ['xiaohongshu'],
-  comments: ['douyin', 'xiaohongshu'],
+  comments: ['douyin', 'xiaohongshu', 'twitter'],
   neteaseAudio: ['netease'],
   doubaoMode: ['doubao'],
   offlineJson: ['douyin', 'xiaohongshu'],
@@ -1183,6 +1312,21 @@ export function formatDetectedPlatformHint(rawText: string): {
   }
   if (detected === 'bilibili') {
     const subtype = detectBilibiliSubtypeLabel(rawText)
+    return {
+      detected,
+      text: subtype
+        ? `已识别：${getPlatformLabel(detected)} · ${subtype}`
+        : `已识别：${getPlatformLabel(detected)}`,
+    }
+  }
+  if (detected === 'twitter') {
+    const subtype = detectTwitterSubtypeLabel(rawText)
+    if (isTwitterAuthorOrSearchInput(rawText)) {
+      return {
+        detected,
+        text: `已识别：${getPlatformLabel(detected)} · ${subtype || '主页/搜索'} → 建议切换至「作者主页采集」批量提取`,
+      }
+    }
     return {
       detected,
       text: subtype
@@ -1330,6 +1474,7 @@ export interface BuiltSingleParseRequest {
   detected: PlatformId | null
   rawInput: string
   isDouyinHomeRedirect: boolean
+  isTwitterHomeRedirect: boolean
   isBareBiliAuto: boolean
   body: Record<string, string>
 }
@@ -1415,6 +1560,10 @@ export function buildSingleParseRequest(
   const effectiveInput = String(body.url || rawInput || '').trim()
   const hinted = detectPlatformHint(effectiveInput)
   const isDouyinHomeRedirect = sel === 'auto' && hinted === 'douyinhome'
+  const isTwitterHomeRedirect =
+    sel === 'auto' &&
+    hinted === 'twitter' &&
+    isTwitterAuthorOrSearchInput(effectiveInput)
   const isBareBiliAuto =
     sel === 'auto' && hinted === 'bilibili' && isBareBilibiliId(effectiveInput)
 
@@ -1436,6 +1585,7 @@ export function buildSingleParseRequest(
     detected,
     rawInput,
     isDouyinHomeRedirect,
+    isTwitterHomeRedirect,
     isBareBiliAuto,
     body,
   }

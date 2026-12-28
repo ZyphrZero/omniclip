@@ -57,7 +57,7 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
     view: 'parse',
     title: '媒体解析中心',
     shortTitle: '解析中心',
-    description: '13 站无水印提取 · 在线预览 · 主页采集',
+    description: '14 站无水印提取 · 在线预览 · 主页采集',
     icon: Compass,
     items: [
       {
@@ -81,7 +81,7 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         sub: 'author',
         title: '作者主页采集',
         shortTitle: '主页采集',
-        subtitle: '抖音作者作品游标分页拉取',
+        subtitle: '抖音 / X 主页与标签游标采集',
         icon: UserRoundSearch,
       },
     ],

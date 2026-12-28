@@ -16,6 +16,7 @@ export type PlatformId =
   | 'pipixia'
   | 'pipigx'
   | 'zuiyou'
+  | 'twitter'
 
 export type SingleRoutePlatform = 'auto' | Exclude<PlatformId, 'douyinhome'>
 
@@ -147,15 +148,32 @@ export interface CommentMediaCandidate {
   width?: number
   height?: number
   format?: string
+  quality?: string
+  codec?: string
+  bit_rate?: number
+  duration_ms?: number
+  original?: boolean
+}
+
+export interface CommentMediaMeta {
+  comment_id?: string
+  user_id?: string
+  user_name?: string
+  content?: string
 }
 
 export interface CommentMediaItem {
   id: string
+  index?: number
+  kind?: string
   type?: string
+  width?: number
+  height?: number
   original_url?: string
   preview_url?: string
   image_candidates?: CommentMediaCandidate[]
   video_candidates?: CommentMediaCandidate[]
+  comment_meta?: CommentMediaMeta
 }
 
 export interface CommentItem {
@@ -341,10 +359,11 @@ export interface MediaExtra {
   statistics?: MediaStatistics
   copywriting?: MediaCopywriting
 
-  // Comments & comment media (Douyin / Xiaohongshu)
+  // Comments & comment media (Douyin / Xiaohongshu / X)
   comments?: CommentItem[]
   comment_status?: CommentStatus
   media_items?: CommentMediaItem[]
+  mixed_images?: string[]
 
   // NetEase Cloud Music extensions
   song_id?: string
@@ -477,7 +496,7 @@ export type VideoCodecOption = '' | 'h264' | 'h265' | 'av1'
 
 export type BilibiliStreamFormatOption = 'auto' | 'dash' | 'mp4'
 
-export type XiaohongshuImageFormatOption = '' | 'png' | 'webp' | 'jpg'
+export type XiaohongshuImageFormatOption = '' | 'orig' | 'png' | 'webp' | 'jpg'
 
 export type NeteaseLevelOption =
   | ''
@@ -573,11 +592,29 @@ export interface BatchParseData {
   items: BatchParseItemResult[]
 }
 
+export interface TwitterUserProfile {
+  screen_name: string
+  rest_id: string
+  name: string
+  statuses_count: number
+  media_count: number
+  avatar_url: string
+  banner_url?: string
+  description: string
+}
+
 export interface DouyinHomePagination {
   sec_uid?: string
   max_cursor?: number | string
   has_more?: boolean
   count?: number
+  total?: number
+  cursor?: string
+  mode?: string
+  screen_name?: string
+  user_id?: string
+  query?: string
+  profile?: TwitterUserProfile
 }
 
 export interface DouyinHomeRequestParams {
@@ -585,6 +622,28 @@ export interface DouyinHomeRequestParams {
   id?: string
   sec_uid?: string
   max_cursor?: string | number
+  count?: number
+  image_format?: string
+}
+
+export type TwitterTimelineMode =
+  | 'media'
+  | 'retweet'
+  | 'highlights'
+  | 'likes'
+  | 'search'
+  | 'media_latest'
+
+export interface TwitterTimelineRequestParams {
+  url?: string
+  id?: string
+  screen_name?: string
+  user_id?: string
+  query?: string
+  filter?: string
+  mode?: TwitterTimelineMode | string
+  cursor?: string
+  time_range?: string
   count?: number
   image_format?: string
 }
@@ -836,6 +895,7 @@ export type CookiePlatformKey =
   | 'rednote'
   | 'netease'
   | 'doubao'
+  | 'twitter'
   | 'weibo'
   | 'kuaishou'
   | 'toutiao'

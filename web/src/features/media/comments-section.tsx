@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  KeyRound,
   MessageSquareText,
-  QrCode,
   ThumbsUp,
   Video,
 } from 'lucide-react'
@@ -277,7 +277,7 @@ export function CommentsSection({
   returnTab,
   onReparseAfterAuth,
 }: CommentsSectionProps) {
-  const { navigate, openAuthForPlatform, route } = useApp()
+  const { openAuthForPlatform, openCredentialsSettings, route } = useApp()
   const [onlyWithMedia, setOnlyWithMedia] = useState(false)
 
   const status = extra.comment_status
@@ -338,7 +338,7 @@ export function CommentsSection({
         onLoginSuccess: onReparseAfterAuth,
       })
     } else {
-      navigate('settings', 'sessions')
+      openCredentialsSettings(platform)
     }
   }
 
@@ -390,9 +390,11 @@ export function CommentsSection({
                 className="size-4 rounded-[4.5px]"
               />
             ) : (
-              <QrCode className="size-3.5" />
+              <KeyRound className="size-3.5" />
             )}
-            <span>前往扫码登录</span>
+            <span>
+              {isQRAuthPlatform(platform) ? '前往扫码登录' : '配置平台 Cookie'}
+            </span>
           </Button>
         </Alert>
       )}

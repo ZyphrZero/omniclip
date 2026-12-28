@@ -10,10 +10,12 @@ import {
   Copy,
   Download,
   Eye,
+  KeyRound,
   Layers,
   Link2,
   ListChecks,
   Loader2,
+  Smartphone,
   Square,
   Trash2,
   Tv2,
@@ -33,7 +35,14 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
-import { resolveWorkPageUrl } from '@/features/media/media-helpers'
+import {
+  ImmersiveFeedModal,
+  type ImmersiveFeedEntry,
+} from '@/features/media/immersive-feed-modal'
+import {
+  isCoarseOrMobileViewport,
+  resolveWorkPageUrl,
+} from '@/features/media/media-helpers'
 import type { RenderMediaCardFn } from '@/features/single'
 import {
   BATCH_CHUNK_SIZE,
@@ -258,9 +267,11 @@ const STEP_ITEMS = [
 export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
   const {
     route,
+    navigateToDouyinHome,
     stageToBiliDownloader,
     openWorkDetail,
     openAuthForPlatform,
+    openCredentialsSettings,
     openApiKeyPrompt,
     setAuthRequired,
     showToast,
@@ -284,6 +295,13 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
   const [expandedErrorJsonKey, setExpandedErrorJsonKey] = useState<
     string | null
   >(null)
+  const [immersiveState, setImmersiveState] = useState<{
+    open: boolean
+    workIndex: number
+  }>({
+    open: false,
+    workIndex: 0,
+  })
 
   const abortControllerRef = useRef<AbortController | null>(null)
   const inlineCardStageRef = useRef<HTMLDivElement | null>(null)
@@ -757,6 +775,27 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
     return Math.round((progress.completed / progress.total) * 100)
   }, [progress])
 
+  const immersiveBatchEntries = useMemo<ImmersiveFeedEntry[]>(() => {
+    const out: ImmersiveFeedEntry[] = []
+    results.forEach((item, pos) => {
+      if (item.code !== 200 || !isLoadedMediaData(item.data)) return
+      if (isBilibiliBatchResultItem(item)) return
+      const rowKey = `${pos}_${item.index}_${item.input_url}`
+      out.push({
+        uid: rowKey,
+        media: item.data,
+        platform: String(item.platform || 'auto'),
+        sourceUrl: item.input_url || undefined,
+        rawResponse: {
+          code: item.code,
+          msg: item.msg,
+          data: item.data,
+        },
+      })
+    })
+    return out
+  }, [results])
+
   const allExtractedChecked =
     extractedItems.length > 0 &&
     selectedExtractedUrls.length === extractedItems.length
@@ -796,7 +835,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
           rows={6}
           spellCheck={false}
           className="min-h-[144px] resize-y text-[0.93rem] leading-relaxed"
-          placeholder="每行一条，或直接粘贴整段混排文本（可同时包含抖音、小红书、B站、快手、微博、网易云音乐等不同平台链接）..."
+          placeholder="每行一条，或直接粘贴整段混排文本（可同时包含抖音、小红书、B站、X (Twitter)、快手、微博、网易云音乐等不同平台链接）..."
           value={batchText}
           onChange={(e) => handleTextChange(e.target.value)}
           onKeyDown={(e) => {
@@ -1117,6 +1156,19 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
               </>
             )}
 
+            {immersiveBatchEntries.length > 0 && (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                title="全屏沉浸浏览：同一卡片内左右滑动切换资源，上下滑动切换不同结果；视频双击暂停、长按左右侧减速/倍速"
+                onClick={() => setImmersiveState({ open: true, workIndex: 0 })}
+              >
+                <Smartphone className="size-3.5" />
+                <span>沉浸浏览 ({immersiveBatchEntries.length})</span>
+              </Button>
+            )}
+
             <Button
               type="button"
               variant="secondary"
@@ -1389,7 +1441,19 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                           type="button"
                           variant="primary"
                           size="xs"
-                          onClick={() =>
+                          onClick={() => {
+                            if (!isBili && isCoarseOrMobileViewport()) {
+                              const feedIdx = immersiveBatchEntries.findIndex(
+                                (e) => e.uid === rowKey,
+                              )
+                              if (feedIdx >= 0) {
+                                setImmersiveState({
+                                  open: true,
+                                  workIndex: feedIdx,
+                                })
+                                return
+                              }
+                            }
                             openWorkDetail(media, {
                               platform: platStr,
                               sourceUrl: item.input_url || '',
@@ -1400,7 +1464,7 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                               },
                               returnRoute: BATCH_PARSE_ROUTE,
                             })
-                          }
+                          }}
                         >
                           <Eye className="size-3" />
                           <span>{isBili ? '在线预览' : '详情预览'}</span>
@@ -1449,26 +1513,37 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
                           </Button>
                         )}
 
-                        {item.code === 401 && isQRAuthPlatform(platStr) && (
-                          <Button
-                            type="button"
-                            variant="primary"
-                            size="xs"
-                            onClick={() =>
-                              openAuthForPlatform(platStr, {
-                                autoStartQR: true,
-                                returnRoute: BATCH_PARSE_ROUTE,
-                              })
-                            }
-                          >
-                            <QRPlatformLogo
-                              platform={platStr}
+                        {item.code === 401 &&
+                          (isQRAuthPlatform(platStr) ? (
+                            <Button
+                              type="button"
+                              variant="primary"
                               size="xs"
-                              className="size-3.75 rounded-[4px]"
-                            />
-                            <span>扫码登录</span>
-                          </Button>
-                        )}
+                              onClick={() =>
+                                openAuthForPlatform(platStr, {
+                                  autoStartQR: true,
+                                  returnRoute: BATCH_PARSE_ROUTE,
+                                })
+                              }
+                            >
+                              <QRPlatformLogo
+                                platform={platStr}
+                                size="xs"
+                                className="size-3.75 rounded-[4px]"
+                              />
+                              <span>扫码登录</span>
+                            </Button>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="xs"
+                              onClick={() => openCredentialsSettings(platStr)}
+                            >
+                              <KeyRound className="size-3.25" />
+                              <span>配置 Cookie</span>
+                            </Button>
+                          ))}
 
                         <Button
                           type="button"
@@ -1556,6 +1631,27 @@ export function BatchParsePanel({ renderMediaCard }: BatchParsePanelProps) {
           </ol>
         </div>
       )}
+
+      <ImmersiveFeedModal
+        open={immersiveState.open}
+        onOpenChange={(nextOpen) =>
+          setImmersiveState((prev) => ({ ...prev, open: nextOpen }))
+        }
+        entries={immersiveBatchEntries}
+        initialWorkIndex={immersiveState.workIndex}
+        imageFormat={batchImageFormat}
+        onJumpToAuthor={(authorTarget) => {
+          navigateToDouyinHome(authorTarget)
+        }}
+        onInspectDetail={(entry) => {
+          openWorkDetail(entry.media, {
+            platform: entry.platform,
+            sourceUrl: entry.sourceUrl,
+            rawResponse: entry.rawResponse,
+            returnRoute: BATCH_PARSE_ROUTE,
+          })
+        }}
+      />
     </section>
   )
 }

@@ -1,6 +1,6 @@
 // Package shareurl provides the single authoritative platform domain allowlist,
 // URL pre-validation/normalization, credential host boundary checks, and
-// controlled same-platform short-link expansion for all 13 supported platforms.
+// controlled same-platform short-link expansion for all 14 supported platforms.
 package shareurl
 
 import (
@@ -35,6 +35,10 @@ var (
 	// Douyin homepage auto-detection patterns (matching internal/platforms/douyinhome).
 	douyinUserPathRe = regexp.MustCompile(`/user/(self|[A-Za-z0-9_-]{6,256})(?:[/?#]|$)`)
 	douyinSecUIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{6,256}$`)
+
+	// Twitter / X community embed share hosts (normalized strictly to x.com when path is a clean /<user>/status/<id> share link).
+	twitterEmbedHostRe  = regexp.MustCompile(`^(?:www\.)?(?:fxtwitter|vxtwitter|fixupx|fixvx)\.com$`)
+	twitterStatusPathRe = regexp.MustCompile(`^/[A-Za-z0-9_]{1,20}/status(?:es)?/\d+(?:/(?:photo|video)/\d+)?/?$`)
 )
 
 // ParsedURL represents a validated, normalized HTTPS platform share URL.
@@ -252,6 +256,28 @@ func init() {
 			shortPathPrefixes: []string{"/s/"},
 			credentialHosts:   []string{"jimeng.jianying.com", "jimeng.com", "www.jimeng.com"},
 		},
+		{
+			name: "twitter",
+			hosts: []string{
+				"x.com", "www.x.com", "mobile.x.com", "m.x.com",
+				"twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+			},
+			shortHosts: []string{"t.co"},
+			// Strictly limited to primary X / Twitter web and API domains; never sent to t.co or twimg.com CDNs.
+			credentialHosts: []string{
+				"x.com", "www.x.com", "mobile.x.com", "m.x.com",
+				"twitter.com", "www.twitter.com", "mobile.twitter.com", "m.twitter.com",
+				"api.x.com", "api.twitter.com",
+			},
+			normalizeHost: func(host, path, escapedPath string) string {
+				if twitterEmbedHostRe.MatchString(host) &&
+					twitterStatusPathRe.MatchString(path) &&
+					twitterStatusPathRe.MatchString(escapedPath) {
+					return "x.com"
+				}
+				return ""
+			},
+		},
 	}
 
 	platformRules = make([]*platformRule, 0, len(rawRules))
@@ -305,7 +331,7 @@ func init() {
 	}
 }
 
-// Parse validates and normalizes rawURL against all 13 platform rules in priority order.
+// Parse validates and normalizes rawURL against all 14 platform rules in priority order.
 func Parse(rawURL string) (*ParsedURL, error) {
 	u, host, _, err := parseAndValidateBaseURL(rawURL)
 	if err != nil {
@@ -496,7 +522,7 @@ func extractBareURLsInternal(text, targetPlatform string, firstOnly bool) []*Par
 		if !strings.Contains(hostPart, ".") {
 			continue
 		}
-		if _, known := allKnownBareHosts[hostPart]; !known && !kuaishouRotatingHostRe.MatchString(hostPart) {
+		if _, known := allKnownBareHosts[hostPart]; !known && !kuaishouRotatingHostRe.MatchString(hostPart) && !twitterEmbedHostRe.MatchString(hostPart) {
 			continue
 		}
 

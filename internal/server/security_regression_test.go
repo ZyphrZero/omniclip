@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -191,6 +191,8 @@ func TestSecurityE2E_AggregateRoutingAntiInterferenceAndExactHostDispatch(t *tes
 		"https://jimeng-phishing.com/7350000000000000001",
 		"https://weibocdn.com/foo",
 		"https://toutiaocdn.com/bar",
+		"https://pbs.twimg.com/media/abc.jpg",
+		"https://evil-twitter.com/user/status/123",
 	}
 
 	for _, bad := range hostileInputs {
@@ -217,12 +219,12 @@ func TestSecurityE2E_All13SinglePlatformRoutesRejectUnknownDomainWithZeroUpstrea
 	const attackerURL = "https://attacker.com/item/123"
 	escaped := url.QueryEscape(attackerURL)
 
-	// 1. All 13 modern /api/v1/parse/{platform} endpoints
-	all13 := []string{
+	// 1. All 14 modern /api/v1/parse/{platform} endpoints
+	all14 := []string{
 		"douyin", "douyinhome", "kuaishou", "xiaohongshu", "bilibili",
-		"weibo", "toutiao", "pipixia", "pipigx", "zuiyou", "netease", "doubao", "jimeng",
+		"weibo", "toutiao", "pipixia", "pipigx", "zuiyou", "netease", "doubao", "jimeng", "twitter", "x",
 	}
-	for _, plat := range all13 {
+	for _, plat := range all14 {
 		assertFail400(t, "GET /api/v1/parse/"+plat,
 			doJSONRequest(t, h, http.MethodGet, "/api/v1/parse/"+plat+"?url="+escaped, nil))
 		body, _ := json.Marshal(map[string]string{"url": attackerURL})
@@ -626,7 +628,7 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 		t.Fatalf("expected 6 NetEase API calls across 2 requests (player/detail/lyric), got %d", sawNeteaseAPI.Load())
 	}
 
-	// 5. /api/v1/platforms metadata audit: all 13 platforms present, every domain contains '.', zero media CDNs
+	// 5. /api/v1/platforms metadata audit: all 14 platforms present, every domain contains '.', zero media CDNs
 	platEnv := doJSONRequest(t, h, http.MethodGet, "/api/v1/platforms", nil)
 	if platEnv.Code != contract.CodeOK {
 		t.Fatalf("/api/v1/platforms failed: code=%d", platEnv.Code)
@@ -641,8 +643,8 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 	if err := json.Unmarshal(platEnv.Data, &platData); err != nil {
 		t.Fatalf("unmarshal /api/v1/platforms data: %v", err)
 	}
-	if platData.Count != 13 || len(platData.Platforms) != 13 {
-		t.Fatalf("expected 13 platforms, got count=%d len=%d", platData.Count, len(platData.Platforms))
+	if platData.Count != 14 || len(platData.Platforms) != 14 {
+		t.Fatalf("expected 14 platforms, got count=%d len=%d", platData.Count, len(platData.Platforms))
 	}
 	for _, p := range platData.Platforms {
 		if len(p.Domains) == 0 {
@@ -653,7 +655,7 @@ func TestSecurityE2E_BilibiliPipigxNeteaseAndPlatformsMetadata(t *testing.T) {
 				t.Errorf("platform %q exposes bare keyword domain %q", p.Name, dom)
 			}
 			lower := strings.ToLower(dom)
-			if strings.Contains(lower, "weibocdn.com") || strings.Contains(lower, "toutiaocdn.com") {
+			if strings.Contains(lower, "weibocdn.com") || strings.Contains(lower, "toutiaocdn.com") || strings.Contains(lower, "twimg.com") {
 				t.Errorf("platform %q exposes media CDN %q", p.Name, dom)
 			}
 		}
@@ -1655,5 +1657,172 @@ func TestSecurityE2E_ProxyDedicatedMediaRateLimiterPreventsGalleryGridStarvation
 	}
 	if !gotProxy429 {
 		t.Fatal("expected dedicated proxy rate limiter to enforce 429 once media burst cap is exceeded")
+	}
+}
+
+func TestSecurityE2E_TwitterCredentialIsolationShortLinkAndOndemand(t *testing.T) {
+	t.Setenv("TWITTER_COOKIE", "auth_token=tw_secret_auth_99; ct0=tw_secret_ct0_99")
+
+	var (
+		tcoSawCreds      atomic.Bool
+		ondemandSawCreds atomic.Bool
+		xHomeSawCreds    atomic.Bool
+		xGraphQLSawCreds atomic.Bool
+	)
+
+	// Build minimal valid x.com home HTML + ondemand.s fixture for XClientTransaction.
+	keyBytes := make([]byte, 48)
+	for i := range keyBytes {
+		keyBytes[i] = byte((i*5 + 11) & 0xff)
+	}
+	b64Key := "CwAAAAAAAAAAAAAAAAAAAA=="
+	{
+		buf := make([]byte, base64EncodedLen(len(keyBytes)))
+		encodeBase64Std(buf, keyBytes)
+		b64Key = string(buf)
+	}
+	var svgBuilder strings.Builder
+	for idx := 0; idx < 4; idx++ {
+		var rows []string
+		for r := 0; r < 16; r++ {
+			rows = append(rows, "20 30 40 60 70 80 120 64 128 192 220")
+		}
+		svgBuilder.WriteString(`<svg id="loading-x-anim-` + strconv.Itoa(idx) + `"><g><path d="M0 0"/><path d="M 0 0 0 0C` + strings.Join(rows, "C") + `"/></g></svg>`)
+	}
+	mockHomeHTML := `<!doctype html><html><head><meta name="twitter-site-verification" content="` + b64Key + `"/></head><body>` + svgBuilder.String() + `<script>window.__M__={"ondemand.s":"feedbeef"};</script></body></html>`
+
+	h := newFullStackSecurityServer(t, func(w http.ResponseWriter, r *http.Request) {
+		origHost := r.Header.Get(httpxtest.HeaderOriginalHost)
+		ck := r.Header.Get("Cookie")
+
+		switch {
+		case origHost == "t.co" && r.URL.Path == "/TwSecShort":
+			if ck != "" {
+				tcoSawCreds.Store(true)
+			}
+			http.Redirect(w, r, "https://x.com/matchach/status/1855589540905590962", http.StatusFound)
+
+		case origHost == "x.com" && r.URL.Path == "/home":
+			if strings.Contains(ck, "tw_secret_auth_99") {
+				xHomeSawCreds.Store(true)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(mockHomeHTML))
+
+		case origHost == "abs.twimg.com" && r.URL.Path == "/responsive-web/client-web/ondemand.s.feedbeefa.js":
+			if ck != "" {
+				ondemandSawCreds.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/javascript")
+			_, _ = w.Write([]byte(`function f(n){return (n[2], 16) + (n[3], 16) * (n[4], 16);}`))
+
+		case origHost == "x.com" && strings.HasSuffix(r.URL.Path, "/TweetDetail"):
+			if strings.Contains(ck, "tw_secret_auth_99") && r.Header.Get("X-Csrf-Token") == "tw_secret_ct0_99" && r.Header.Get("X-Client-Transaction-Id") != "" {
+				xGraphQLSawCreds.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"threaded_conversation_with_injections_v2": map[string]any{
+						"instructions": []map[string]any{
+							{
+								"type": "TimelineAddEntries",
+								"entries": []map[string]any{
+									{
+										"entryId": "tweet-1855589540905590962",
+										"content": map[string]any{
+											"itemContent": map[string]any{
+												"tweet_results": map[string]any{
+													"result": map[string]any{
+														"rest_id": "1855589540905590962",
+														"core": map[string]any{
+															"user_results": map[string]any{
+																"result": map[string]any{
+																	"legacy": map[string]any{"name": "Matcha", "screen_name": "matchach"},
+																},
+															},
+														},
+														"legacy": map[string]any{
+															"id_str":     "1855589540905590962",
+															"created_at": "Sun May 18 12:00:00 +0000 2025",
+															"full_text":  "安全凭据隔离推文",
+															"extended_entities": map[string]any{
+																"media": []map[string]any{
+																	{
+																		"id_str":          "1",
+																		"type":            "photo",
+																		"media_url_https": "https://pbs.twimg.com/media/SecTest.jpg",
+																	},
+																},
+															},
+														},
+													},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+
+		default:
+			t.Errorf("unexpected upstream call: %s %s%s", r.Method, origHost, r.URL.RequestURI())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Test via `/api/v1/parse/x` alias using a `t.co` short link
+	body, _ := json.Marshal(map[string]string{"url": "https://t.co/TwSecShort"})
+	env := doJSONRequest(t, h, http.MethodPost, "/api/v1/parse/x", body)
+	if env.Code != contract.CodeOK || !strings.Contains(string(env.Data), "https://pbs.twimg.com/media/SecTest.jpg?name=orig") {
+		t.Fatalf("POST /api/v1/parse/x failed: code=%d msg=%q data=%s", env.Code, env.Msg, string(env.Data))
+	}
+	if tcoSawCreds.Load() {
+		t.Error("t.co short-link expansion leaked TWITTER_COOKIE")
+	}
+	if ondemandSawCreds.Load() {
+		t.Error("abs.twimg.com ondemand.s fetch leaked TWITTER_COOKIE")
+	}
+	if !xHomeSawCreds.Load() || !xGraphQLSawCreds.Load() {
+		t.Errorf("expected x.com to receive TWITTER_COOKIE: home=%v graphql=%v", xHomeSawCreds.Load(), xGraphQLSawCreds.Load())
+	}
+}
+
+func base64EncodedLen(n int) int {
+	return (n + 2) / 3 * 4
+}
+
+func encodeBase64Std(dst, src []byte) {
+	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	di, si := 0, 0
+	n := (len(src) / 3) * 3
+	for si < n {
+		val := uint(src[si])<<16 | uint(src[si+1])<<8 | uint(src[si+2])
+		dst[di] = enc[val>>18&0x3F]
+		dst[di+1] = enc[val>>12&0x3F]
+		dst[di+2] = enc[val>>6&0x3F]
+		dst[di+3] = enc[val&0x3F]
+		si += 3
+		di += 4
+	}
+	rem := len(src) - si
+	if rem == 0 {
+		return
+	}
+	val := uint(src[si]) << 16
+	if rem == 2 {
+		val |= uint(src[si+1]) << 8
+	}
+	dst[di] = enc[val>>18&0x3F]
+	dst[di+1] = enc[val>>12&0x3F]
+	if rem == 2 {
+		dst[di+2] = enc[val>>6&0x3F]
+		dst[di+3] = '='
+	} else {
+		dst[di+2] = '='
+		dst[di+3] = '='
 	}
 }

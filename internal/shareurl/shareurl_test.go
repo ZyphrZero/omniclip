@@ -359,6 +359,39 @@ func TestAll13Platforms_RulesAndMatchPlatform(t *testing.T) {
 			wantIsShort:  false,
 			wantURL:      "https://jimeng.jianying.com/ai-tool/work/7401234567890123456",
 		},
+		// twitter (X)
+		{
+			name:         "twitter x.com status",
+			rawURL:       "https://x.com/matchach/status/1855589540905590962?s=20",
+			wantPlatform: "twitter",
+			wantHost:     "x.com",
+			wantIsShort:  false,
+			wantURL:      "https://x.com/matchach/status/1855589540905590962?s=20",
+		},
+		{
+			name:         "twitter.com legacy status",
+			rawURL:       "http://twitter.com/lilmonix3/status/1855589540905590962",
+			wantPlatform: "twitter",
+			wantHost:     "twitter.com",
+			wantIsShort:  false,
+			wantURL:      "https://twitter.com/lilmonix3/status/1855589540905590962",
+		},
+		{
+			name:         "twitter t.co short link",
+			rawURL:       "https://t.co/AbCdEf1234",
+			wantPlatform: "twitter",
+			wantHost:     "t.co",
+			wantIsShort:  true,
+			wantURL:      "https://t.co/AbCdEf1234",
+		},
+		{
+			name:         "twitter fxtwitter status normalized to x.com",
+			rawURL:       "https://fxtwitter.com/matchach/status/1855589540905590962",
+			wantPlatform: "twitter",
+			wantHost:     "x.com",
+			wantIsShort:  false,
+			wantURL:      "https://x.com/matchach/status/1855589540905590962",
+		},
 	}
 
 	for _, tc := range cases {
@@ -429,6 +462,10 @@ func TestRejectBareKeywordsWildcardsAndMediaCDNs(t *testing.T) {
 		"https://txmov2.a.kwimgs.com/upic/video.mp4",
 		"https://file.ippzone.com/zyvd/99/00/11.mp4",
 		"https://tbfile.izuiyou.com/img/2001.jpg",
+		"https://pbs.twimg.com/media/Ga12345.jpg",
+		"https://video.twimg.com/ext_tw_video/123/pu/vid/avc1/1280x720/a.mp4",
+		"https://evil.x.com/user/status/123",
+		"https://fxtwitter.com/admin/secret",
 	}
 
 	for _, raw := range rejected {
@@ -673,6 +710,14 @@ func TestAllowsCredentialsAndPlatformHosts(t *testing.T) {
 		{"doubao", "https://api-normal.doubao.com/alice/resource/get_video_model", true},
 		{"jimeng", "https://jimeng.jianying.com/mweb/v1/get_item_info", true},
 		{"jimeng", "https://v.jimeng.aiseet.atry.com/abc", false},
+		{"twitter", "https://x.com/i/api/graphql/_8aYOgEDz35BrBcBal1-_w/TweetDetail", true},
+		{"twitter", "https://twitter.com/i/api/graphql/gEyDv8Fmv2BVTYIAf32nbA/UserByScreenName", true},
+		{"twitter", "https://api.x.com/1.1/guest/activate.json", true},
+		{"twitter", "http://x.com/matchach/status/123", false},
+		{"twitter", "https://t.co/AbCdEf1234", false},
+		{"twitter", "https://abs.twimg.com/responsive-web/client-web/ondemand.s.123a.js", false},
+		{"twitter", "https://cdn.syndication.twimg.com/tweet-result?id=123", false},
+		{"twitter", "https://pbs.twimg.com/media/abc.jpg", false},
 
 		// Malformed URL or unknown platform always false
 		{"kuaishou", "https://user:pass@www.kuaishou.com/short-video/3x123", false},
@@ -688,7 +733,7 @@ func TestAllowsCredentialsAndPlatformHosts(t *testing.T) {
 	// Verify PlatformHosts returns exact allowlist copies with no bare keywords or media CDNs
 	allPlatforms := []string{
 		"douyin", "douyinhome", "kuaishou", "xiaohongshu", "bilibili",
-		"weibo", "toutiao", "pipixia", "pipigx", "zuiyou", "netease", "doubao", "jimeng",
+		"weibo", "toutiao", "pipixia", "pipigx", "zuiyou", "netease", "doubao", "jimeng", "twitter",
 	}
 	for _, plat := range allPlatforms {
 		if !HasPlatform(plat) || !HasPlatform(" "+strings.ToUpper(plat)+" ") {

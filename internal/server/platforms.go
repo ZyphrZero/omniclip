@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/ZyphrZero/omniclip/internal/httpx"
 	"github.com/ZyphrZero/omniclip/internal/platforms/bilibili"
@@ -15,6 +16,7 @@ import (
 	"github.com/ZyphrZero/omniclip/internal/platforms/pipigx"
 	"github.com/ZyphrZero/omniclip/internal/platforms/pipixia"
 	"github.com/ZyphrZero/omniclip/internal/platforms/toutiao"
+	"github.com/ZyphrZero/omniclip/internal/platforms/twitter"
 	"github.com/ZyphrZero/omniclip/internal/platforms/weibo"
 	"github.com/ZyphrZero/omniclip/internal/platforms/xiaohongshu"
 	"github.com/ZyphrZero/omniclip/internal/platforms/zuiyou"
@@ -36,18 +38,23 @@ type RegistryOptions struct {
 	BilibiliSessionDir      string
 	EnableNeteaseQRAuth     bool
 	NeteaseSessionDir       string
+	TwitterProxy            string
 }
 
-// NewDefaultRegistry constructs a hermetic Registry pre-populated with all 13 platform parsers and common aliases.
+// NewDefaultRegistry constructs a hermetic Registry pre-populated with all 14 platform parsers and common aliases.
 // Note: douyinhome is registered before douyin so its Matcher captures user profile URLs first.
 func NewDefaultRegistry(client *httpx.Client) *registry.Registry {
 	return NewDefaultRegistryWithOptions(client, RegistryOptions{})
 }
 
-// NewDefaultRegistryWithOptions constructs a Registry pre-populated with all 13 platform parsers and custom options.
+// NewDefaultRegistryWithOptions constructs a Registry pre-populated with all 14 platform parsers and custom options.
 func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *registry.Registry {
 	if client == nil {
 		client = httpx.NewDefaultClient()
+	}
+	twitterClient := client
+	if strings.TrimSpace(opts.TwitterProxy) != "" {
+		twitterClient = httpx.NewHostScopedProxyClient(opts.TwitterProxy, httpx.IsTwitterOutboundHost)
 	}
 
 	dyParser := douyin.NewWithOptions(douyin.Options{
@@ -93,6 +100,7 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 		}),
 		doubao.New(client),
 		jimeng.New(client),
+		twitter.New(twitterClient),
 	)
 
 	// Register friendly platform aliases for /api/v1/parse/{platform}
@@ -121,6 +129,9 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 		"doubao-duihua": "doubao",
 		"jimengai":      "jimeng",
 		"dreamina":      "jimeng",
+		"x":             "twitter",
+		"twitter-home":  "twitter",
+		"x-home":        "twitter",
 	}
 	for alias, canonical := range aliases {
 		reg.RegisterAlias(alias, canonical)

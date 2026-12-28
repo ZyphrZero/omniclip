@@ -68,6 +68,7 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		{"netease", []string{"music.163.com", "163cn.tv"}},
 		{"doubao", []string{"doubao.com"}},
 		{"jimeng", []string{"jimeng.jianying.com"}},
+		{"twitter", []string{"x.com", "twitter.com", "t.co"}},
 	}
 	for _, item := range allNames {
 		reg.MustRegister(&mockPlatform{name: item.name, domains: item.domains})
@@ -183,6 +184,7 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 		"netease":     "https://music.163.com/song?id=1901371647",
 		"doubao":      "https://www.doubao.com/thread/xfWrXeAkpf70HCdZq",
 		"jimeng":      "https://jimeng.jianying.com/ai-tool/work/7401234567890123456",
+		"twitter":     "https://x.com/matchach/status/1855589540905590962",
 	}
 	srvNoLimit, _ := New(Dependencies{
 		Config:   Config{RateLimitRPS: 0},
@@ -293,8 +295,8 @@ func TestServerMiddlewaresAuthRateLimitAndRoutes(t *testing.T) {
 func TestNewDefaultRegistryAll13PlatformsAndRoutes(t *testing.T) {
 	reg := NewDefaultRegistry(nil)
 	list := reg.List()
-	if len(list) != 13 {
-		t.Fatalf("expected 13 registered platforms, got %d", len(list))
+	if len(list) != 14 {
+		t.Fatalf("expected 14 registered platforms, got %d", len(list))
 	}
 
 	srv, err := New(Dependencies{
@@ -307,12 +309,12 @@ func TestNewDefaultRegistryAll13PlatformsAndRoutes(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// 1. /api/v1/platforms reports all 13 platforms without legacy_paths/.php metadata
+	// 1. /api/v1/platforms reports all 14 platforms without legacy_paths/.php metadata
 	platReq := httptest.NewRequest(http.MethodGet, "/api/v1/platforms", nil)
 	platRec := httptest.NewRecorder()
 	h.ServeHTTP(platRec, platReq)
-	if platRec.Code != http.StatusOK || !strings.Contains(platRec.Body.String(), `"count":13`) {
-		t.Fatalf("expected count:13 in /api/v1/platforms, got %s", platRec.Body.String())
+	if platRec.Code != http.StatusOK || !strings.Contains(platRec.Body.String(), `"count":14`) {
+		t.Fatalf("expected count:14 in /api/v1/platforms, got %s", platRec.Body.String())
 	}
 	if strings.Contains(platRec.Body.String(), "legacy_paths") || strings.Contains(platRec.Body.String(), ".php") {
 		t.Fatalf("/api/v1/platforms must not expose removed legacy paths: %s", platRec.Body.String())
@@ -337,6 +339,10 @@ func TestNewDefaultRegistryAll13PlatformsAndRoutes(t *testing.T) {
 		{"https://163cn.tv/abc123", "netease"},
 		{"https://www.doubao.com/thread/abc123", "doubao"},
 		{"https://jimeng.jianying.com/s/abc123", "jimeng"},
+		{"https://x.com/matchach/status/1855589540905590962", "twitter"},
+		{"https://twitter.com/lilmonix3/status/1855589540905590962", "twitter"},
+		{"https://t.co/AbCdEf1234", "twitter"},
+		{"https://fxtwitter.com/matchach/status/1855589540905590962", "twitter"},
 	}
 	for _, tc := range detectCases {
 		p, _, ok := reg.Detect(tc.input)
@@ -518,10 +524,13 @@ func TestServerRednoteAliasInitialStatePassthroughAndBodyLimit(t *testing.T) {
 		t.Errorf("params mismatch: codec=%q fmt=%q cnt=%q", capturedCodec, capturedImageFormat, capturedDetectedCnt)
 	}
 
-	// 3. Verify DefaultRegistry keeps platform count == 13 while registering "rednote" alias
+	// 3. Verify DefaultRegistry keeps platform count == 14 while registering "rednote" and "x" aliases
 	defReg := NewDefaultRegistry(nil)
-	if len(defReg.List()) != 13 {
-		t.Fatalf("expected 13 canonical platforms, got %d", len(defReg.List()))
+	if len(defReg.List()) != 14 {
+		t.Fatalf("expected 14 canonical platforms, got %d", len(defReg.List()))
+	}
+	if p, ok := defReg.Get("x"); !ok || p == nil || p.Info().Name != "twitter" {
+		t.Fatalf("expected 'x' alias to resolve to twitter, got ok=%v p=%v", ok, p)
 	}
 	if p, ok := defReg.Get("rednote"); !ok || p == nil || p.Info().Name != "xiaohongshu" {
 		t.Fatalf("expected 'rednote' alias to resolve to xiaohongshu, got ok=%v p=%v", ok, p)

@@ -77,6 +77,10 @@ type Config struct {
 	BilibiliDownloadCDNMirrorFallback *bool
 	// FFmpegPath optionally specifies an explicit ffmpeg executable path; empty auto-detects from PATH (env: FFMPEG_PATH).
 	FFmpegPath string
+	// TwitterProxy controls outbound proxy for X (Twitter) API and media CDN requests:
+	// ""/"direct"/"off" (direct), "system" (default in ConfigFromEnv: honor HTTPS_PROXY/HTTP_PROXY/ALL_PROXY),
+	// or explicit http(s)/socks5 proxy URL (env: TWITTER_PROXY or X_PROXY).
+	TwitterProxy string
 }
 
 // ConfigFromEnv loads server configuration from environment variables with production-safe defaults.
@@ -177,6 +181,13 @@ func ConfigFromEnv() Config {
 		biliDownloadSpeedLimitKB = 0
 	}
 	biliDownloadCDNMirror := envBool("BILIBILI_DOWNLOAD_CDN_MIRROR_FALLBACK", true)
+	twitterProxy := strings.TrimSpace(os.Getenv("TWITTER_PROXY"))
+	if twitterProxy == "" {
+		twitterProxy = strings.TrimSpace(os.Getenv("X_PROXY"))
+	}
+	if twitterProxy == "" {
+		twitterProxy = "system"
+	}
 
 	return Config{
 		Addr:                              addr,
@@ -207,6 +218,7 @@ func ConfigFromEnv() Config {
 		BilibiliDownloadFilenameTemplate:  strings.TrimSpace(os.Getenv("BILIBILI_DOWNLOAD_FILENAME_TEMPLATE")),
 		BilibiliDownloadCDNMirrorFallback: &biliDownloadCDNMirror,
 		FFmpegPath:                        strings.TrimSpace(os.Getenv("FFMPEG_PATH")),
+		TwitterProxy:                      twitterProxy,
 	}
 }
 

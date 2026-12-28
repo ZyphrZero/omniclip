@@ -62,6 +62,7 @@ var presets = map[string]platformPreset{
 	"netease":     {Label: "netease", Referer: "https://music.163.com/"},
 	"doubao":      {Label: "doubao", Referer: "https://www.doubao.com/"},
 	"jimeng":      {Label: "jimeng", Referer: "https://jimeng.jianying.com/"},
+	"twitter":     {Label: "twitter", Referer: "https://x.com/"},
 }
 
 // Config configures the streaming media proxy Handler.
@@ -83,6 +84,8 @@ type Config struct {
 	UserAgent string
 	// Logger optionally overrides the structured logger used for post-header stream errors (default slog.Default()).
 	Logger *slog.Logger
+	// TwitterProxy optionally enables host-scoped outbound proxy routing strictly for X (Twitter) media CDN domains.
+	TwitterProxy string
 }
 
 // Handler is an http.Handler serving streaming media proxy requests.
@@ -128,21 +131,25 @@ func NewHandler(cfg Config) *Handler {
 
 	rt := cfg.Transport
 	if rt == nil {
-		rt = &http.Transport{
-			Proxy:                  nil, // Never allow HTTP_PROXY env vars to bypass SSRF Guard DialContext
-			DialContext:            guard.DialContext,
-			ForceAttemptHTTP2:      true,
-			MaxIdleConns:           200,
-			MaxIdleConnsPerHost:    32,
-			IdleConnTimeout:        90 * time.Second,
-			TLSHandshakeTimeout:    10 * time.Second,
-			ResponseHeaderTimeout:  20 * time.Second,
-			ExpectContinueTimeout:  1 * time.Second,
-			MaxResponseHeaderBytes: 32 << 10,
-			DisableCompression:     true, // Stream raw media bytes and preserve Content-Length/Range
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
+		if strings.TrimSpace(cfg.TwitterProxy) != "" {
+			rt = httpx.NewHostScopedProxyTransport(guard, cfg.TwitterProxy, httpx.IsTwitterOutboundHost, 20*time.Second, true)
+		} else {
+			rt = &http.Transport{
+				Proxy:                  nil, // Never allow HTTP_PROXY env vars to bypass SSRF Guard DialContext
+				DialContext:            guard.DialContext,
+				ForceAttemptHTTP2:      true,
+				MaxIdleConns:           200,
+				MaxIdleConnsPerHost:    32,
+				IdleConnTimeout:        90 * time.Second,
+				TLSHandshakeTimeout:    10 * time.Second,
+				ResponseHeaderTimeout:  20 * time.Second,
+				ExpectContinueTimeout:  1 * time.Second,
+				MaxResponseHeaderBytes: 32 << 10,
+				DisableCompression:     true, // Stream raw media bytes and preserve Content-Length/Range
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+				},
+			}
 		}
 	}
 
@@ -825,6 +832,8 @@ func ResolvePreset(typeParam, hostname string) platformPreset {
 		key = "kuaishou"
 	case "wyy":
 		key = "netease"
+	case "x":
+		key = "twitter"
 	}
 	if key != "" && key != "auto" {
 		if p, ok := presets[key]; ok {
@@ -857,9 +866,17 @@ func ResolvePreset(typeParam, hostname string) platformPreset {
 		return presets["doubao"]
 	case containsAny(h, "jimeng", "dreamina"):
 		return presets["jimeng"]
+	case isTwitterMediaHost(h):
+		return presets["twitter"]
 	default:
 		return presets["douyin"]
 	}
+}
+
+func isTwitterMediaHost(h string) bool {
+	return h == "x.com" || strings.HasSuffix(h, ".x.com") ||
+		h == "twitter.com" || strings.HasSuffix(h, ".twitter.com") ||
+		h == "twimg.com" || strings.HasSuffix(h, ".twimg.com")
 }
 
 func containsAny(s string, subs ...string) bool {
@@ -1451,7 +1468,7 @@ func findProxyQueryParamBounds(rawQuery, keyPrefix string) (paramStart, valStart
 
 func isValidPresetTypeParam(val string) bool {
 	switch strings.ToLower(strings.TrimSpace(val)) {
-	case "auto", "xhs", "rednote", "bili", "ks", "wyy":
+	case "auto", "xhs", "rednote", "bili", "ks", "wyy", "x":
 		return true
 	default:
 		_, ok := presets[strings.ToLower(strings.TrimSpace(val))]

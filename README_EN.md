@@ -37,7 +37,7 @@
 
 ## Overview
 
-OmniClip (聚影, "gathering clips") aggregates parsers for 13 content platforms behind a single service. Paste a share text, short link, web URL or work ID from any supported platform and the service detects the platform automatically, returning watermark-free videos, original-quality image galleries, live photos, AI-generated originals, high-quality music and comment-section media. Every platform responds in the same [Unified JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md).
+OmniClip (聚影, "gathering clips") aggregates parsers for 14 content platforms behind a single service. Paste a share text, short link, web URL or work ID from any supported platform and the service detects the platform automatically, returning watermark-free videos, original-quality image galleries, live photos, AI-generated originals, high-quality music and comment-section media. Every platform responds in the same [Unified JSON Format 3.0](./docs/Unified-Video-Parsing-JSON-Format-3.0.md).
 
 The whole service is written with the Go standard library only and compiles into one self-contained executable, with the web studio embedded inside it.
 
@@ -45,7 +45,7 @@ The whole service is written with the Go standard library only and compiles into
 
 - **Many sites, one entry point**: `/api/v1/parse` extracts the link from a whole share text and detects the platform; `/api/v1/parse/{platform}` targets a platform explicitly, and the batch endpoint parses many mixed links at once.
 - **Original quality first**: original videos and images are preferred, with multi-bitrate fallback streams (`video_backup`), paired still image + video for live photos, and 7 NetEase quality levels with bilingual lyrics.
-- **Comment-section media**: for Douyin and Xiaohongshu, comments, replies and the watermark-free images / live photos posted in comments can be extracted too.
+- **Comment-section media**: for Douyin, Xiaohongshu and X (Twitter), comments, replies and the watermark-free images / videos / live photos posted in comments can be extracted too.
 - **Web QR login**: log in to Douyin and Xiaohongshu via local Chrome / Edge / Chromium CDP, or to Bilibili directly via its native Passport API without any browser. Sessions are persisted securely and reused for profile fetching, comment extraction, and Bilibili high-bitrate unlocking; raw cookies are never returned by the API.
 - **Built-in web studio**: open `/ui` for a two-tier workspace organized into 3 functional domains and 9 sub-workspaces—Media Parse Hub, a parse-first Bilibili Download Workstation (including download defaults & engine diagnostics), and Auth & System Settings—with no separate frontend deployment.
 - **Bilibili server-side high-speed downloader**: multi-threaded Range chunked downloads with resume across restarts, CDN mirror fallback, dual-mode muxing (full-featured `ffmpeg` when available, automatic zero-dependency pure-Go fMP4 lossless fallback otherwise), and companion asset extraction (cover, subtitles, danmaku, chapters, NFO/JSON metadata).
@@ -70,6 +70,7 @@ The whole service is written with the Go standard library only and compiles into
 | Pipixia | `pipixia` (`ppx`) | Video / gallery | None |
 | Pipigx | `pipigx` (`ippzone`) | Video / image posts | None |
 | Zuiyou | `zuiyou` (`izuiyou`) | Video / image posts / voice metadata | None |
+| X (Twitter) | `twitter` (`x`, `twitter-home`, `x-home`) | Multi-bitrate MP4 / GIF / `:orig` galleries, mixed media, NoteTweet long text, comments & comment media, user timelines / highlights / likes, and hashtag / advanced search | None for public single tweets; cookie (`auth_token` + `ct0` or `cookies.txt`) unlocks gated tweets, comments, timelines & search |
 
 > All optional credentials are injected via environment variables, request headers or QR sessions; nothing is hard-coded in the source.
 
@@ -135,9 +136,9 @@ The built-in studio lives at `/ui`. The page itself opens without an API key; if
 
 | Functional Domain | Sub-Workspace (Route) | What it does |
 | --- | --- | --- |
-| **Media Parse Hub**<br>(`?view=parse`) | **Single Parse** (`single`, default `/ui`) | Automatic 13-platform detection; online stream/codec switching, full-screen gallery with bulk save, live photo playback, bilingual lyrics, comment media, and grouped advanced options; hands Bilibili links off to the Bilibili Workstation for episode picking |
+| **Media Parse Hub**<br>(`?view=parse`) | **Single Parse** (`single`, default `/ui`) | Automatic 14-platform detection; online stream/codec switching, full-screen gallery with bulk save, live photo playback, bilingual lyrics, comment media, and grouped advanced options; hands Bilibili links off to the Bilibili Workstation for episode picking |
 | | **Batch Extract & Parse** (`batch`) | Paste mixed text, pre-extract and de-duplicate links, pick items, and parse in concurrent chunks; export JSON, copy direct links, or stage Bilibili items into the Bilibili Workstation (without auto-downloading) |
-| | **Author Profile Collector** (`author`) | Paginated creator works by Douyin ID, profile link, `sec_uid`, or active logged-in session; checkbox, Shift-range, and select-all controls for bulk save or link copy |
+| | **Author Profile Collector** (`author`) | Dual-platform cursor pagination for Douyin creator profiles and X (Twitter) user timelines, highlights, likes, and hashtag/advanced search; includes X profile banner cards, date-range filters, Shift-range selection, and bulk save |
 | **Bilibili Download Workstation**<br>(`?view=bili`) | **Link Parser & Episode Picker** (`parser`) | Non-direct, staged download workflow: parse first to expand multi-part UGC, Bangumi, Cheese courses, favlists, collections, or UP-space works into an episode table (with range selection like `1-12`, section filters, search, and pagination), then configure quality, codec, audio track, container, danmaku/subtitles/cover/metadata sidecars, and filename template before explicitly enqueueing |
 | | **Active Queue** (`active`) | Manage queued, active, muxing, paused, and failed tasks with live stage progress, speed, warnings, search, pause/resume/retry/cancel, and batch queue controls |
 | | **Completed Archive** (`completed`) | Search finished tasks with muxer/codec/size badges, save main output files and cover/subtitle/danmaku/metadata companion assets, or run batch cleanup |
@@ -179,6 +180,8 @@ A single request can override these with the `X-Platform-Cookie`, `X-Rednote-Coo
 | `BILIBILI_COOKIE` | Bilibili | With `SESSDATA`, unlocks 1080P+ (priority: request cookie > QR session > this variable) |
 | `NETEASE_COOKIE` | NetEase Cloud Music | With `MUSIC_U`, unlocks lossless / Hi-Res / master (priority: request cookie > QR session > this variable) |
 | `DOUBAO_COOKIE` / `DOUBAO_TOKEN_SUPPLEMENT` | Doubao | Either one for direct video shares; not needed for chat shares |
+| `TWITTER_COOKIE` (or `X_COOKIE`) | X (Twitter) | With `auth_token` + `ct0` (or Netscape `cookies.txt` content), unlocks age-restricted tweets, comments, user timelines/highlights/likes, and hashtag/advanced search |
+| `TWITTER_PROXY` (or `X_PROXY`) | X (Twitter) | Host-scoped outbound proxy strictly for X domains & `twimg.com`: `system` (default, honors `HTTPS_PROXY`/`HTTP_PROXY`), `direct`, or explicit `http(s)://` / `socks5://` URL |
 | `WEIBO_COOKIE`, `KUAISHOU_COOKIE`, `TOUTIAO_COOKIE`, `JIMENG_COOKIE` | Respective platform | Optional fallback cookies |
 
 ### QR login & browser
@@ -280,7 +283,7 @@ omniclip/
 │   ├── contract/          # Unified JSON Format 3.0 contract
 │   ├── registry/          # Parser registry and aggregated dispatch
 │   ├── shareurl/          # Platform host whitelist, credential domain boundaries, short-link expansion
-│   ├── platforms/         # 13 platform parsers (all with offline unit tests)
+│   ├── platforms/         # 14 platform parsers (all with offline unit tests)
 │   ├── proxy/             # Anti-hotlink streaming proxy
 │   ├── server/            # Middleware and REST routes
 │   ├── webui/             # Embedded web studio (go:embed static/, served at /ui)

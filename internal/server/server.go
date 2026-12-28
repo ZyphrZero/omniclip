@@ -115,6 +115,7 @@ func New(deps Dependencies) (*Server, error) {
 		proxyHandler = proxy.NewHandler(proxy.Config{
 			Guard:         guard,
 			StreamTimeout: cfg.ProxyTimeout,
+			TwitterProxy:  cfg.TwitterProxy,
 			Logger:        logger,
 		})
 	}
@@ -381,13 +382,16 @@ func (s *Server) effectiveParseTimeoutForPlatform(platform string, req *registry
 			return minCommentParseTimeout
 		}
 	}
-	isDouyinHome := isDouyinHomePlatformName(platform)
-	if !isDouyinHome && platform == "" && req != nil {
-		if matched, ok := shareurl.MatchPlatform(strings.TrimSpace(req.URL)); ok && matched == "douyinhome" {
-			isDouyinHome = true
+	isBatchTimeline := isDouyinHomePlatformName(platform) || isTwitterBatchRequest(platform, req)
+	if !isBatchTimeline && platform == "" && req != nil {
+		rawURL := strings.TrimSpace(req.URL)
+		if matched, ok := shareurl.MatchPlatform(rawURL); ok {
+			if matched == "douyinhome" || (matched == "twitter" && !strings.Contains(strings.ToLower(rawURL), "/status")) {
+				isBatchTimeline = true
+			}
 		}
 	}
-	if isDouyinHome && timeout >= minExpandableTimeout && timeout < minDouyinHomeParseTimeout {
+	if isBatchTimeline && timeout >= minExpandableTimeout && timeout < minDouyinHomeParseTimeout {
 		return minDouyinHomeParseTimeout
 	}
 	return timeout
@@ -400,6 +404,23 @@ func isDouyinHomePlatformName(platform string) bool {
 	default:
 		return false
 	}
+}
+
+func isTwitterBatchRequest(platform string, req *registry.ParseRequest) bool {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "twitter", "x", "twitter-home", "x-home":
+	default:
+		return false
+	}
+	if req == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Mode)) {
+	case "media", "retweet", "highlights", "likes", "search", "media_latest":
+		return true
+	}
+	rawURL := strings.ToLower(strings.TrimSpace(req.URL))
+	return rawURL != "" && !strings.Contains(rawURL, "/status") && !strings.Contains(rawURL, "t.co/")
 }
 
 func (s *Server) handleAutoParse(w http.ResponseWriter, r *http.Request) {

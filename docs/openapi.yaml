@@ -198,7 +198,7 @@ paths:
       tags:
         - "服务元信息"
       summary: "获取已注册平台清单与能力元数据"
-      description: "按注册优先级顺序返回全部 13 个规范平台的名称、中文标签、允许域名、是否必须 Cookie 及支持的媒体类型。"
+      description: "按注册优先级顺序返回全部 14 个规范平台的名称、中文标签、允许域名、是否必须 Cookie 及支持的媒体类型。"
       operationId: "listPlatforms"
       responses:
         "200":
@@ -370,7 +370,7 @@ paths:
       description: |
         直接路由至指定的规范平台或已注册别名进行解析；支持传入分享链接或平台专属作品/歌曲/用户 ID（例如 `id`、`aweme_id`、`bvid`、`sec_uid`、`share_id`、`note_id` 等）。
         内置单平台前置域名白名单闸门：传入跨平台或非白名单域名时，零网络请求直接返回 `code: 400`。
-        全部 24 个注册别名见路径参数 `platform` 说明。
+        全部 27 个注册别名见路径参数 `platform` 说明。
       operationId: "platformParseGet"
       parameters:
         - $ref: "#/components/parameters/ParsePlatformPath"
@@ -1277,8 +1277,8 @@ components:
       in: path
       required: true
       description: |
-        目标解析平台规范名称（区分大小写不敏感，全部 13 个规范平台见枚举）。
-        同时支持以下全部 24 个已注册别名（见 `internal/server/platforms.go`）：
+        目标解析平台规范名称（区分大小写不敏感，全部 14 个规范平台见枚举）。
+        同时支持以下全部 27 个已注册别名（见 `internal/server/platforms.go`）：
         - `douyinhome`：`douyin-home`、`dyzy`
         - `douyin`：`dy`、`iesdouyin`
         - `kuaishou`：`ks`、`ksjx`
@@ -1291,6 +1291,7 @@ components:
         - `netease`：`wyy`、`music163`
         - `doubao`：`doubao-video`、`doubao-duihua`
         - `jimeng`：`jimengai`、`dreamina`
+        - `twitter`：`x`、`twitter-home`、`x-home`
       schema:
         type: string
         enum:
@@ -1307,6 +1308,7 @@ components:
           - "netease"
           - "doubao"
           - "jimeng"
+          - "twitter"
       example: "douyin"
 
     AuthPlatformPath:
@@ -1487,12 +1489,19 @@ components:
       name: "mode"
       in: query
       required: false
-      description: "可选，多模式平台子模式提示（例如 `doubao` 支持 `video` 或 `duihua`，`duihua` 会在顶层附加 `images` / `videos` 字段）。"
+      description: "可选，多模式平台子模式提示（例如 `doubao` 支持 `video` 或 `duihua`；`twitter` 支持 `media`、`retweet`、`highlights`、`likes`、`profile`、`search`、`media_latest`）。"
       schema:
         type: string
         enum:
           - "video"
           - "duihua"
+          - "media"
+          - "retweet"
+          - "highlights"
+          - "likes"
+          - "profile"
+          - "search"
+          - "media_latest"
 
     ParseCodecQuery:
       name: "codec"
@@ -1523,6 +1532,7 @@ components:
           - "dash"
           - "mp4"
           - "jpg"
+          - "orig"
           - "original"
           - "png"
           - "webp"
@@ -1547,11 +1557,12 @@ components:
       name: "image_format"
       in: query
       required: false
-      description: "可选，图集图片格式偏好（适用于 `xiaohongshu`、`douyin` 与 `douyinhome`，兼容参数名 `format`）：`jpg`（默认，优先提取高清无水印 JPG/JPEG）、`original`、`png`、`webp`、`avif`。"
+      description: "可选，图集图片格式偏好（适用于 `xiaohongshu`、`douyin`、`douyinhome` 与 `twitter`，兼容参数名 `format`）：`jpg`、`orig` / `original`、`png`、`webp`、`avif`。"
       schema:
         type: string
         enum:
           - "jpg"
+          - "orig"
           - "original"
           - "png"
           - "webp"
@@ -1676,7 +1687,7 @@ components:
       required: false
       description: |
         目标平台防盗链 `Referer` 预设（默认 `auto`，按目标 CDN 域名自动匹配，未命中任何已知 CDN 时回退 `douyin`）。
-        支持值：`auto`、`douyin`、`weibo`、`bilibili`（别名 `bili`）、`xiaohongshu`（别名 `xhs`）、`rednote`、`kuaishou`（别名 `ks`）、`toutiao`、`pipixia`、`zuiyou`、`netease`（别名 `wyy`）、`doubao`、`jimeng`。
+        支持值：`auto`、`douyin`、`weibo`、`bilibili`（别名 `bili`）、`xiaohongshu`（别名 `xhs`）、`rednote`、`kuaishou`（别名 `ks`）、`toutiao`、`pipixia`、`zuiyou`、`netease`（别名 `wyy`）、`doubao`、`jimeng`、`twitter`（别名 `x`）。
       schema:
         type: string
         default: "auto"
@@ -1698,6 +1709,8 @@ components:
           - "wyy"
           - "doubao"
           - "jimeng"
+          - "twitter"
+          - "x"
 
     ProxyMediaTypeQuery:
       name: "mediatype"
@@ -2768,7 +2781,7 @@ components:
         count:
           type: integer
           description: "已注册平台总数"
-          example: 13
+          example: 14
         platforms:
           type: array
           items:
@@ -2897,16 +2910,25 @@ components:
           minimum: 0
           description: "可选分页游标（适用于 `douyinhome`，亦接受 `cursor`）"
         cursor:
-          type: integer
-          format: int64
-          minimum: 0
-          description: "`max_cursor` 的兼容别名"
+          description: "分页游标（`douyinhome` 为整型时间戳游标，`twitter` 为字符串游标）"
+          oneOf:
+            - type: string
+            - type: integer
+              format: int64
+              minimum: 0
         mode:
           type: string
-          description: "可选子模式（如豆包 `video` / `duihua`）"
+          description: "可选子模式（豆包 `video` / `duihua`；X / Twitter `media` / `retweet` / `highlights` / `likes` / `profile` / `search` / `media_latest`）"
           enum:
             - "video"
             - "duihua"
+            - "media"
+            - "retweet"
+            - "highlights"
+            - "likes"
+            - "profile"
+            - "search"
+            - "media_latest"
         codec:
           type: string
           description: "可选，视频编码偏好（小红书支持 `auto`/`h264`/`h265`，哔哩哔哩支持 `auto`/`h264`/`h265`/`av1`，亦接受 `codec_pref`）"
@@ -2931,9 +2953,10 @@ components:
           description: "可选，哔哩哔哩视频流模式别名（`auto`/`dash`/`mp4`/`progressive`）"
         image_format:
           type: string
-          description: "可选，图集图片格式偏好（适用于 `xiaohongshu`、`douyin` 与 `douyinhome`，`jpg`/`original`/`png`/`webp`/`avif`，亦接受 `format`）"
+          description: "可选，图集图片格式偏好（适用于 `xiaohongshu`、`douyin`、`douyinhome` 与 `twitter`，`jpg`/`orig`/`original`/`png`/`webp`/`avif`，亦接受 `format`）"
           enum:
             - "jpg"
+            - "orig"
             - "original"
             - "png"
             - "webp"
@@ -3708,9 +3731,54 @@ components:
       items:
         $ref: "#/components/schemas/MediaData"
 
+    TwitterUserProfile:
+      type: object
+      description: "X (Twitter) 作者主页资料元数据（对应 `twitter.UserProfile`）。"
+      required:
+        - "screen_name"
+        - "rest_id"
+        - "name"
+        - "statuses_count"
+        - "media_count"
+        - "avatar_url"
+        - "description"
+      properties:
+        screen_name:
+          type: string
+          description: "X 用户名（不含前导 `@`）"
+          example: "matchach"
+        rest_id:
+          type: string
+          description: "X 用户数字 `rest_id`"
+          example: "88801"
+        name:
+          type: string
+          description: "显示昵称"
+          example: "抹茶"
+        statuses_count:
+          type: integer
+          format: int64
+          description: "总推文数"
+          example: 320
+        media_count:
+          type: integer
+          format: int64
+          description: "媒体推文数"
+          example: 145
+        avatar_url:
+          type: string
+          description: "400x400 高清头像 URL"
+          example: "https://pbs.twimg.com/profile_images/88801/ava_400x400.jpg"
+        banner_url:
+          type: string
+          description: "主页横幅 Banner URL"
+        description:
+          type: string
+          description: "个人简介"
+
     DouyinHomePagination:
       type: object
-      description: "抖音用户主页批量解析响应顶层附带的分页游标元数据（对应 `douyinhome.Pagination`）。"
+      description: "作者主页与时间线批量解析响应顶层附带的分页游标元数据（兼容 `douyinhome.Pagination` 与 `twitter.Pagination`）。"
       required:
         - "total"
         - "has_more"
@@ -3727,12 +3795,29 @@ components:
         max_cursor:
           type: integer
           format: int64
-          description: "下一页请求时应传入的 `max_cursor` 游标值"
+          description: "下一页请求时应传入的 `max_cursor` 整型游标值（抖音主页使用；X 使用 `cursor` 字符串）"
           example: 1735660800000
         sec_uid:
           type: string
           description: "目标抖音用户的 `sec_uid`"
           example: "MS4wLjABAAAA1234567890"
+        cursor:
+          type: string
+          description: "X (Twitter) 下一页 GraphQL 分页游标字符串"
+        mode:
+          type: string
+          description: "X (Twitter) 时间线或搜索模式（`media`/`retweet`/`highlights`/`likes`/`search`/`media_latest`）"
+        screen_name:
+          type: string
+          description: "X (Twitter) 目标用户名"
+        user_id:
+          type: string
+          description: "X (Twitter) 目标用户 `rest_id`（翻页时回传可免去重复查询用户资料）"
+        query:
+          type: string
+          description: "X (Twitter) 标签或高级搜索完整查询词"
+        profile:
+          $ref: "#/components/schemas/TwitterUserProfile"
 
     DouyinHomeResponse:
       type: object

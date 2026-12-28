@@ -1,4 +1,5 @@
 https://51.wxapp.tc.qq.com
+https://abs.twimg.com
 https://ali-ky.video.yximgs.com
 https://alimov2.a.kwimgs.com
 https://alimov2.a.yximgs.com
@@ -82,6 +83,7 @@ https://p5.a.yximgs.com
 https://p6-flow-imagex-sign.byteimg.com
 https://p9-pc-sign.douyinpic.com
 https://p9-sign.douyinpic.com
+https://pbs.twimg.com
 https://picasso-static.xiaohongshu.com
 https://pull-hls-h11.douyincdn.com
 https://qchannelvideo.photo.qq.com
@@ -126,6 +128,8 @@ https://sns-webpic-bd.xhscdn.com
 https://sns-webpic-hw.xhscdn.com
 https://sns-webpic-qc.xhscdn.com
 https://store.xiaohongshu.com
+https://ton.twimg.com
+https://twimg.com
 https://tx-safety-video.acfun.cn
 https://tx-video.acfun.cn
 https://tx.stream.kg.qq.com

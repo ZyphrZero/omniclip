@@ -167,12 +167,24 @@ func TestProxyStreamingRangeHeadDownloadAndAutoReferer(t *testing.T) {
 		t.Fatalf("expected valid JSON error on SSRF redirect block, got %v", err)
 	}
 
-	// 4. Verify auto-preset detection for doubao & jimeng CDNs
+	// 4. Verify auto-preset detection for doubao, jimeng & twitter (X) CDNs (without colliding with pipix.com)
 	if got := ResolvePreset("auto", "aka.doubaocdn.com"); got.Referer != "https://www.doubao.com/" {
 		t.Errorf("expected doubao referer for aka.doubaocdn.com, got %q", got.Referer)
 	}
 	if got := ResolvePreset("auto", "p26-dreamina-sign.byteimg.com"); got.Referer != "https://jimeng.jianying.com/" {
 		t.Errorf("expected jimeng referer for dreamina CDN, got %q", got.Referer)
+	}
+	if got := ResolvePreset("auto", "pbs.twimg.com"); got.Referer != "https://x.com/" {
+		t.Errorf("expected twitter referer for pbs.twimg.com, got %q", got.Referer)
+	}
+	if got := ResolvePreset("auto", "video.twimg.com"); got.Referer != "https://x.com/" {
+		t.Errorf("expected twitter referer for video.twimg.com, got %q", got.Referer)
+	}
+	if got := ResolvePreset("x", "cdn.example.com"); got.Referer != "https://x.com/" {
+		t.Errorf("expected twitter referer for explicit type=x, got %q", got.Referer)
+	}
+	if got := ResolvePreset("auto", "h5.pipix.com"); got.Referer != "https://h5.pipix.com/" {
+		t.Errorf("h5.pipix.com must match pipixia (not x.com), got %q", got.Referer)
 	}
 }
 

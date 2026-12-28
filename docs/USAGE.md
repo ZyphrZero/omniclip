@@ -8,8 +8,8 @@
 
 ## 一、核心特性与架构概览
 
-1. **零依赖单二进制部署**：采用纯 Go 1.27 标准库将 13 个平台解析与防盗链流式代理统一收敛为单个原生可执行文件，无需 PHP-FPM、Nginx Rewrite、Composer 或 Python C 扩展。
-2. **进程内聚合路由与单一域名规则源**：`internal/shareurl` 统一维护 13 平台精确主机白名单（无裸关键词子串匹配、拒绝媒体 CDN 误路由）与凭据主域边界；`internal/registry` 直接在内存完成分享口令 URL 提取、聚合精确识别及单平台入口前置校验（未知域或跨平台域零出站请求直接返回 `400`），彻底消除跨进程自回环 HTTP 请求开销与 `Host` 头 SSRF 风险。
+1. **零依赖单二进制部署**：采用纯 Go 1.27 标准库将 14 个平台解析与防盗链流式代理统一收敛为单个原生可执行文件，无需 PHP-FPM、Nginx Rewrite、Composer 或 Python C 扩展。
+2. **进程内聚合路由与单一域名规则源**：`internal/shareurl` 统一维护 14 平台精确主机白名单（无裸关键词子串匹配、拒绝媒体 CDN 误路由）与凭据主域边界；`internal/registry` 直接在内存完成分享口令 URL 提取、聚合精确识别及单平台入口前置校验（未知域或跨平台域零出站请求直接返回 `400`），彻底消除跨进程自回环 HTTP 请求开销与 `Host` 头 SSRF 风险。
 3. **纯现代 RESTful API 与 OpenAPI 3.0.3 规范**：统一暴露 20 个现代 Go 接口（`/`、`/healthz`、`/openapi.yaml`、`/api/v1/openapi.yaml` 及 `/api/v1/*` 解析/批量/代理/Web 扫码认证/B 站高速下载路由），内置 `docs/openapi.yaml` 嵌入下发，可直接对接下游 API 网关与 Swagger UI / Apifox / Postman。
 4. **纵深安全防护与凭据隔离**：
    - 上游请求全面启用 **TLS 1.2+ 严格证书校验**、**32 KiB 响应头上限** 与 `io.LimitReader` 响应体上限（防 OOM 与 Gzip 解压炸弹）；带 `ssrf.Guard` 的默认 `httpx` 客户端与 `proxy` 均显式设置 `Proxy: nil`，禁用隐式 `HTTP_PROXY` 环境变量以防绕过 SSRF Guard；
@@ -28,19 +28,19 @@
 ```text
 omniclip/
 ├── cmd/
-│   ├── omniclip/              # 单二进制主程序入口（装配 13 平台、代理与优雅停机服务）
+│   ├── omniclip/              # 单二进制主程序入口（装配 14 平台、代理与优雅停机服务）
 │   └── server/                # Vercel Go Framework Preset 标准入口（监听 PORT）
 ├── internal/
 │   ├── contract/              # 3.0 JSON 契约（16 固定基础字段、失败 data:[]、东八区时间、文件大小格式化）
 │   ├── ssrf/                  # net/netip 公网地址校验、scheme-port 绑定、非法字符/混淆 IP 拦截、IP 锁定 DialContext
 │   ├── httpx/                 # Keep-Alive 连接池、严格 TLS、32KiB 响应头上限、默认禁隐式 Proxy、单 Location 重定向与 URL 提取
 │   │   └── httpxtest/         #   离线测试域名透明重写辅助包（不引入生产二进制）
-│   ├── shareurl/              # 13 平台精确主机白名单、凭据主域边界（AllowsCredentials）与受控短链展开单一规则源
+│   ├── shareurl/              # 14 平台精确主机白名单、凭据主域边界（AllowsCredentials）与受控短链展开单一规则源
 │   ├── registry/              # 统一 Parser / Matcher 接口、无裸词聚合分发与单平台前置域名校验闸门
 │   ├── proxy/                 # 零缓冲流式 403 防盗链代理（支持 Range/206、HEAD、auto Referer）
 │   ├── server/                # HTTP 中间件链、现代 /api/v1/* REST 路由与 OpenAPI 规范端点
 │   ├── webui/                 # 内嵌 Web 工作台（//go:embed static，严格 CSP，唯一 HTML 入口 /ui）
-│   └── platforms/             # 13 大平台独立解析包（均配备离线 httptest 单元测试）
+│   └── platforms/             # 14 大平台独立解析包（均配备离线 httptest 单元测试）
 │       ├── douyin/            #   抖音（免 Cookie 视频/图集/实况 + 原画 302 + 多码率备份 + Web 扫码登录 + 评论普通图/实况提取）
 │       ├── douyinhome/        #   抖音主页批量作品解析
 │       ├── doubao/            #   豆包 AI（单视频 + 对话无水印图文/视频提取）
@@ -53,7 +53,8 @@ omniclip/
 │       ├── pipixia/           #   皮皮虾（无水印原视频 + 图集）
 │       ├── pipigx/            #   皮皮搞笑（视频 + 图文）
 │       ├── zuiyou/            #   最右（视频 + 图文 + 语音元数据）
-│       └── netease/           #   网易云音乐（纯标准库 AES-ECB/MD5 eapi + 3 路并发详情/歌词/音质）
+│       ├── netease/           #   网易云音乐（纯标准库 AES-ECB/MD5 eapi + 3 路并发详情/歌词/音质）
+│       └── twitter/           #   X (Twitter)（公开推文免登录 Syndication + GraphQL + 纯 Go X-Client-Transaction-ID 签名 + 评论/主页/亮点/喜欢/标签高级搜索）
 ├── web/                       # Web 工作台前端源码（React + TypeScript + Vite 8 + oxlint + shadcn/ui，构建输出至 internal/webui/static/）
 │   ├── public/                #   静态图标资源（favicon.svg）
 │   ├── src/                   #   React 三大功能域 / 九子工作区组件、shadcn/ui 基础库与 3.0 API SDK
@@ -169,6 +170,8 @@ cd web && npm install && npm run lint && npm run build
 | `DOUBAO_COOKIE` | `doubao` | 对话免填 / 视频分享二选一 | 豆包直接视频分享（无 `fallback_api` 需调 `get_video_model` 时）登录 Cookie，与 `DOUBAO_TOKEN_SUPPLEMENT` 二选一 |
 | `DOUBAO_TOKEN_SUPPLEMENT` | `doubao` | 对话免填 / 视频分享二选一 | 豆包 `x-tt-token-supplement` 凭证值（等价于 `DOUBAO_COOKIE`，单次请求也可通过请求头 `X-Tt-Token-Supplement` 传入） |
 | `JIMENG_COOKIE` | `jimeng` | 可选 | 即梦 AI 备用 Cookie |
+| `TWITTER_COOKIE` / `X_COOKIE` | `twitter` | 公开单推文免填 / 进阶功能必填 | X (Twitter) 登录 Cookie（需含 `auth_token` 与 `ct0`，兼容 `auth_token=...; ct0=...` 字符串及直接传入 Netscape `cookies.txt` 文本）；配置后通过纯 Go `X-Client-Transaction-ID` 签名引擎解锁年龄敏感推文、`include_comments=1` 推文回复与配图/视频提取、用户主页时间线（`media` / `retweet` / `highlights` / `likes`）、用户资料（`profile`）与标签高级搜索（`search` / `media_latest`）。凭据严格限制在 `x.com` / `twitter.com` / `api.x.com` / `api.twitter.com`，绝不发往 `t.co` 或 `*.twimg.com` |
+| `TWITTER_PROXY` / `X_PROXY` | `twitter` | 可选（默认 `system`） | 严格限定在 X 官方域名（`x.com`、`twitter.com`、`t.co`、`twimg.com`）的出站代理：`system`（默认自动读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，未设置时自动直连）、`direct`/`off`（强制直连）或显式 `http(s)://`/`socks5://` 代理地址（其余平台与非 X 代理流量保持 `Proxy: nil` + SSRF IP 锁定） |
 
 ### 3. Web 扫码登录与无头浏览器配置（抖音 / 小红书 / 哔哩哔哩 / 网易云音乐）
 
@@ -230,7 +233,7 @@ cd web && npm install && npm run lint && npm run build
 | **下载成品或附属资源（支持 Range/206、HEAD、RFC 5987）** | `/api/v1/bilibili/downloads/{id}/file` | `GET`, `HEAD`, `OPTIONS` |
 | **403 防盗链流式媒体代理** | `/api/v1/proxy` | `GET`, `HEAD`, `POST`, `OPTIONS` |
 
-### 2. 13 大平台单平台路由与别名清单
+### 2. 14 大平台单平台路由与别名清单
 
 | 序号 | 平台名称 | Canonical `{platform}`（支持别名） | REST 路由 |
 | :---: | --- | --- | --- |
@@ -247,6 +250,7 @@ cd web && npm install && npm run lint && npm run build
 | 11 | 网易云音乐 | `netease`（`wyy`, `music163`） | `/api/v1/parse/netease` |
 | 12 | 豆包 AI（对话原图 + 无水印原画视频） | `doubao`（`doubao-video`, `doubao-duihua`，支持 `mode=video`/`duihua`） | `/api/v1/parse/doubao` |
 | 13 | 即梦 AI | `jimeng`（`jimengai`, `dreamina`） | `/api/v1/parse/jimeng` |
+| 14 | X (Twitter)（推文 / 评论 / 主页 / 搜索） | `twitter`（`x`, `twitter-home`, `x-home`） | `/api/v1/parse/twitter` |
 
 ---
 
@@ -304,13 +308,38 @@ curl -X POST "http://127.0.0.1:8080/api/v1/parse" \
   curl "http://127.0.0.1:8080/api/v1/parse/doubao?url=https%3A%2F%2Fwww.doubao.com%2Fvideo-sharing%3Fshare_id%3D57216634472798210%26video_id%3Dv0269cg10004..." \
     -H "X-Tt-Token-Supplement: <YOUR_TOKEN_SUPPLEMENT>"
   ```
+- **X (Twitter) 单条推文免登录直解、评论提取、用户主页游标分页与标签高级搜索**：
+  ```bash
+  # 1. 公开单条推文（免任何 Cookie，自动提取多码率 MP4 与 :orig 无损原图；兼容 x.com / twitter.com / t.co / fxtwitter / vxtwitter）
+  curl -X POST "http://127.0.0.1:8080/api/v1/parse/twitter" \
+    -H "Content-Type: application/json" \
+    -d '{"url": "https://x.com/NASA/status/1800000000000000000", "image_format": "orig"}'
+
+  # 2. 提取单条推文及评论区回复与配图（需含 auth_token 与 ct0 的 Cookie）
+  curl -X POST "http://127.0.0.1:8080/api/v1/parse/twitter" \
+    -H "Content-Type: application/json" \
+    -H "X-Platform-Cookie: auth_token=<AUTH_TOKEN>; ct0=<CT0>" \
+    -d '{"url": "https://x.com/NASA/status/1800000000000000000", "include_comments": true, "comment_max_pages": 2}'
+
+  # 3. 用户主页时间线游标分页（mode 支持 media / retweet / highlights / likes / profile，支持 time_range="YYYY-MM-DD:YYYY-MM-DD"）
+  curl -X POST "http://127.0.0.1:8080/api/v1/parse/twitter" \
+    -H "Content-Type: application/json" \
+    -H "X-Platform-Cookie: auth_token=<AUTH_TOKEN>; ct0=<CT0>" \
+    -d '{"screen_name": "NASA", "mode": "media", "count": 20, "time_range": "2026-01-01:2026-12-31"}'
+
+  # 4. #话题标签与高级搜索（mode 支持 search 热门媒体 / media_latest 最新推文，filter 传入附加高级语法）
+  curl -X POST "http://127.0.0.1:8080/api/v1/parse/twitter" \
+    -H "Content-Type: application/json" \
+    -H "X-Platform-Cookie: auth_token=<AUTH_TOKEN>; ct0=<CT0>" \
+    -d '{"query": "#SpaceX", "filter": "min_faves:100 -filter:replies", "mode": "search", "count": 20}'
+  ```
 
 ### 3. 403 防盗链流式代理（`/api/v1/proxy`）
 
 支持参数：
 - `url`：明文 `http(s)` 媒体直链（或 Base64）；
 - `proxyurl`：Base64 编码直链（兼容 URL 标准 Base64 及 `+` 转空格，亦兼容明文直链）；
-- `type`：`auto`（默认，按目标 CDN 域名自动匹配平台 `Referer`）或显式指定 `douyin` / `weibo` / `bilibili`（`bili`） / `xiaohongshu`（`xhs`） / `rednote` / `kuaishou`（`ks`） / `toutiao` / `pipixia` / `zuiyou` / `netease`（`wyy`） / `doubao` / `jimeng`；
+- `type`：`auto`（默认，按目标 CDN 域名自动匹配平台 `Referer`）或显式指定 `douyin` / `weibo` / `bilibili`（`bili`） / `xiaohongshu`（`xhs`） / `rednote` / `kuaishou`（`ks`） / `toutiao` / `pipixia` / `zuiyou` / `netease`（`wyy`） / `doubao` / `jimeng` / `twitter`（`x`）；
 - `mediatype`：可选媒体类型提示（`image` / `video` / `audio`），用于向下游设置精准 `Accept` 请求头并在上游缺少 `Content-Type` 或 `HEAD` 探测时辅助判断媒体类别；
 - `dl`（或 `download`）：传 `1` / `true` 时添加 `Content-Disposition: attachment` 触发浏览器下载；可配合可选 `filename` 参数指定经安全净化后的下载文件名（输出 ASCII 回退与 RFC 5987 `filename*=UTF-8''...`）；
 - `audio_url`（或 Base64 `audioproxyurl`）：可选 DASH 配套音频流直链，提供时自动以纯 Go 标准库无损流式混流为完整双轨有声 `video/mp4`（响应携带 `X-Proxy: <preset>-video-mux-proxy` 与 `Accept-Ranges: none`；允许 HTML5 `<video>` 首帧 `Range: bytes=0-` 请求并返回 `200 OK`，非零偏移的 `Range` 请求返回 HTTP `416`）。

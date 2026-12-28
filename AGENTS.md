@@ -21,7 +21,7 @@ omniclip/
 │   ├── contract/            # Unified Video Parsing JSON Format 3.0 types, AppError, code normalization, Asia/Shanghai time
 │   ├── registry/            # Parser interface, ParseRequest/ParseResult, in-process platform dispatcher & aliases
 │   ├── shareurl/            # Single authoritative platform domain allowlist, URL normalization, credential host bounds, short-link expansion
-│   ├── platforms/           # 13 platform parsers (each with offline unit tests):
+│   ├── platforms/           # 14 platform parsers (each with offline unit tests):
 │   │   ├── douyinhome/      #   Douyin homepage pagination (must register before douyin)
 │   │   ├── douyin/          #   Douyin works, comments, headless CDP QR login & session store
 │   │   ├── kuaishou/
@@ -34,7 +34,8 @@ omniclip/
 │   │   ├── zuiyou/
 │   │   ├── netease/
 │   │   ├── doubao/
-│   │   └── jimeng/
+│   │   ├── jimeng/
+│   │   └── twitter/         #   X (Twitter) tweets, comments, timelines/search & pure-Go X-Client-Transaction-ID signer
 │   ├── httpx/               # Shared HTTP client wrapper (TLS 1.2+, response bounds)
 │   │   └── httpxtest/       # Offline HostRewriteTransport helpers (keeps net/http/httptest out of prod packages)
 │   ├── ssrf/                # Public IP validation, dial-time DNS rebinding protection, optional domain whitelist
@@ -93,7 +94,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dis
 - When adding or modifying a platform, route, or env var, keep these in sync:
   - `internal/shareurl/rules.go` and `internal/server/platforms.go`
   - `docs/openapi.yaml` (checked by `internal/server/openapi_test.go`)
-  - `internal/webui/static/js/platforms.js` (if platform metadata/UI hints change)
+  - `web/src/lib/platforms.ts` (and rebuild `web/` into `internal/webui/static/` if platform metadata/UI hints change)
   - `README.md`, `README_EN.md`, and `docs/USAGE.md`
 
 ### Testing Rules

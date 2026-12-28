@@ -50,6 +50,7 @@ func RunServer(ctx context.Context, onListen func(addr string)) error {
 		BilibiliSessionDir:      cfg.BilibiliSessionDir,
 		EnableNeteaseQRAuth:     true,
 		NeteaseSessionDir:       cfg.NeteaseSessionDir,
+		TwitterProxy:            cfg.TwitterProxy,
 	})
 
 	srv, err := New(Dependencies{

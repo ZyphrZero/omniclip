@@ -108,7 +108,7 @@ func (r *ParseResult) ToResponse() contract.Response {
 // PlatformInfo describes a registered platform parser for routing and `/api/v1/platforms` discovery.
 type PlatformInfo struct {
 	// Name is the canonical lowercase platform identifier (e.g. "douyin", "kuaishou", "xiaohongshu", "bilibili",
-	// "weibo", "toutiao", "pipixia", "pipigx", "zuiyou", "netease", "douyinhome", "doubao", "jimeng").
+	// "weibo", "toutiao", "pipixia", "pipigx", "zuiyou", "netease", "douyinhome", "doubao", "jimeng", "twitter").
 	Name string `json:"name"`
 	// Label is the human-readable Chinese display name (e.g. "抖音", "网易云音乐").
 	Label string `json:"label"`
@@ -120,7 +120,7 @@ type PlatformInfo struct {
 	SupportedTypes []string `json:"supported_types,omitempty"`
 }
 
-// Parser is the unified platform parsing interface implemented by all 13 platform packages.
+// Parser is the unified platform parsing interface implemented by all 14 platform packages.
 type Parser interface {
 	Info() PlatformInfo
 	Parse(ctx context.Context, req *ParseRequest) (*ParseResult, error)

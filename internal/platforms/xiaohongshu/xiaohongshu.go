@@ -35,6 +35,7 @@ type Options struct {
 	SessionDir        string
 	BrowserBin        string
 	BrowserProxy      string // "" / "direct" (default: --no-proxy-server), "system", or explicit proxy URL
+	BrowserCDPURL     string // optional external lightweight CDP endpoint (http/https/ws/wss)
 	browserLauncher   browserLauncherFunc
 }
 
@@ -67,7 +68,7 @@ func NewWithOptions(opts Options) *Parser {
 	}
 	var qrAuth *qrAuthCoordinator
 	if opts.EnableBrowserAuth {
-		qrAuth = newQRAuthCoordinator(opts.BrowserBin, opts.BrowserProxy, sessions, opts.browserLauncher)
+		qrAuth = newQRAuthCoordinatorWithCDP(opts.BrowserBin, opts.BrowserProxy, opts.BrowserCDPURL, sessions, opts.browserLauncher)
 	}
 
 	return &Parser{
@@ -84,7 +85,7 @@ func (p *Parser) browserLauncher() browserLauncherFunc {
 		return p.opts.browserLauncher
 	}
 	if p != nil {
-		return newDefaultBrowserLauncher(p.opts.BrowserProxy)
+		return newDefaultBrowserLauncherWithCDP(p.opts.BrowserProxy, p.opts.BrowserCDPURL)
 	}
 	return newDefaultBrowserLauncher("")
 }
@@ -99,8 +100,7 @@ func (p *Parser) canRunBrowserCommentPagination() bool {
 	if !p.opts.EnableBrowserAuth && strings.TrimSpace(p.opts.SessionDir) == "" {
 		return false
 	}
-	_, err := DiscoverBrowserBinary(p.opts.BrowserBin)
-	return err == nil
+	return IsBrowserRuntimeAvailable(p.opts.BrowserBin, p.opts.BrowserCDPURL)
 }
 
 // Close releases any active QR-login headless browser subprocesses.
@@ -139,17 +139,18 @@ func (p *Parser) GetLoginQRCodeImage(sessionID string) ([]byte, error) {
 func (p *Parser) GetAuthSessionInfo() AuthSessionInfo {
 	if p == nil || p.sessions == nil {
 		bin := ""
+		cdpURL := ""
 		if p != nil {
 			bin = p.opts.BrowserBin
+			cdpURL = p.opts.BrowserCDPURL
 		}
-		_, binErr := DiscoverBrowserBinary(bin)
 		return AuthSessionInfo{
 			Scopes:           []string{},
 			CookieNames:      []string{},
-			BrowserAvailable: binErr == nil,
+			BrowserAvailable: IsBrowserRuntimeAvailable(bin, cdpURL),
 		}
 	}
-	return p.sessions.Info(p.opts.BrowserBin)
+	return p.sessions.InfoWithCDP(p.opts.BrowserBin, p.opts.BrowserCDPURL)
 }
 
 // Logout clears both the in-memory Web session and the persisted session file on disk.

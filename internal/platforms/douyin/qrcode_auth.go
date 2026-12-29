@@ -145,15 +145,16 @@ func closePagesSynchronously(pages []browserPageHandle, maxWait time.Duration) {
 }
 
 type qrAuthCoordinator struct {
-	mu           sync.Mutex
-	closed       bool
-	store        *SessionStore
-	browserBin   string
-	browserProxy string
-	launcher     browserLauncherFunc
-	createSem    chan struct{}
-	flows        map[string]*activeDouyinQRFlow
-	order        []string
+	mu            sync.Mutex
+	closed        bool
+	store         *SessionStore
+	browserBin    string
+	browserProxy  string
+	browserCDPURL string
+	launcher      browserLauncherFunc
+	createSem     chan struct{}
+	flows         map[string]*activeDouyinQRFlow
+	order         []string
 }
 
 func newQRAuthCoordinator(store *SessionStore, browserBin, browserProxy string) *qrAuthCoordinator {
@@ -161,16 +162,21 @@ func newQRAuthCoordinator(store *SessionStore, browserBin, browserProxy string) 
 }
 
 func newQRAuthCoordinatorWithLauncher(store *SessionStore, browserBin, browserProxy string, launcher browserLauncherFunc) *qrAuthCoordinator {
+	return newQRAuthCoordinatorWithCDP(store, browserBin, browserProxy, "", launcher)
+}
+
+func newQRAuthCoordinatorWithCDP(store *SessionStore, browserBin, browserProxy, browserCDPURL string, launcher browserLauncherFunc) *qrAuthCoordinator {
 	if launcher == nil {
-		launcher = newDefaultBrowserLauncher(browserProxy)
+		launcher = newDefaultBrowserLauncherWithCDP(browserProxy, browserCDPURL)
 	}
 	return &qrAuthCoordinator{
-		store:        store,
-		browserBin:   browserBin,
-		browserProxy: browserProxy,
-		launcher:     launcher,
-		createSem:    make(chan struct{}, maxConcurrentQRCreates),
-		flows:        make(map[string]*activeDouyinQRFlow),
+		store:         store,
+		browserBin:    browserBin,
+		browserProxy:  browserProxy,
+		browserCDPURL: strings.TrimSpace(browserCDPURL),
+		launcher:      launcher,
+		createSem:     make(chan struct{}, maxConcurrentQRCreates),
+		flows:         make(map[string]*activeDouyinQRFlow),
 	}
 }
 
@@ -249,13 +255,13 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, _ string) (*QRCode
 
 	launcher := m.launcher
 	if launcher == nil {
-		launcher = newDefaultBrowserLauncher(m.browserProxy)
+		launcher = newDefaultBrowserLauncherWithCDP(m.browserProxy, m.browserCDPURL)
 	}
 
 	page, err := launcher(ctx, m.browserBin, "about:blank")
 	if err != nil {
 		if errors.Is(err, ErrBrowserNotFound) {
-			return nil, contract.WrapError(contract.CodeInternalError, "未检测到本机 Chrome/Edge 浏览器，请安装浏览器或配置 DOUYIN_BROWSER_BIN", err)
+			return nil, contract.WrapError(contract.CodeInternalError, "未检测到可用无头浏览器，请安装轻量 chrome-headless-shell / Chrome 或配置 DOUYIN_BROWSER_BIN / DOUYIN_CDP_URL", err)
 		}
 		return nil, contract.WrapError(contract.CodeInternalError, "启动无头浏览器生成抖音二维码失败", err)
 	}
@@ -506,7 +512,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 			ExpiresIn: 0,
 		}
 		if f.finalStatus == "confirmed" && m.store != nil {
-			info := m.store.Info(m.browserBin)
+			info := m.store.InfoWithCDP(m.browserBin, m.browserCDPURL)
 			res.Session = &info
 		}
 		return res, nil
@@ -587,7 +593,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 
 		var infoPtr *AuthSessionInfo
 		if m.store != nil {
-			info := m.store.Info(m.browserBin)
+			info := m.store.InfoWithCDP(m.browserBin, m.browserCDPURL)
 			infoPtr = &info
 		}
 		return &QRCodeStatusResult{

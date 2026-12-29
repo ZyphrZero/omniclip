@@ -16,14 +16,13 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ZyphrZero/omniclip/internal/contract"
+	"github.com/ZyphrZero/omniclip/internal/headlesscdp"
 	"github.com/ZyphrZero/omniclip/internal/shareurl"
 )
 
@@ -36,90 +35,33 @@ const (
 )
 
 var (
-	// ErrBrowserNotFound indicates no local Chrome, Chromium, or Edge binary was found.
-	ErrBrowserNotFound = errors.New("douyin: local Chrome/Edge browser executable not found (set DOUYIN_BROWSER_BIN)")
+	// ErrBrowserNotFound indicates no local headless-shell or Chrome/Chromium/Edge binary was found.
+	ErrBrowserNotFound = errors.New("douyin: local headless browser executable not found (set DOUYIN_BROWSER_BIN / BROWSER_BIN or DOUYIN_CDP_URL / BROWSER_CDP_URL)")
 	// ErrCDPClosed indicates the local DevTools WebSocket connection is closed.
 	ErrCDPClosed = errors.New("douyin: CDP websocket connection closed")
 	// ErrCaptchaRequired indicates Douyin presented a real visible CAPTCHA / security verification gate.
 	ErrCaptchaRequired = errors.New("douyin: upstream security verification (CAPTCHA) required")
 )
 
-// DiscoverBrowserBinary locates a local Chrome, Chromium, or Microsoft Edge executable.
+// DiscoverBrowserBinary locates a local chrome-headless-shell, Chrome, Chromium, or Microsoft Edge executable.
 func DiscoverBrowserBinary(preferred string) (string, error) {
 	return findBrowserBinary(preferred)
 }
 
-// findBrowserBinary locates a local Chrome, Chromium, or Microsoft Edge executable,
-// checking preferred, DOUYIN_BROWSER_BIN, and standard OS installation paths.
+// IsBrowserRuntimeAvailable reports whether Douyin CDP features are backed by either
+// a configured external CDP endpoint (DOUYIN_CDP_URL / BROWSER_CDP_URL) or a local headless binary.
+func IsBrowserRuntimeAvailable(browserBin, browserCDPURL string) bool {
+	return headlesscdp.IsRuntimeAvailable(browserBin, browserCDPURL, "DOUYIN_BROWSER_BIN", "DOUYIN_CDP_URL")
+}
+
+// findBrowserBinary locates a local chrome-headless-shell, Chromium, Chrome, or Edge executable,
+// checking preferred, DOUYIN_BROWSER_BIN, BROWSER_BIN, lightweight headless-shell paths, and standard OS paths.
 func findBrowserBinary(preferred string) (string, error) {
-	if p := strings.TrimSpace(preferred); p != "" {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p, nil
-		}
-		if resolved, err := exec.LookPath(p); err == nil {
-			return resolved, nil
-		}
-		return "", fmt.Errorf("%w: %q", ErrBrowserNotFound, p)
+	resolved, err := headlesscdp.DiscoverBinary(preferred, "DOUYIN_BROWSER_BIN")
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrBrowserNotFound, err)
 	}
-	if envBin := strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")); envBin != "" {
-		if st, err := os.Stat(envBin); err == nil && !st.IsDir() {
-			return envBin, nil
-		}
-		if resolved, err := exec.LookPath(envBin); err == nil {
-			return resolved, nil
-		}
-	}
-
-	var candidates []string
-	switch runtime.GOOS {
-	case "windows":
-		for _, envDir := range []string{
-			os.Getenv("PROGRAMFILES"),
-			os.Getenv("PROGRAMFILES(X86)"),
-			os.Getenv("LOCALAPPDATA"),
-		} {
-			if strings.TrimSpace(envDir) == "" {
-				continue
-			}
-			candidates = append(candidates,
-				filepath.Join(envDir, "Google", "Chrome", "Application", "chrome.exe"),
-				filepath.Join(envDir, "Microsoft", "Edge", "Application", "msedge.exe"),
-				filepath.Join(envDir, "Chromium", "Application", "chrome.exe"),
-			)
-		}
-		candidates = append(candidates,
-			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
-			`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
-		)
-	case "darwin":
-		candidates = append(candidates,
-			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-			"/Applications/Chromium.app/Contents/MacOS/Chromium",
-		)
-	default:
-		for _, binName := range []string{
-			"google-chrome",
-			"google-chrome-stable",
-			"chromium",
-			"chromium-browser",
-			"microsoft-edge",
-			"microsoft-edge-stable",
-		} {
-			if resolved, err := exec.LookPath(binName); err == nil {
-				return resolved, nil
-			}
-		}
-	}
-
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c, nil
-		}
-	}
-	return "", ErrBrowserNotFound
+	return resolved, nil
 }
 
 // CDPCookie represents a browser cookie transferred via CDP Network.getCookies / Network.setCookies.
@@ -154,35 +96,134 @@ type browserNewDocumentScriptInstaller interface {
 type browserLauncherFunc func(ctx context.Context, browserBin, initialURL string) (browserPageHandle, error)
 
 func newDefaultBrowserLauncher(browserProxy string) browserLauncherFunc {
+	return newDefaultBrowserLauncherWithCDP(browserProxy, "")
+}
+
+func newDefaultBrowserLauncherWithCDP(browserProxy, browserCDPURL string) browserLauncherFunc {
 	return func(ctx context.Context, browserBin, initialURL string) (browserPageHandle, error) {
+		if cdpEndpoint := headlesscdp.ResolveConfiguredCDPURL(browserCDPURL, "DOUYIN_CDP_URL"); cdpEndpoint != "" {
+			remoteSess, err := headlesscdp.ConnectRemotePage(ctx, cdpEndpoint, initialURL)
+			if err != nil {
+				return nil, mapDouyinRemoteCDPError(err)
+			}
+			return &douyinRemotePageAdapter{sess: remoteSess}, nil
+		}
 		return launchHeadlessCDP(ctx, browserBin, browserProxy, initialURL)
+	}
+}
+
+type douyinRemotePageAdapter struct {
+	sess *headlesscdp.RemoteSession
+}
+
+func mapDouyinRemoteCDPError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, headlesscdp.ErrClosed) {
+		return ErrCDPClosed
+	}
+	return err
+}
+
+func (a *douyinRemotePageAdapter) Navigate(ctx context.Context, targetURL string) error {
+	if a == nil || a.sess == nil {
+		return ErrCDPClosed
+	}
+	return mapDouyinRemoteCDPError(a.sess.Navigate(ctx, targetURL))
+}
+
+func (a *douyinRemotePageAdapter) AddScriptOnNewDocument(ctx context.Context, source string) error {
+	if a == nil || a.sess == nil {
+		return ErrCDPClosed
+	}
+	return mapDouyinRemoteCDPError(a.sess.AddScriptOnNewDocument(ctx, source))
+}
+
+func (a *douyinRemotePageAdapter) EvalString(ctx context.Context, expression string, awaitPromise bool) (string, error) {
+	if a == nil || a.sess == nil {
+		return "", ErrCDPClosed
+	}
+	out, err := a.sess.EvalString(ctx, expression, awaitPromise)
+	return out, mapDouyinRemoteCDPError(err)
+}
+
+func (a *douyinRemotePageAdapter) GetCookies(ctx context.Context, urls []string) ([]cdpCookie, error) {
+	if a == nil || a.sess == nil {
+		return nil, ErrCDPClosed
+	}
+	raw, err := a.sess.GetCookies(ctx, urls)
+	if err != nil {
+		return nil, mapDouyinRemoteCDPError(err)
+	}
+	out := make([]cdpCookie, 0, len(raw))
+	for _, c := range raw {
+		out = append(out, cdpCookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     c.Path,
+			Expires:  c.Expires,
+			HTTPOnly: c.HTTPOnly,
+			Secure:   c.Secure,
+			SameSite: c.SameSite,
+		})
+	}
+	return out, nil
+}
+
+func (a *douyinRemotePageAdapter) SetCookies(ctx context.Context, cookies []cdpCookie) error {
+	if a == nil || a.sess == nil {
+		return ErrCDPClosed
+	}
+	conv := make([]headlesscdp.Cookie, 0, len(cookies))
+	for _, c := range cookies {
+		conv = append(conv, headlesscdp.Cookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     c.Path,
+			Expires:  c.Expires,
+			HTTPOnly: c.HTTPOnly,
+			Secure:   c.Secure,
+			SameSite: c.SameSite,
+		})
+	}
+	return mapDouyinRemoteCDPError(a.sess.SetCookies(ctx, conv))
+}
+
+func (a *douyinRemotePageAdapter) Close() {
+	if a != nil && a.sess != nil {
+		a.sess.Close()
 	}
 }
 
 // CDPEvalConfig configures an isolated one-shot JavaScript evaluation on a Douyin Web page via headless CDP.
 type CDPEvalConfig struct {
-	BrowserBin   string
-	BrowserProxy string
-	TargetURL    string
-	CookieHeader string
-	Cookies      []CDPCookie
-	PreNavScript string
-	EvalJS       string
-	Timeout      time.Duration
-	Launcher     browserLauncherFunc
+	BrowserBin    string
+	BrowserProxy  string
+	BrowserCDPURL string
+	TargetURL     string
+	CookieHeader  string
+	Cookies       []CDPCookie
+	PreNavScript  string
+	EvalJS        string
+	Timeout       time.Duration
+	Launcher      browserLauncherFunc
 }
 
 // CDPSessionConfig configures an ephemeral headless Douyin browser tab capable of executing
 // one or more credential-bounded navigations and async JS evaluations before the browser closes.
 type CDPSessionConfig struct {
-	BrowserBin   string
-	BrowserProxy string
-	CookieURL    string
-	CookieHeader string
-	Cookies      []CDPCookie
-	PreNavScript string
-	Timeout      time.Duration
-	Launcher     browserLauncherFunc
+	BrowserBin    string
+	BrowserProxy  string
+	BrowserCDPURL string
+	CookieURL     string
+	CookieHeader  string
+	Cookies       []CDPCookie
+	PreNavScript  string
+	Timeout       time.Duration
+	Launcher      browserLauncherFunc
 }
 
 // CDPPage wraps an active ephemeral headless Douyin tab with credential-domain enforcement,
@@ -263,7 +304,7 @@ func WithDouyinCDPPage(ctx context.Context, cfg CDPSessionConfig, fn func(ctx co
 
 	launcher := cfg.Launcher
 	if launcher == nil {
-		launcher = newDefaultBrowserLauncher(cfg.BrowserProxy)
+		launcher = newDefaultBrowserLauncherWithCDP(cfg.BrowserProxy, cfg.BrowserCDPURL)
 	}
 
 	page, err := launcher(ctx, cfg.BrowserBin, "about:blank")
@@ -386,14 +427,15 @@ func EvalInDouyinPage(ctx context.Context, cfg CDPEvalConfig) (string, error) {
 
 	var out string
 	err := WithDouyinCDPPage(ctx, CDPSessionConfig{
-		BrowserBin:   cfg.BrowserBin,
-		BrowserProxy: cfg.BrowserProxy,
-		CookieURL:    targetURL,
-		CookieHeader: cfg.CookieHeader,
-		Cookies:      cfg.Cookies,
-		PreNavScript: cfg.PreNavScript,
-		Timeout:      cfg.Timeout,
-		Launcher:     cfg.Launcher,
+		BrowserBin:    cfg.BrowserBin,
+		BrowserProxy:  cfg.BrowserProxy,
+		BrowserCDPURL: cfg.BrowserCDPURL,
+		CookieURL:     targetURL,
+		CookieHeader:  cfg.CookieHeader,
+		Cookies:       cfg.Cookies,
+		PreNavScript:  cfg.PreNavScript,
+		Timeout:       cfg.Timeout,
+		Launcher:      cfg.Launcher,
 	}, func(sessCtx context.Context, page *CDPPage) error {
 		var evalErr error
 		out, evalErr = page.NavigateAndEval(sessCtx, targetURL, evalJS)
@@ -544,27 +586,7 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 	}
 
 	proxyArgs, stripProxyEnv := resolveDouyinBrowserProxyArgs(browserProxy)
-	args := []string{
-		"--headless=new",
-		fmt.Sprintf("--remote-debugging-port=%d", port),
-		"--remote-debugging-address=127.0.0.1",
-		"--remote-allow-origins=*",
-		"--user-data-dir=" + profileDir,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-background-networking",
-		"--disable-sync",
-		"--disable-extensions",
-		"--disable-popup-blocking",
-		"--disable-gpu",
-		"--disable-crash-reporter",
-		"--mute-audio",
-		"--window-size=1440,900",
-		"--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-		"--disable-blink-features=AutomationControlled",
-	}
-	args = append(args, proxyArgs...)
-	args = append(args, initialURL)
+	args := headlesscdp.BuildLaunchArgs(binPath, port, profileDir, proxyArgs, "about:blank")
 
 	// Detach from caller's short request ctx so QR polling sessions survive across HTTP calls;
 	// explicit Close() or TTL reaper always terminates the subprocess tree and removes profileDir.
@@ -613,6 +635,13 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 
 	_, _ = sess.Call(startCtx, "Page.enable", nil)
 	_, _ = sess.Call(startCtx, "Network.enable", nil)
+	_ = sess.AddScriptOnNewDocument(startCtx, headlesscdp.StealthInitScript)
+	if trimmedURL := strings.TrimSpace(initialURL); trimmedURL != "" && trimmedURL != "about:blank" {
+		if navErr := sess.Navigate(startCtx, trimmedURL); navErr != nil {
+			sess.Close()
+			return nil, navErr
+		}
+	}
 	return sess, nil
 }
 

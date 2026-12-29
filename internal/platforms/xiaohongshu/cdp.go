@@ -16,12 +16,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ZyphrZero/omniclip/internal/headlesscdp"
 )
 
 const (
@@ -31,7 +31,7 @@ const (
 )
 
 var (
-	ErrBrowserNotFound = errors.New("xiaohongshu: local Chrome/Edge browser executable not found (set XHS_BROWSER_BIN)")
+	ErrBrowserNotFound = errors.New("xiaohongshu: local headless browser executable not found (set XHS_BROWSER_BIN / BROWSER_BIN or XHS_CDP_URL / BROWSER_CDP_URL)")
 	ErrCDPClosed       = errors.New("xiaohongshu: CDP websocket connection closed")
 )
 
@@ -45,76 +45,98 @@ func isTransientCDPNavigationContextError(err error) bool {
 		strings.Contains(msg, "inspected target navigated")
 }
 
-// DiscoverBrowserBinary locates a local Chrome, Chromium, or Microsoft Edge executable.
+// DiscoverBrowserBinary locates a local chrome-headless-shell, Chromium, Chrome, or Microsoft Edge executable.
 func DiscoverBrowserBinary(explicit string) (string, error) {
-	if p := strings.TrimSpace(explicit); p != "" {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p, nil
-		}
-		if resolved, err := exec.LookPath(p); err == nil {
-			return resolved, nil
-		}
-		return "", fmt.Errorf("%w: %q", ErrBrowserNotFound, p)
+	resolved, err := headlesscdp.DiscoverBinary(explicit, "XHS_BROWSER_BIN")
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrBrowserNotFound, err)
 	}
-	if envBin := strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")); envBin != "" {
-		if st, err := os.Stat(envBin); err == nil && !st.IsDir() {
-			return envBin, nil
-		}
-		if resolved, err := exec.LookPath(envBin); err == nil {
-			return resolved, nil
-		}
-	}
+	return resolved, nil
+}
 
-	var candidates []string
-	switch runtime.GOOS {
-	case "windows":
-		for _, envDir := range []string{
-			os.Getenv("PROGRAMFILES"),
-			os.Getenv("PROGRAMFILES(X86)"),
-			os.Getenv("LOCALAPPDATA"),
-		} {
-			if strings.TrimSpace(envDir) == "" {
-				continue
-			}
-			candidates = append(candidates,
-				filepath.Join(envDir, "Google", "Chrome", "Application", "chrome.exe"),
-				filepath.Join(envDir, "Microsoft", "Edge", "Application", "msedge.exe"),
-				filepath.Join(envDir, "Chromium", "Application", "chrome.exe"),
-			)
-		}
-		candidates = append(candidates,
-			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
-			`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
-		)
-	case "darwin":
-		candidates = append(candidates,
-			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-			"/Applications/Chromium.app/Contents/MacOS/Chromium",
-		)
-	default:
-		for _, binName := range []string{
-			"google-chrome",
-			"google-chrome-stable",
-			"chromium",
-			"chromium-browser",
-			"microsoft-edge",
-			"microsoft-edge-stable",
-		} {
-			if resolved, err := exec.LookPath(binName); err == nil {
-				return resolved, nil
-			}
-		}
-	}
+// IsBrowserRuntimeAvailable reports whether Xiaohongshu CDP features are backed by either
+// a configured external CDP endpoint (XHS_CDP_URL / BROWSER_CDP_URL) or a local headless binary.
+func IsBrowserRuntimeAvailable(browserBin, browserCDPURL string) bool {
+	return headlesscdp.IsRuntimeAvailable(browserBin, browserCDPURL, "XHS_BROWSER_BIN", "XHS_CDP_URL")
+}
 
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c, nil
-		}
+type xhsRemotePageAdapter struct {
+	sess *headlesscdp.RemoteSession
+}
+
+func mapXHSRemoteCDPError(err error) error {
+	if err == nil {
+		return nil
 	}
-	return "", ErrBrowserNotFound
+	if errors.Is(err, headlesscdp.ErrClosed) {
+		return ErrCDPClosed
+	}
+	return err
+}
+
+func (a *xhsRemotePageAdapter) Navigate(ctx context.Context, targetURL string) error {
+	if a == nil || a.sess == nil {
+		return ErrCDPClosed
+	}
+	return mapXHSRemoteCDPError(a.sess.Navigate(ctx, targetURL))
+}
+
+func (a *xhsRemotePageAdapter) EvalString(ctx context.Context, expression string, awaitPromise bool) (string, error) {
+	if a == nil || a.sess == nil {
+		return "", ErrCDPClosed
+	}
+	out, err := a.sess.EvalString(ctx, expression, awaitPromise)
+	return out, mapXHSRemoteCDPError(err)
+}
+
+func (a *xhsRemotePageAdapter) GetCookies(ctx context.Context, urls []string) ([]cdpCookie, error) {
+	if a == nil || a.sess == nil {
+		return nil, ErrCDPClosed
+	}
+	raw, err := a.sess.GetCookies(ctx, urls)
+	if err != nil {
+		return nil, mapXHSRemoteCDPError(err)
+	}
+	out := make([]cdpCookie, 0, len(raw))
+	for _, c := range raw {
+		out = append(out, cdpCookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     c.Path,
+			Expires:  c.Expires,
+			HTTPOnly: c.HTTPOnly,
+			Secure:   c.Secure,
+			SameSite: c.SameSite,
+		})
+	}
+	return out, nil
+}
+
+func (a *xhsRemotePageAdapter) SetCookies(ctx context.Context, cookies []cdpCookie) error {
+	if a == nil || a.sess == nil {
+		return ErrCDPClosed
+	}
+	conv := make([]headlesscdp.Cookie, 0, len(cookies))
+	for _, c := range cookies {
+		conv = append(conv, headlesscdp.Cookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     c.Path,
+			Expires:  c.Expires,
+			HTTPOnly: c.HTTPOnly,
+			Secure:   c.Secure,
+			SameSite: c.SameSite,
+		})
+	}
+	return mapXHSRemoteCDPError(a.sess.SetCookies(ctx, conv))
+}
+
+func (a *xhsRemotePageAdapter) Close() {
+	if a != nil && a.sess != nil {
+		a.sess.Close()
+	}
 }
 
 // cdpCookie represents a browser cookie transferred via CDP Network.getCookies / Network.setCookies.
@@ -195,27 +217,7 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 	}
 
 	proxyArgs, stripProxyEnv := resolveBrowserProxyArgs(browserProxy)
-	args := []string{
-		"--headless=new",
-		fmt.Sprintf("--remote-debugging-port=%d", port),
-		"--remote-debugging-address=127.0.0.1",
-		"--remote-allow-origins=*",
-		"--user-data-dir=" + profileDir,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-background-networking",
-		"--disable-crash-reporter",
-		"--disable-sync",
-		"--disable-extensions",
-		"--disable-popup-blocking",
-		"--disable-gpu",
-		"--mute-audio",
-		"--window-size=1440,900",
-		"--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-		"--disable-blink-features=AutomationControlled",
-	}
-	args = append(args, proxyArgs...)
-	args = append(args, initialURL)
+	args := headlesscdp.BuildLaunchArgs(binPath, port, profileDir, proxyArgs, "about:blank")
 
 	// Detach from caller's short request ctx so QR polling sessions survive across HTTP calls;
 	// explicit Close() or TTL reaper always terminates the subprocess tree.
@@ -262,6 +264,13 @@ func launchHeadlessCDP(ctx context.Context, browserBin, browserProxy, initialURL
 
 	_, _ = sess.Call(startCtx, "Page.enable", nil)
 	_, _ = sess.Call(startCtx, "Network.enable", nil)
+	_, _ = sess.Call(startCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": headlesscdp.StealthInitScript})
+	if trimmedURL := strings.TrimSpace(initialURL); trimmedURL != "" && trimmedURL != "about:blank" {
+		if navErr := sess.Navigate(startCtx, trimmedURL); navErr != nil {
+			sess.Close()
+			return nil, navErr
+		}
+	}
 	return sess, nil
 }
 

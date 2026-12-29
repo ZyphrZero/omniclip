@@ -42,7 +42,7 @@ tags:
   - name: "流式媒体代理"
     description: "零缓冲防盗链（403）流式代理，内置 SSRF 防护、Range/206 拖动播放与多平台自动 Referer 匹配"
   - name: "Web 扫码认证"
-    description: "抖音、小红书（本地无头浏览器 CDP）与哔哩哔哩（原生 Passport 接口免浏览器）Web 扫码登录、状态轮询、脱敏会话查询与退出登录"
+    description: "抖音、小红书（轻量 chrome-headless-shell / 外部 CDP 端点 / 本地无头浏览器）与哔哩哔哩、网易云音乐（原生官方接口免浏览器）Web 扫码登录、状态轮询、脱敏会话查询与退出登录"
   - name: "B 站高速下载"
     description: "哔哩哔哩服务端多线程分片断点续传下载引擎、FFmpeg / 纯 Go fMP4 双模式无损混流、附属资源提取与 jailed 成品文件下载"
 
@@ -543,7 +543,7 @@ paths:
         - "Web 扫码认证"
       summary: "创建平台 Web 登录二维码（GET）"
       description: |
-        生成目标平台 Web 登录二维码并返回带纯白静区的 PNG 图像（抖音、小红书通过纯 Go 标准库本地回环 CDP 驱动本机 Chrome / Chromium / Edge；哔哩哔哩与网易云音乐直连原生官方接口并由纯 Go 标准库生成标准 QR PNG，**无需本地浏览器**）。
+        生成目标平台 Web 登录二维码并返回带纯白静区的 PNG 图像（抖音、小红书通过纯 Go 标准库 CDP 客户端驱动轻量 `chrome-headless-shell`、外部轻量 CDP 端点或本机 Chrome / Edge；哔哩哔哩与网易云音乐直连原生官方接口并由纯 Go 标准库生成标准 QR PNG，**无需浏览器**）。
         - **支持平台**：`douyin`（别名 `dy`、`iesdouyin`）、`xiaohongshu`（别名 `xhs`、`xhsjx`、`rednote`）、`bilibili`（别名 `bili`、`b23`、`bili2233`）与 `netease`（别名 `wyy`、`music163`）；未实现扫码登录的已注册平台返回 `code: 400`，未知平台返回 `code: 404`。
         - **有效期（`expires_in`）**：抖音待扫码默认 **65 秒**（对齐抖音约 60s 换码周期），小红书待扫码默认 **300 秒**，哔哩哔哩与网易云音乐待扫码默认 **180 秒**；扫码进入 `scanned` 后均自动续期/保障至少 `60 秒` 供手机端确认。
         - **安全与限流**：响应固定携带 `Cache-Control: no-store, no-cache, must-revalidate` 与 `Pragma: no-cache`；开启限流时额外受专用 `0.2 RPS / Burst 3` 防滥用限流保护（触发时返回 `Retry-After: 5` 与 HTTP `200` + `code: 429`）；未配置 `API_KEY` 时不下发 `Access-Control-Allow-Origin: *` 并以 HTTP `403` 拦截 `Sec-Fetch-Site: cross-site` 或异源/跨端口/空 `Origin` 跨站请求。
@@ -4383,7 +4383,7 @@ components:
           example: "2026-12-20 20:01:00"
         browser_available:
           type: boolean
-          description: "服务端本机是否检测到可用的 Chrome / Chromium / Edge 无头浏览器（哔哩哔哩与网易云音乐走原生官方接口免浏览器，固定为 `true`）"
+          description: "服务端是否具备可用的无头 CDP 运行时（已配置合法的外部 `*_CDP_URL` / `BROWSER_CDP_URL` 或本机检测到轻量 `chrome-headless-shell` / Chrome / Edge；哔哩哔哩与网易云音乐走原生官方接口免浏览器，固定为 `true`）"
           example: true
 
     AuthSessionResponse:

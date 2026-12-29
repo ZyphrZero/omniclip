@@ -38,14 +38,18 @@ func RunServer(ctx context.Context, onListen func(addr string)) error {
 	cfg := ConfigFromEnv()
 	httpClient := httpx.NewDefaultClient()
 	reg := NewDefaultRegistryWithOptions(httpClient, RegistryOptions{
+		BrowserBin:              cfg.BrowserBin,
+		BrowserCDPURL:           cfg.BrowserCDPURL,
 		EnableXHSBrowserAuth:    true,
 		XHSSessionDir:           cfg.XHSSessionDir,
 		XHSBrowserBin:           cfg.XHSBrowserBin,
 		XHSBrowserProxy:         cfg.XHSBrowserProxy,
+		XHSBrowserCDPURL:        cfg.XHSBrowserCDPURL,
 		EnableDouyinBrowserAuth: true,
 		DouyinSessionDir:        cfg.DouyinSessionDir,
 		DouyinBrowserBin:        cfg.DouyinBrowserBin,
 		DouyinBrowserProxy:      cfg.DouyinBrowserProxy,
+		DouyinBrowserCDPURL:     cfg.DouyinBrowserCDPURL,
 		EnableBilibiliQRAuth:    true,
 		BilibiliSessionDir:      cfg.BilibiliSessionDir,
 		EnableNeteaseQRAuth:     true,

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ZyphrZero/omniclip/internal/contract"
+	"github.com/ZyphrZero/omniclip/internal/headlesscdp"
 )
 
 const (
@@ -79,7 +80,18 @@ type browserPageHandle interface {
 type browserLauncherFunc func(ctx context.Context, browserBin, initialURL string) (browserPageHandle, error)
 
 func newDefaultBrowserLauncher(browserProxy string) browserLauncherFunc {
+	return newDefaultBrowserLauncherWithCDP(browserProxy, "")
+}
+
+func newDefaultBrowserLauncherWithCDP(browserProxy, browserCDPURL string) browserLauncherFunc {
 	return func(ctx context.Context, browserBin, initialURL string) (browserPageHandle, error) {
+		if cdpEndpoint := headlesscdp.ResolveConfiguredCDPURL(browserCDPURL, "XHS_CDP_URL"); cdpEndpoint != "" {
+			remoteSess, err := headlesscdp.ConnectRemotePage(ctx, cdpEndpoint, initialURL)
+			if err != nil {
+				return nil, mapXHSRemoteCDPError(err)
+			}
+			return &xhsRemotePageAdapter{sess: remoteSess}, nil
+		}
 		return launchHeadlessCDP(ctx, browserBin, browserProxy, initialURL)
 	}
 }
@@ -167,26 +179,32 @@ func closePagesSynchronously(pages []browserPageHandle, timeout time.Duration) {
 }
 
 type qrAuthCoordinator struct {
-	mu         sync.Mutex
-	browserBin string
-	launcher   browserLauncherFunc
-	store      *SessionStore
-	createSem  chan struct{}
-	closed     bool
-	flows      map[string]*activeQRFlow
-	order      []string
+	mu            sync.Mutex
+	browserBin    string
+	browserCDPURL string
+	launcher      browserLauncherFunc
+	store         *SessionStore
+	createSem     chan struct{}
+	closed        bool
+	flows         map[string]*activeQRFlow
+	order         []string
 }
 
 func newQRAuthCoordinator(browserBin, browserProxy string, store *SessionStore, launcher browserLauncherFunc) *qrAuthCoordinator {
+	return newQRAuthCoordinatorWithCDP(browserBin, browserProxy, "", store, launcher)
+}
+
+func newQRAuthCoordinatorWithCDP(browserBin, browserProxy, browserCDPURL string, store *SessionStore, launcher browserLauncherFunc) *qrAuthCoordinator {
 	if launcher == nil {
-		launcher = newDefaultBrowserLauncher(browserProxy)
+		launcher = newDefaultBrowserLauncherWithCDP(browserProxy, browserCDPURL)
 	}
 	return &qrAuthCoordinator{
-		browserBin: browserBin,
-		launcher:   launcher,
-		store:      store,
-		createSem:  make(chan struct{}, maxConcurrentQRCreates),
-		flows:      make(map[string]*activeQRFlow),
+		browserBin:    browserBin,
+		browserCDPURL: strings.TrimSpace(browserCDPURL),
+		launcher:      launcher,
+		store:         store,
+		createSem:     make(chan struct{}, maxConcurrentQRCreates),
+		flows:         make(map[string]*activeQRFlow),
 	}
 }
 
@@ -271,7 +289,7 @@ func (m *qrAuthCoordinator) CreateQRCode(ctx context.Context, opts QRCodeCreateO
 	page, err := m.launcher(ctx, m.browserBin, initURL)
 	if err != nil {
 		if errors.Is(err, ErrBrowserNotFound) {
-			return nil, contract.WrapError(contract.CodeInternalError, "未检测到本机 Chrome/Edge 浏览器，请安装浏览器或配置 XHS_BROWSER_BIN", err)
+			return nil, contract.WrapError(contract.CodeInternalError, "未检测到可用无头浏览器，请安装轻量 chrome-headless-shell / Chrome 或配置 XHS_BROWSER_BIN / XHS_CDP_URL", err)
 		}
 		return nil, contract.WrapError(contract.CodeInternalError, "启动无头浏览器生成二维码失败", err)
 	}
@@ -529,7 +547,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 			ExpiresIn: 0,
 		}
 		if f.finalStatus == "confirmed" && m.store != nil {
-			info := m.store.Info(m.browserBin)
+			info := m.store.InfoWithCDP(m.browserBin, m.browserCDPURL)
 			res.Session = &info
 		}
 		return res, nil
@@ -691,7 +709,7 @@ func (m *qrAuthCoordinator) GetQRCodeStatus(ctx context.Context, sessionID strin
 		}
 		pageToClose = f.detachBrowserLocked()
 
-		info := m.store.Info(m.browserBin)
+		info := m.store.InfoWithCDP(m.browserBin, m.browserCDPURL)
 		return &QRCodeStatusResult{
 			SessionID: f.sessionID,
 			QRID:      f.qrID,

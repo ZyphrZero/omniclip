@@ -173,18 +173,23 @@ cd web && npm install && npm run lint && npm run build
 | `TWITTER_COOKIE` / `X_COOKIE` | `twitter` | 公开单推文免填 / 进阶功能必填 | X (Twitter) 登录 Cookie（需含 `auth_token` 与 `ct0`，兼容 `auth_token=...; ct0=...` 字符串及直接传入 Netscape `cookies.txt` 文本）；配置后通过纯 Go `X-Client-Transaction-ID` 签名引擎解锁年龄敏感推文、`include_comments=1` 推文回复与配图/视频提取、用户主页时间线（`media` / `retweet` / `highlights` / `likes`）、用户资料（`profile`）与标签高级搜索（`search` / `media_latest`）。凭据严格限制在 `x.com` / `twitter.com` / `api.x.com` / `api.twitter.com`，绝不发往 `t.co` 或 `*.twimg.com` |
 | `TWITTER_PROXY` / `X_PROXY` | `twitter` | 可选（默认 `system`） | 严格限定在 X 官方域名（`x.com`、`twitter.com`、`t.co`、`twimg.com`）的出站代理：`system`（默认自动读取 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，未设置时自动直连）、`direct`/`off`（强制直连）或显式 `http(s)://`/`socks5://` 代理地址（其余平台与非 X 代理流量保持 `Proxy: nil` + SSRF IP 锁定） |
 
-### 3. Web 扫码登录与无头浏览器配置（抖音 / 小红书 / 哔哩哔哩 / 网易云音乐）
+### 3. Web 扫码登录与轻量无头 CDP 配置（抖音 / 小红书 / 哔哩哔哩 / 网易云音乐）
 
-> **零额外依赖**：抖音与小红书 Web 扫码登录通过纯 Go 标准库 RFC 6455 本地回环 CDP 客户端驱动本机已安装的 Chrome / Chromium / Edge；**哔哩哔哩与网易云音乐直接对接官方原生二维码接口并由纯 Go 标准库渲染 PNG，无需本机浏览器即可使用**。默认单作品解析**不启动浏览器**；持久化会话文件均以 `0700` 目录 + `0600` 原子替换保存在用户配置目录（绝不写入代码仓库，且 API 响应与日志永不暴露原始 Cookie 值）。
+> **轻量无头 & 零本地浏览器双支持**：抖音与小红书 Web 扫码登录及同源签名抓取通过纯 Go 标准库 RFC 6455 CDP 客户端运行，**无需安装数百 MB 的完整桌面版 Chromium/Chrome**——支持自动优先探测独立轻量的 **`chrome-headless-shell`** 二进制（自动切换 `--headless` 参数并注入基础环境特征），也支持通过 **`BROWSER_CDP_URL`** 直连外部常驻轻量无头服务（如 `chromedp/headless-shell` 容器，使用 `BrowserContext` 无痕隔离且结束后自动销毁上下文，OmniClip 本机零浏览器文件）。**哔哩哔哩与网易云音乐直接对接官方原生二维码接口并由纯 Go 标准库渲染 PNG，无需任何无头运行时**。默认单作品解析**不启动浏览器**；持久化会话文件均以 `0700` 目录 + `0600` 原子替换保存。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `BROWSER_BIN` | 自动优先探测轻量 `chrome-headless-shell`，回退 Chrome / Edge | 全局无头浏览器可执行文件路径（被平台级 `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` 覆盖） |
+| `BROWSER_CDP_URL` | 空（使用本机无头二进制） | 全局外部轻量 CDP 端点（如 `http://127.0.0.1:9222`、Docker 内网 `http://headless-shell:9222` 或加密 `wss://...`；明文 `http`/`ws` 严格限制在回环或 RFC1918/ULA 私网 IP） |
+| `BROWSER_NO_SANDBOX` | Linux `uid=0` 自动开启，其余关闭 | 显式控制本地无头子进程是否附加 `--no-sandbox`（`true`/`false`） |
 | `DOUYIN_SESSION_DIR` | `<UserConfigDir>/omniclip/douyin` | 抖音 Web 扫码登录会话（`web_session.json`）本地持久化目录（回退至 `<TempDir>/omniclip_sessions/douyin`） |
-| `DOUYIN_BROWSER_BIN` | 自动探测本机 Chrome / Chromium / Edge | 指定抖音扫码登录与评论分页抓取使用的浏览器可执行文件路径 |
-| `DOUYIN_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 抖音无头浏览器代理模式：`""`/`direct`（剥离代理环境变量直连）、`system`（跟随系统代理）或显式代理 URL |
+| `DOUYIN_BROWSER_BIN` | 继承 `BROWSER_BIN` 或自动探测 | 单独指定抖音使用的轻量 `chrome-headless-shell` / 浏览器路径 |
+| `DOUYIN_CDP_URL` | 继承 `BROWSER_CDP_URL` | 单独指定抖音连接的外部轻量 CDP 端点 URL |
+| `DOUYIN_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 抖音本地无头进程代理模式：`""`/`direct`（剥离代理环境变量直连）、`system`（跟随系统代理）或显式代理 URL |
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | 小红书 Web 扫码登录会话本地持久化目录 |
-| `XHS_BROWSER_BIN` | 自动探测本机 Chrome / Chromium / Edge | 指定小红书扫码登录与登录态评论抓取使用的浏览器可执行文件路径 |
-| `XHS_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 小红书无头浏览器代理模式：`""`/`direct`、`system` 或显式代理 URL |
+| `XHS_BROWSER_BIN` | 继承 `BROWSER_BIN` 或自动探测 | 单独指定小红书使用的轻量 `chrome-headless-shell` / 浏览器路径 |
+| `XHS_CDP_URL` | 继承 `BROWSER_CDP_URL` | 单独指定小红书连接的外部轻量 CDP 端点 URL |
+| `XHS_BROWSER_PROXY` | 空 / `direct`（默认 `--no-proxy-server` 直连） | 小红书本地无头进程代理模式：`""`/`direct`、`system` 或显式代理 URL |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩 Web 扫码登录会话（`web_session.json`）本地持久化目录（原生官方接口，无需配置浏览器） |
 | `NETEASE_SESSION_DIR` | `<UserConfigDir>/omniclip/netease` | 网易云音乐扫码登录会话（`web_session.json`）本地持久化目录（原生 EAPI 接口，无需配置浏览器） |
 

@@ -1791,6 +1791,75 @@ func TestSecurityE2E_TwitterCredentialIsolationShortLinkAndOndemand(t *testing.T
 	}
 }
 
+func TestSecurityRegression_ExternalCDPEndpointSafetyAndEnvWiring(t *testing.T) {
+	t.Setenv("BROWSER_BIN", "/opt/chrome-headless-shell/chrome-headless-shell")
+	t.Setenv("BROWSER_CDP_URL", "http://127.0.0.1:9222")
+	t.Setenv("DOUYIN_BROWSER_BIN", "")
+	t.Setenv("DOUYIN_CDP_URL", "")
+	t.Setenv("XHS_BROWSER_BIN", "/custom/xhs-headless-shell")
+	t.Setenv("XHS_CDP_URL", "http://172.18.0.10:9222")
+
+	cfg := ConfigFromEnv()
+	if cfg.DouyinBrowserBin != "/opt/chrome-headless-shell/chrome-headless-shell" ||
+		cfg.DouyinBrowserCDPURL != "http://127.0.0.1:9222" ||
+		cfg.XHSBrowserBin != "/custom/xhs-headless-shell" ||
+		cfg.XHSBrowserCDPURL != "http://172.18.0.10:9222" {
+		t.Fatalf("unexpected BROWSER_BIN / BROWSER_CDP_URL inheritance in ConfigFromEnv: %+v", cfg)
+	}
+
+	// Clear env vars so explicit RegistryOptions control endpoint resolution hermetically.
+	t.Setenv("BROWSER_BIN", "")
+	t.Setenv("BROWSER_CDP_URL", "")
+	t.Setenv("XHS_BROWSER_BIN", "")
+	t.Setenv("XHS_CDP_URL", "")
+
+	// Misconfigured public plaintext ws:// endpoint carrying embedded credentials + metadata IP on XHS:
+	// 1) /session must report browser_available:false (fail-closed)
+	// 2) /qrcode/create must block the connection locally and NEVER echo embedded tokens/passwords in JSON responses.
+	reg := NewDefaultRegistryWithOptions(nil, RegistryOptions{
+		EnableDouyinBrowserAuth: true,
+		DouyinSessionDir:        t.TempDir(),
+		DouyinBrowserBin:        "/nonexistent/headless-shell",
+		DouyinBrowserCDPURL:     "ws://cdpuser:TopSecretCDPPass!@8.8.8.8:9222/devtools/browser/1?token=TopSecretCDPToken!",
+		EnableXHSBrowserAuth:    true,
+		XHSSessionDir:           t.TempDir(),
+		XHSBrowserBin:           "/nonexistent/headless-shell",
+		XHSBrowserCDPURL:        "http://169.254.169.254:9222?key=MetadataLeakSecret!",
+	})
+	srv, err := New(Dependencies{
+		Config:   Config{RateLimitRPS: -1},
+		Registry: reg,
+		Logger:   newSilentLogger(),
+	})
+	if err != nil {
+		t.Fatalf("server.New failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	h := srv.Handler()
+
+	for _, platform := range []string{"douyin", "xiaohongshu"} {
+		sessReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/"+platform+"/session", nil)
+		sessRec := httptest.NewRecorder()
+		h.ServeHTTP(sessRec, sessReq)
+		if !strings.Contains(sessRec.Body.String(), `"browser_available":false`) {
+			t.Fatalf("expected unsafe %s CDP_URL to report browser_available:false, got %s", platform, sessRec.Body.String())
+		}
+
+		createReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/"+platform+"/qrcode/create", nil)
+		createRec := httptest.NewRecorder()
+		h.ServeHTTP(createRec, createReq)
+		body := createRec.Body.String()
+		if !strings.Contains(body, `"code":500`) || !strings.Contains(body, `"data":[]`) {
+			t.Fatalf("expected unsafe %s CDP_URL qrcode/create to fail with 3.0 500 error, got %s", platform, body)
+		}
+		for _, secret := range []string{"TopSecretCDPPass!", "TopSecretCDPToken!", "MetadataLeakSecret!"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("CDP error response leaked secret %q in body: %s", secret, body)
+			}
+		}
+	}
+}
+
 func base64EncodedLen(n int) int {
 	return (n + 2) / 3 * 4
 }

@@ -59,6 +59,7 @@ type Options struct {
 	SessionDir           string
 	BrowserBin           string
 	BrowserProxy         string // "" / "direct" (default: --no-proxy-server), "system", or explicit proxy URL
+	BrowserCDPURL        string // optional external lightweight CDP endpoint (http/https/ws/wss)
 	BrowserLauncher      browserLauncherFunc
 }
 
@@ -74,6 +75,7 @@ type Parser struct {
 	enableBrowserAuth    bool
 	browserBin           string
 	browserProxy         string
+	browserCDPURL        string
 	browserLauncher      browserLauncherFunc
 	sessionStore         *SessionStore
 	qrAuth               *qrAuthCoordinator
@@ -113,7 +115,7 @@ func NewWithOptions(opts Options) *Parser {
 	}
 	var qrAuth *qrAuthCoordinator
 	if opts.EnableBrowserAuth {
-		qrAuth = newQRAuthCoordinatorWithLauncher(sessionStore, opts.BrowserBin, opts.BrowserProxy, opts.BrowserLauncher)
+		qrAuth = newQRAuthCoordinatorWithCDP(sessionStore, opts.BrowserBin, opts.BrowserProxy, opts.BrowserCDPURL, opts.BrowserLauncher)
 	}
 
 	return &Parser{
@@ -126,6 +128,7 @@ func NewWithOptions(opts Options) *Parser {
 		enableBrowserAuth:    opts.EnableBrowserAuth,
 		browserBin:           strings.TrimSpace(opts.BrowserBin),
 		browserProxy:         strings.TrimSpace(opts.BrowserProxy),
+		browserCDPURL:        strings.TrimSpace(opts.BrowserCDPURL),
 		browserLauncher:      opts.BrowserLauncher,
 		sessionStore:         sessionStore,
 		qrAuth:               qrAuth,
@@ -185,17 +188,18 @@ func (p *Parser) GetAuthQRCodeImage(sessionID string) ([]byte, error) {
 func (p *Parser) GetAuthSession() any {
 	if p == nil || p.sessionStore == nil {
 		bin := ""
+		cdpURL := ""
 		if p != nil {
 			bin = p.browserBin
+			cdpURL = p.browserCDPURL
 		}
-		_, binErr := findBrowserBinary(bin)
 		return AuthSessionInfo{
 			Scopes:           []string{},
 			CookieNames:      []string{},
-			BrowserAvailable: binErr == nil,
+			BrowserAvailable: IsBrowserRuntimeAvailable(bin, cdpURL),
 		}
 	}
-	return p.sessionStore.Info(p.browserBin)
+	return p.sessionStore.InfoWithCDP(p.browserBin, p.browserCDPURL)
 }
 
 // LogoutAuthSession clears active QR browser flows, in-memory Web credentials, and persisted disk session files.
@@ -228,18 +232,19 @@ func (p *Parser) buildCommentBrowserEval(cdpCookies []CDPCookie) CommentBrowserE
 	if p == nil {
 		return nil
 	}
-	if !p.enableBrowserAuth && p.browserLauncher == nil && strings.TrimSpace(p.browserBin) == "" {
+	if !p.enableBrowserAuth && p.browserLauncher == nil && strings.TrimSpace(p.browserBin) == "" && strings.TrimSpace(p.browserCDPURL) == "" {
 		return nil
 	}
 	return func(evalCtx context.Context, targetURL, cookieHeader, asyncJSExpr string) (string, error) {
 		return EvalInDouyinPage(evalCtx, CDPEvalConfig{
-			BrowserBin:   p.browserBin,
-			BrowserProxy: p.browserProxy,
-			TargetURL:    targetURL,
-			CookieHeader: cookieHeader,
-			Cookies:      cdpCookies,
-			EvalJS:       asyncJSExpr,
-			Launcher:     p.browserLauncher,
+			BrowserBin:    p.browserBin,
+			BrowserProxy:  p.browserProxy,
+			BrowserCDPURL: p.browserCDPURL,
+			TargetURL:     targetURL,
+			CookieHeader:  cookieHeader,
+			Cookies:       cdpCookies,
+			EvalJS:        asyncJSExpr,
+			Launcher:      p.browserLauncher,
 		})
 	}
 }

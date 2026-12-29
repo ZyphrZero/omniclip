@@ -184,9 +184,9 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | `TWITTER_PROXY`（或 `X_PROXY`） | X (Twitter) | 仅作用于 X 官方主域与 `twimg.com` 的出站代理：默认 `system`（自动读取 `HTTPS_PROXY`/`HTTP_PROXY`），支持 `direct` 强制直连或显式 `http(s)://`/`socks5://` 代理 |
 | `WEIBO_COOKIE`、`KUAISHOU_COOKIE`、`TOUTIAO_COOKIE`、`JIMENG_COOKIE` | 对应平台 | 可选备用 Cookie |
 
-### 扫码登录与浏览器
+### 扫码登录与轻量无头运行时
 
-抖音与小红书扫码登录通过标准库实现的 CDP 客户端驱动本机浏览器，不需要 Node.js 或 Playwright；哔哩哔哩与网易云音乐直连原生官方接口并用纯标准库生成二维码，无需浏览器。普通单作品解析不会启动浏览器。
+抖音与小红书扫码登录通过纯标准库 CDP 客户端驱动轻量无头运行时（优先自动探测独立轻量的 `chrome-headless-shell`，也支持通过 `BROWSER_CDP_URL` 直连外部 `chromedp/headless-shell` 等轻量无头容器实现本机零浏览器部署，无需完整桌面版 Chromium、Node.js 或 Playwright）；哔哩哔哩与网易云音乐直连原生官方接口并用纯标准库生成二维码，无需浏览器。普通单作品解析不会启动无头会话。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -194,8 +194,9 @@ go build -trimpath -ldflags="-s -w" -o dist/omniclip.exe ./cmd/omniclip
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | 小红书会话保存目录 |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | 哔哩哔哩会话保存目录（原生接口，无需浏览器） |
 | `NETEASE_SESSION_DIR` | `<UserConfigDir>/omniclip/netease` | 网易云音乐会话保存目录（原生接口，无需浏览器） |
-| `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | 自动探测 | 指定浏览器可执行文件路径 |
-| `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | 浏览器代理：`direct`、`system` 或代理 URL |
+| `BROWSER_BIN` / `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | 自动优先探测 `chrome-headless-shell` | 指定轻量无头壳或浏览器可执行文件路径 |
+| `BROWSER_CDP_URL` / `DOUYIN_CDP_URL` / `XHS_CDP_URL` | 空 | 直连外部轻量 CDP 端点（如 `http://127.0.0.1:9222` 或 `http://headless-shell:9222`，本机免装浏览器） |
+| `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | 本地无头进程代理：`direct`、`system` 或代理 URL |
 
 ### B 站高速下载引擎
 

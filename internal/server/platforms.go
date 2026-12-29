@@ -26,14 +26,18 @@ import (
 // RegistryOptions configures optional stateful capabilities (such as Xiaohongshu, Douyin, Bilibili,
 // and NetEase Cloud Music Web QR login and local session persistence) for built-in platform parsers.
 type RegistryOptions struct {
+	BrowserBin              string
+	BrowserCDPURL           string
 	EnableXHSBrowserAuth    bool
 	XHSSessionDir           string
 	XHSBrowserBin           string
 	XHSBrowserProxy         string
+	XHSBrowserCDPURL        string
 	EnableDouyinBrowserAuth bool
 	DouyinSessionDir        string
 	DouyinBrowserBin        string
 	DouyinBrowserProxy      string
+	DouyinBrowserCDPURL     string
 	EnableBilibiliQRAuth    bool
 	BilibiliSessionDir      string
 	EnableNeteaseQRAuth     bool
@@ -57,12 +61,30 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 		twitterClient = httpx.NewHostScopedProxyClient(opts.TwitterProxy, httpx.IsTwitterOutboundHost)
 	}
 
+	dyBin := strings.TrimSpace(opts.DouyinBrowserBin)
+	if dyBin == "" {
+		dyBin = strings.TrimSpace(opts.BrowserBin)
+	}
+	dyCDP := strings.TrimSpace(opts.DouyinBrowserCDPURL)
+	if dyCDP == "" {
+		dyCDP = strings.TrimSpace(opts.BrowserCDPURL)
+	}
+	xhsBin := strings.TrimSpace(opts.XHSBrowserBin)
+	if xhsBin == "" {
+		xhsBin = strings.TrimSpace(opts.BrowserBin)
+	}
+	xhsCDP := strings.TrimSpace(opts.XHSBrowserCDPURL)
+	if xhsCDP == "" {
+		xhsCDP = strings.TrimSpace(opts.BrowserCDPURL)
+	}
+
 	dyParser := douyin.NewWithOptions(douyin.Options{
 		Client:            client,
 		EnableBrowserAuth: opts.EnableDouyinBrowserAuth,
 		SessionDir:        opts.DouyinSessionDir,
-		BrowserBin:        opts.DouyinBrowserBin,
+		BrowserBin:        dyBin,
 		BrowserProxy:      opts.DouyinBrowserProxy,
+		BrowserCDPURL:     dyCDP,
 	})
 
 	reg := registry.New()
@@ -71,8 +93,9 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 			Client:            client,
 			SessionStore:      dyParser.SessionStore(),
 			EnableBrowserAuth: opts.EnableDouyinBrowserAuth,
-			BrowserBin:        opts.DouyinBrowserBin,
+			BrowserBin:        dyBin,
 			BrowserProxy:      opts.DouyinBrowserProxy,
+			BrowserCDPURL:     dyCDP,
 		}),
 		dyParser,
 		kuaishou.New(client),
@@ -80,8 +103,9 @@ func NewDefaultRegistryWithOptions(client *httpx.Client, opts RegistryOptions) *
 			Client:            client,
 			EnableBrowserAuth: opts.EnableXHSBrowserAuth,
 			SessionDir:        opts.XHSSessionDir,
-			BrowserBin:        opts.XHSBrowserBin,
+			BrowserBin:        xhsBin,
 			BrowserProxy:      opts.XHSBrowserProxy,
+			BrowserCDPURL:     xhsCDP,
 		}),
 		bilibili.NewWithOptions(bilibili.Options{
 			Client:       client,

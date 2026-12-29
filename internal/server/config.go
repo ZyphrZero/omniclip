@@ -41,18 +41,26 @@ type Config struct {
 	ProxyWhitelistFile string
 	// ProxyAllowedSuffixes optionally specifies comma-separated domain suffixes allowed by the proxy (env: PROXY_ALLOWED_SUFFIXES).
 	ProxyAllowedSuffixes []string
+	// BrowserBin sets a global fallback local headless-shell/Chrome binary path (env: BROWSER_BIN).
+	BrowserBin string
+	// BrowserCDPURL sets a global fallback external lightweight CDP endpoint URL (env: BROWSER_CDP_URL).
+	BrowserCDPURL string
 	// XHSSessionDir overrides the restricted local directory for persisted Xiaohongshu Web sessions (env: XHS_SESSION_DIR).
 	XHSSessionDir string
-	// XHSBrowserBin overrides the local Chrome/Chromium/Edge binary path for Xiaohongshu Web QR login (env: XHS_BROWSER_BIN).
+	// XHSBrowserBin overrides the local headless-shell/Chrome binary path for Xiaohongshu Web QR login (env: XHS_BROWSER_BIN, fallback: BROWSER_BIN).
 	XHSBrowserBin string
 	// XHSBrowserProxy controls headless Chrome proxy mode: ""/"direct" (default: --no-proxy-server), "system", or explicit proxy URL (env: XHS_BROWSER_PROXY).
 	XHSBrowserProxy string
+	// XHSBrowserCDPURL overrides the external lightweight CDP endpoint URL for Xiaohongshu (env: XHS_CDP_URL, fallback: BROWSER_CDP_URL).
+	XHSBrowserCDPURL string
 	// DouyinSessionDir overrides the restricted local directory for persisted Douyin Web sessions (env: DOUYIN_SESSION_DIR).
 	DouyinSessionDir string
-	// DouyinBrowserBin overrides the local Chrome/Chromium/Edge binary path for Douyin Web QR login and comment fetching (env: DOUYIN_BROWSER_BIN).
+	// DouyinBrowserBin overrides the local headless-shell/Chrome binary path for Douyin Web QR login and comment fetching (env: DOUYIN_BROWSER_BIN, fallback: BROWSER_BIN).
 	DouyinBrowserBin string
 	// DouyinBrowserProxy controls headless Chrome proxy mode for Douyin: ""/"direct" (default: --no-proxy-server), "system", or explicit proxy URL (env: DOUYIN_BROWSER_PROXY).
 	DouyinBrowserProxy string
+	// DouyinBrowserCDPURL overrides the external lightweight CDP endpoint URL for Douyin (env: DOUYIN_CDP_URL, fallback: BROWSER_CDP_URL).
+	DouyinBrowserCDPURL string
 	// BilibiliSessionDir overrides the restricted local directory for persisted Bilibili Web sessions (env: BILIBILI_SESSION_DIR).
 	BilibiliSessionDir string
 	// NeteaseSessionDir overrides the restricted local directory for persisted NetEase Cloud Music sessions (env: NETEASE_SESSION_DIR).
@@ -189,6 +197,25 @@ func ConfigFromEnv() Config {
 		twitterProxy = "system"
 	}
 
+	browserBin := strings.TrimSpace(os.Getenv("BROWSER_BIN"))
+	browserCDPURL := strings.TrimSpace(os.Getenv("BROWSER_CDP_URL"))
+	xhsBrowserBin := strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN"))
+	if xhsBrowserBin == "" {
+		xhsBrowserBin = browserBin
+	}
+	xhsBrowserCDPURL := strings.TrimSpace(os.Getenv("XHS_CDP_URL"))
+	if xhsBrowserCDPURL == "" {
+		xhsBrowserCDPURL = browserCDPURL
+	}
+	douyinBrowserBin := strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN"))
+	if douyinBrowserBin == "" {
+		douyinBrowserBin = browserBin
+	}
+	douyinBrowserCDPURL := strings.TrimSpace(os.Getenv("DOUYIN_CDP_URL"))
+	if douyinBrowserCDPURL == "" {
+		douyinBrowserCDPURL = browserCDPURL
+	}
+
 	return Config{
 		Addr:                              addr,
 		APIKey:                            strings.TrimSpace(os.Getenv("API_KEY")),
@@ -201,12 +228,16 @@ func ConfigFromEnv() Config {
 		TrustProxyHeaders:                 trustProxy,
 		ProxyWhitelistFile:                strings.TrimSpace(os.Getenv("PROXY_WHITELIST_FILE")),
 		ProxyAllowedSuffixes:              suffixes,
+		BrowserBin:                        browserBin,
+		BrowserCDPURL:                     browserCDPURL,
 		XHSSessionDir:                     xhsSessionDir,
-		XHSBrowserBin:                     strings.TrimSpace(os.Getenv("XHS_BROWSER_BIN")),
+		XHSBrowserBin:                     xhsBrowserBin,
 		XHSBrowserProxy:                   strings.TrimSpace(os.Getenv("XHS_BROWSER_PROXY")),
+		XHSBrowserCDPURL:                  xhsBrowserCDPURL,
 		DouyinSessionDir:                  douyinSessionDir,
-		DouyinBrowserBin:                  strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_BIN")),
+		DouyinBrowserBin:                  douyinBrowserBin,
 		DouyinBrowserProxy:                strings.TrimSpace(os.Getenv("DOUYIN_BROWSER_PROXY")),
+		DouyinBrowserCDPURL:               douyinBrowserCDPURL,
 		BilibiliSessionDir:                bilibiliSessionDir,
 		NeteaseSessionDir:                 neteaseSessionDir,
 		BilibiliDownloadDir:               biliDownloadDir,

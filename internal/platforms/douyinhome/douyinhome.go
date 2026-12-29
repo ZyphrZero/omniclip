@@ -63,6 +63,7 @@ type Options struct {
 	EnableBrowserAuth   bool
 	BrowserBin          string
 	BrowserProxy        string
+	BrowserCDPURL       string
 	BrowserEval         BrowserEvalFunc
 }
 
@@ -78,6 +79,7 @@ type Parser struct {
 	enableBrowserAuth   bool
 	browserBin          string
 	browserProxy        string
+	browserCDPURL       string
 	browserEval         BrowserEvalFunc
 }
 
@@ -123,6 +125,7 @@ func NewWithOptions(opts Options) *Parser {
 		enableBrowserAuth:   opts.EnableBrowserAuth,
 		browserBin:          strings.TrimSpace(opts.BrowserBin),
 		browserProxy:        strings.TrimSpace(opts.BrowserProxy),
+		browserCDPURL:       strings.TrimSpace(opts.BrowserCDPURL),
 		browserEval:         opts.BrowserEval,
 	}
 }
@@ -578,7 +581,7 @@ func (p *Parser) fetchUserWorks(ctx context.Context, secUID string, req *registr
 					return items, hm, cur, cdpErr
 				}
 				if status == http.StatusForbidden && strings.Contains(string(body), "ArgusSecurityPlugin") {
-					return nil, false, maxCursor, contract.ErrInternal("抖音主页接口需要浏览器同源签名（ArgusSecurityPlugin 拦截），请确认服务端本机已安装 Chrome / Edge / Chromium")
+					return nil, false, maxCursor, contract.ErrInternal("抖音主页接口需要浏览器同源签名（ArgusSecurityPlugin 拦截），请安装轻量 chrome-headless-shell / Chrome 或配置 DOUYIN_CDP_URL")
 				}
 				return nil, false, maxCursor, contract.ErrUnauthorized("抖音 Cookie 已失效或受风控拦截，请更新 Cookie")
 			}
@@ -675,7 +678,7 @@ func (p *Parser) canUseBrowserEval() bool {
 	if p == nil {
 		return false
 	}
-	return p.browserEval != nil || p.enableBrowserAuth || p.browserBin != ""
+	return p.browserEval != nil || p.enableBrowserAuth || p.browserBin != "" || p.browserCDPURL != ""
 }
 
 func (p *Parser) hasExplicitRequestCookie(req *registry.ParseRequest) bool {
@@ -765,7 +768,7 @@ func mapHomeCDPEvalError(ctx context.Context, err error) error {
 		return contract.WrapError(contract.CodeTooManyRequests, "触发抖音安全验证拦截，请稍后重试", err)
 	}
 	if errors.Is(err, douyin.ErrBrowserNotFound) {
-		return contract.WrapError(contract.CodeInternalError, "服务端未找到可用 Chrome / Edge / Chromium 浏览器，无法完成抖音主页同源签名请求", err)
+		return contract.WrapError(contract.CodeInternalError, "服务端未找到可用无头浏览器（轻量 chrome-headless-shell / Chrome 或 DOUYIN_CDP_URL），无法完成抖音主页同源签名请求", err)
 	}
 	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && ctx.Err() == context.DeadlineExceeded) {
 		return contract.WrapError(contract.CodeGatewayTimeout, "抖音主页浏览器签名拉取超时，请稍后重试", err)
@@ -975,12 +978,13 @@ func (p *Parser) fetchUserWorksViaCDP(
 			rawWorks       string
 		)
 		err := douyin.WithDouyinCDPPage(evalCtx, douyin.CDPSessionConfig{
-			BrowserBin:   p.browserBin,
-			BrowserProxy: p.browserProxy,
-			CookieURL:    searchPageURL,
-			CookieHeader: cookieHeader,
-			Cookies:      cdpCookies,
-			PreNavScript: jsDouyinSearchResponseObserver,
+			BrowserBin:    p.browserBin,
+			BrowserProxy:  p.browserProxy,
+			BrowserCDPURL: p.browserCDPURL,
+			CookieURL:     searchPageURL,
+			CookieHeader:  cookieHeader,
+			Cookies:       cdpCookies,
+			PreNavScript:  jsDouyinSearchResponseObserver,
 		}, func(sessCtx context.Context, page *douyin.CDPPage) error {
 			rawSearch, sErr := page.NavigateAndEval(sessCtx, searchPageURL, searchJS)
 			if sErr != nil {
@@ -1034,12 +1038,13 @@ func (p *Parser) fetchUserWorksViaCDP(
 	if evalFn == nil {
 		evalFn = func(c context.Context, targetURL, cookieHdr string, cookies []douyin.CDPCookie, expr string) (string, error) {
 			return douyin.EvalInDouyinPage(c, douyin.CDPEvalConfig{
-				BrowserBin:   p.browserBin,
-				BrowserProxy: p.browserProxy,
-				TargetURL:    targetURL,
-				CookieHeader: cookieHdr,
-				Cookies:      cookies,
-				EvalJS:       expr,
+				BrowserBin:    p.browserBin,
+				BrowserProxy:  p.browserProxy,
+				BrowserCDPURL: p.browserCDPURL,
+				TargetURL:     targetURL,
+				CookieHeader:  cookieHdr,
+				Cookies:       cookies,
+				EvalJS:        expr,
 			})
 		}
 	}

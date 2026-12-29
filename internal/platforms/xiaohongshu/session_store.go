@@ -395,11 +395,15 @@ func (s *SessionStore) PreferredAuthenticatedScope(preferred string) string {
 
 // Info builds a non-sensitive summary of the current session (never exposing cookie values).
 func (s *SessionStore) Info(browserBin string) AuthSessionInfo {
-	_, binErr := DiscoverBrowserBinary(browserBin)
+	return s.InfoWithCDP(browserBin, "")
+}
+
+// InfoWithCDP builds a non-sensitive summary of the current session while honoring an optional external CDP endpoint.
+func (s *SessionStore) InfoWithCDP(browserBin, browserCDPURL string) AuthSessionInfo {
 	info := AuthSessionInfo{
 		Scopes:           []string{},
 		CookieNames:      []string{},
-		BrowserAvailable: binErr == nil,
+		BrowserAvailable: IsBrowserRuntimeAvailable(browserBin, browserCDPURL),
 	}
 	if s == nil {
 		return info

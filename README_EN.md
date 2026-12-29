@@ -184,9 +184,9 @@ A single request can override these with the `X-Platform-Cookie`, `X-Rednote-Coo
 | `TWITTER_PROXY` (or `X_PROXY`) | X (Twitter) | Host-scoped outbound proxy strictly for X domains & `twimg.com`: `system` (default, honors `HTTPS_PROXY`/`HTTP_PROXY`), `direct`, or explicit `http(s)://` / `socks5://` URL |
 | `WEIBO_COOKIE`, `KUAISHOU_COOKIE`, `TOUTIAO_COOKIE`, `JIMENG_COOKIE` | Respective platform | Optional fallback cookies |
 
-### QR login & browser
+### QR login & lightweight headless runtime
 
-Douyin and Xiaohongshu QR login drives the local browser through a CDP client built on the standard library, with no Node.js or Playwright required; Bilibili and NetEase Cloud Music use native official APIs with a pure-stdlib QR PNG generator and need no browser at all. Regular single parsing never starts a browser.
+Douyin and Xiaohongshu QR login uses a pure-stdlib CDP client that prioritizes standalone lightweight `chrome-headless-shell` binaries or connects directly to an external lightweight CDP service via `BROWSER_CDP_URL` (e.g. `chromedp/headless-shell` with zero local browser binary, full desktop Chromium, Node.js, or Playwright required); Bilibili and NetEase Cloud Music use native official APIs with a pure-stdlib QR PNG generator and need no browser at all. Regular single-item parsing never starts a headless session.
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -194,8 +194,9 @@ Douyin and Xiaohongshu QR login drives the local browser through a CDP client bu
 | `XHS_SESSION_DIR` | `<UserConfigDir>/omniclip/xiaohongshu` | Xiaohongshu session directory |
 | `BILIBILI_SESSION_DIR` | `<UserConfigDir>/omniclip/bilibili` | Bilibili session directory (native API, no browser required) |
 | `NETEASE_SESSION_DIR` | `<UserConfigDir>/omniclip/netease` | NetEase Cloud Music session directory (native API, no browser required) |
-| `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | auto-detected | Path to the browser executable |
-| `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | Browser proxy: `direct`, `system` or a proxy URL |
+| `BROWSER_BIN` / `DOUYIN_BROWSER_BIN` / `XHS_BROWSER_BIN` | auto-detects `chrome-headless-shell` first | Path to lightweight `chrome-headless-shell` or browser binary |
+| `BROWSER_CDP_URL` / `DOUYIN_CDP_URL` / `XHS_CDP_URL` | empty | External lightweight CDP endpoint (e.g. `http://127.0.0.1:9222` or `http://headless-shell:9222`) |
+| `DOUYIN_BROWSER_PROXY` / `XHS_BROWSER_PROXY` | `direct` | Local headless proxy: `direct`, `system` or a proxy URL |
 
 ### Bilibili high-speed download engine
 

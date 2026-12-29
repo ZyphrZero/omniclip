@@ -113,32 +113,27 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
     <div
       data-slot="workspace-header"
       className={cn(
-        'sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] backdrop-blur-xl backdrop-saturate-140',
+        'sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-header)] backdrop-blur-xl backdrop-saturate-140',
         className,
       )}
     >
       <div className="mx-auto flex w-full max-w-[1220px] flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 sm:px-6 xl:px-9">
         {/* Left: Functional Domain Breadcrumb */}
         <div className="flex min-w-0 items-center gap-2 text-xs">
-          <span
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-bold',
-              route.view === 'bili'
-                ? 'plat-badge-bilibili'
-                : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]',
-            )}
-          >
-            <DomainIcon className="size-3.5 shrink-0" />
-            <span>{domain.title}</span>
+          <span className="inline-flex items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.25 py-1 font-semibold text-[var(--text-secondary)]">
+            <DomainIcon
+              aria-hidden="true"
+              className={cn('size-3.5 shrink-0', domain.iconColorClass)}
+            />
+            <span>{domain.sidebarGroupTitle ?? domain.title}</span>
           </span>
-          {!domain.standalone && (
-            <>
-              <ChevronRight className="size-3.5 shrink-0 text-[var(--text-muted)]" />
-              <span className="truncate font-semibold text-[var(--text-primary)]">
-                {activeSub.title}
-              </span>
-            </>
-          )}
+          <ChevronRight
+            aria-hidden="true"
+            className="size-3.5 shrink-0 text-[var(--text-muted)]"
+          />
+          <span className="truncate font-semibold text-[var(--text-primary)]">
+            {activeSub.title}
+          </span>
         </div>
 
         {/* Center: Segmented Sub-Workspace Switcher (omitted for standalone single-page entries) */}
@@ -161,13 +156,14 @@ export function WorkspaceHeader({ className }: WorkspaceHeaderProps) {
                   className={cn(
                     'inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.75 py-1.25 text-xs font-semibold whitespace-nowrap transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
                     isSelected
-                      ? item.view === 'bili'
-                        ? 'border-[#fb7299]/40 bg-[var(--bg-surface-solid)] text-[#fb7299] shadow-xs'
-                        : 'border-[var(--accent-border)] bg-[var(--bg-surface-solid)] text-[var(--accent-text)] shadow-xs'
+                      ? 'border-[var(--border-nav-active)] bg-[var(--bg-nav-active)] text-[var(--text-primary)] [box-shadow:var(--shadow-nav-active)]'
                       : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                   )}
                 >
-                  <Icon className="size-3.5 shrink-0" />
+                  <Icon
+                    aria-hidden="true"
+                    className={cn('size-3.5 shrink-0', item.iconColorClass)}
+                  />
                   <span>{item.title}</span>
                   {renderSubTabBadge(item)}
                 </button>

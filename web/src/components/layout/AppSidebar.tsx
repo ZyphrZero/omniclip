@@ -5,11 +5,12 @@ import {
   Compass,
   GitCommitHorizontal,
   Layers,
+  Link2,
   ListVideo,
   Moon,
   QrCode,
+  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Sun,
   Tv2,
   UserRoundSearch,
@@ -39,15 +40,19 @@ export interface SubWorkspaceDefinition {
   shortTitle: string
   subtitle: string
   icon: ComponentType<{ className?: string }>
+  tileClass: string
+  iconColorClass: string
 }
 
 export interface DomainDefinition {
   view: WorkspaceView
   title: string
+  sidebarGroupTitle?: string
   shortTitle: string
   description: string
   icon: ComponentType<{ className?: string }>
-  /** Standalone single-page entry rendered without a redundant group header or sub-tab bar. */
+  iconColorClass: string
+  /** Standalone single-page entry rendered without a redundant sub-tab bar in WorkspaceHeader. */
   standalone?: boolean
   items: readonly SubWorkspaceDefinition[]
 }
@@ -59,6 +64,7 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
     shortTitle: '解析中心',
     description: '14 站无水印提取 · 在线预览 · 主页采集',
     icon: Compass,
+    iconColorClass: 'text-[#2563eb] dark:text-[#60a5fa]',
     items: [
       {
         view: 'parse',
@@ -66,7 +72,9 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         title: '单作品解析',
         shortTitle: '单作品解析',
         subtitle: '口令 / 链接 / ID 无水印直解',
-        icon: Sparkles,
+        icon: Link2,
+        tileClass: 'nav-tile-blue',
+        iconColorClass: 'text-[#2563eb] dark:text-[#60a5fa]',
       },
       {
         view: 'parse',
@@ -75,6 +83,8 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '批量提取',
         subtitle: '多平台混排去重 · 分批并发',
         icon: Layers,
+        tileClass: 'nav-tile-sky',
+        iconColorClass: 'text-[#0284c7] dark:text-[#38bdf8]',
       },
       {
         view: 'parse',
@@ -83,6 +93,8 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '主页采集',
         subtitle: '抖音 / X 主页与标签游标采集',
         icon: UserRoundSearch,
+        tileClass: 'nav-tile-teal',
+        iconColorClass: 'text-[#0d9488] dark:text-[#2dd4bf]',
       },
     ],
   },
@@ -92,6 +104,7 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
     shortTitle: 'B站下载器',
     description: '先解析选集 · 配流与附件 · 队列与默认偏好',
     icon: Tv2,
+    iconColorClass: 'text-[#e11d48] dark:text-[#ff7da0]',
     items: [
       {
         view: 'bili',
@@ -100,6 +113,8 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '解析与选集',
         subtitle: 'BV / 番剧 / 收藏夹 / 空间选集',
         icon: ListVideo,
+        tileClass: 'nav-tile-rose',
+        iconColorClass: 'text-[#e11d48] dark:text-[#fb7185]',
       },
       {
         view: 'bili',
@@ -108,6 +123,8 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '正在下载',
         subtitle: '多线程分片 · 断点续传监控',
         icon: ArrowDownToLine,
+        tileClass: 'nav-tile-indigo',
+        iconColorClass: 'text-[#4f46e5] dark:text-[#818cf8]',
       },
       {
         view: 'bili',
@@ -116,6 +133,8 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '下载完成',
         subtitle: '成品取回 · 弹幕字幕封面附件',
         icon: CheckCircle2,
+        tileClass: 'nav-tile-emerald',
+        iconColorClass: 'text-[#059669] dark:text-[#34d399]',
       },
       {
         view: 'bili',
@@ -124,15 +143,19 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '偏好与引擎',
         subtitle: '画质 / 附件预设 · 命名模板 · FFmpeg',
         icon: SlidersHorizontal,
+        tileClass: 'nav-tile-amber',
+        iconColorClass: 'text-[#d97706] dark:text-[#fbbf24]',
       },
     ],
   },
   {
     view: 'settings',
     title: '平台登录与 Cookie',
+    sidebarGroupTitle: '账号与登录凭证',
     shortTitle: '登录与 Cookie',
     description: '平台扫码会话 · 分平台临时 Cookie 与令牌',
-    icon: QrCode,
+    icon: ShieldCheck,
+    iconColorClass: 'text-[#059669] dark:text-[#34d399]',
     standalone: true,
     items: [
       {
@@ -142,6 +165,8 @@ export const STUDIO_DOMAINS: readonly DomainDefinition[] = [
         shortTitle: '登录与 Cookie',
         subtitle: '扫码会话 · 分平台 Cookie 与令牌',
         icon: QrCode,
+        tileClass: 'nav-tile-violet',
+        iconColorClass: 'text-[#7c3aed] dark:text-[#a78bfa]',
       },
     ],
   },
@@ -364,9 +389,9 @@ export function AppSidebar({
 
   return (
     <aside
-      aria-label="应用功能域导航"
+      aria-label="工作台侧边栏"
       className={cn(
-        'flex flex-col gap-4.5 bg-[var(--bg-sidebar)] px-3.5 pt-4.5 pb-3.5 backdrop-blur-xl backdrop-saturate-140',
+        'flex flex-col gap-4 bg-[var(--bg-sidebar)] px-3 pt-4 pb-3',
         !isSheet &&
           'sticky top-0 z-40 h-screen overflow-y-auto border-r border-[var(--border-subtle)]',
         isSheet && 'h-full overflow-y-auto',
@@ -374,37 +399,34 @@ export function AppSidebar({
       )}
     >
       {/* Brand Header */}
-      <div className="px-1.5">
+      <div className="px-2 pb-0.5">
         <div className="flex min-w-0 items-center gap-2.75">
           <img
             src="/ui/favicon.svg"
             alt=""
             width={36}
             height={36}
-            className="size-9 shrink-0 rounded-[11px] shadow-[0_8px_22px_-6px_var(--accent-glow)]"
+            className="size-9 shrink-0 rounded-[10px] shadow-[0_2px_8px_rgba(15,23,42,0.14)]"
           />
-          <div className="flex min-w-0 flex-col">
+          <div className="flex min-w-0 flex-col gap-0.5">
             <div className="flex items-center gap-1.75">
-              <span className="text-[1.05rem] font-extrabold tracking-tight text-[var(--text-primary)]">
+              <span className="text-[1.03rem] leading-none font-extrabold tracking-tight text-[var(--text-primary)]">
                 OmniClip
               </span>
-              <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.75 py-px text-[0.65rem] font-bold whitespace-nowrap text-[var(--accent-text)]">
-                Studio 2.0
+              <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-badge-neutral)] px-1.5 py-0.5 text-[0.66rem] leading-none font-semibold whitespace-nowrap text-[var(--text-secondary)]">
+                聚影
               </span>
             </div>
-            <span className="truncate text-[0.71rem] text-[var(--text-muted)]">
-              聚影 · 多站解析与 B 站选集下载工作台
+            <span className="truncate text-[0.71rem] leading-snug text-[var(--text-muted)]">
+              无水印解析 · 主页采集 · 选集下载
             </span>
           </div>
         </div>
       </div>
 
-      {/* 3 Functional Domains & 9 Sub-Workspaces */}
-      <nav
-        aria-label="三大功能域导航"
-        className="flex flex-1 flex-col gap-3.5"
-      >
-        {STUDIO_DOMAINS.map((domain) => {
+      {/* Flat Grouped Functional Domains with Elevated Active Cards */}
+      <nav aria-label="工作台功能域" className="flex flex-1 flex-col">
+        {STUDIO_DOMAINS.map((domain, domainIdx) => {
           const DomainIcon = domain.icon
           const isDomainActive = route.view === domain.view
 
@@ -413,38 +435,29 @@ export function AppSidebar({
               key={domain.view}
               data-domain={domain.view}
               className={cn(
-                'flex flex-col gap-1 rounded-[14px] border p-1.5 transition-colors',
-                isDomainActive
-                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)]'
-                  : 'border-transparent bg-transparent',
+                'flex flex-col gap-1',
+                domainIdx > 0 &&
+                  'mt-3 border-t border-[var(--border-subtle)] pt-3.5',
               )}
             >
-              {!domain.standalone && (
-                <div className="flex items-center gap-1.75 px-2 pt-0.5 pb-1">
-                  <DomainIcon
-                    className={cn(
-                      'size-3.5 shrink-0',
-                      isDomainActive
-                        ? domain.view === 'bili'
-                          ? 'text-[#fb7299]'
-                          : 'text-[var(--accent-text)]'
-                        : 'text-[var(--text-muted)]',
-                    )}
-                  />
-                  <span
-                    className={cn(
-                      'text-[0.71rem] font-bold tracking-[0.06em]',
-                      isDomainActive
-                        ? 'text-[var(--text-primary)]'
-                        : 'text-[var(--text-muted)]',
-                    )}
-                  >
-                    {domain.title}
-                  </span>
-                </div>
-              )}
+              <div className="flex items-center gap-1.75 px-2 pb-1">
+                <DomainIcon
+                  aria-hidden="true"
+                  className={cn('size-3.5 shrink-0', domain.iconColorClass)}
+                />
+                <span
+                  className={cn(
+                    'text-[0.73rem] font-bold tracking-[0.02em] transition-colors',
+                    isDomainActive
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)]',
+                  )}
+                >
+                  {domain.sidebarGroupTitle ?? domain.title}
+                </span>
+              </div>
 
-              <div className="flex flex-col gap-0.5">
+              <div className="flex flex-col gap-1">
                 {domain.items.map((item) => {
                   const flatIndex = FLAT_SUB_WORKSPACES.findIndex(
                     (x) => x.view === item.view && x.sub === item.sub,
@@ -465,38 +478,41 @@ export function AppSidebar({
                       type="button"
                       id={navId}
                       data-route={`${item.view}/${item.sub}`}
+                      data-active={isActive ? 'true' : undefined}
                       aria-current={isActive ? 'page' : undefined}
                       onClick={() =>
                         handleSelectSubWorkspace(item.view, item.sub)
                       }
                       onKeyDown={(e) => handleNavKeyDown(e, flatIndex)}
                       className={cn(
-                        'group relative flex w-full cursor-pointer items-center gap-2.5 rounded-[10px] border px-2 py-1.75 text-left text-[0.84rem] transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                        'group relative flex w-full cursor-pointer items-center gap-2.75 rounded-[11px] border px-2.25 py-2 text-left transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
                         isActive
-                          ? item.view === 'bili'
-                            ? 'border-[#fb7299]/40 bg-[#fb7299]/12 text-[var(--text-primary)]'
-                            : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--text-primary)]'
-                          : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                          ? 'border-[var(--border-nav-active)] bg-[var(--bg-nav-active)] text-[var(--text-primary)] [box-shadow:var(--shadow-nav-active)]'
+                          : 'border-transparent bg-transparent text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
                       )}
                     >
                       <span
+                        data-active={isActive ? 'true' : undefined}
                         className={cn(
-                          'grid size-7.5 shrink-0 place-items-center rounded-[9px] border transition-all duration-150',
-                          isActive
-                            ? item.view === 'bili'
-                              ? 'plat-avatar-bilibili border-transparent text-white shadow-[0_6px_16px_-6px_rgba(251,114,153,0.55)]'
-                              : 'bg-gradient-brand border-transparent text-white shadow-[0_6px_16px_-6px_var(--accent-glow)]'
-                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]',
+                          'grid size-7.5 shrink-0 place-items-center rounded-[8.5px] transition-colors duration-150',
+                          item.tileClass,
                         )}
                       >
-                        <Icon className="size-3.75" />
+                        <Icon aria-hidden="true" className="size-3.75" />
                       </span>
 
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate leading-tight font-semibold">
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span
+                          className={cn(
+                            'truncate text-[0.84rem] leading-tight',
+                            isActive
+                              ? 'font-bold text-[var(--text-primary)]'
+                              : 'font-semibold text-[var(--text-nav-title)] group-hover:text-[var(--text-primary)]',
+                          )}
+                        >
                           {item.title}
                         </span>
-                        <span className="truncate text-[0.68rem] text-[var(--text-muted)]">
+                        <span className="truncate text-[0.69rem] leading-tight text-[var(--text-muted)]">
                           {item.subtitle}
                         </span>
                       </span>
@@ -520,7 +536,7 @@ export function AppSidebar({
             onNavigate?.()
             openCommitLog()
           }}
-          className="group flex w-full cursor-pointer items-center justify-between gap-2 rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.75 py-1.75 text-left text-[0.78rem] font-medium text-[var(--text-secondary)] transition-colors outline-none hover:border-[var(--accent-border)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
+          className="group flex w-full cursor-pointer items-center justify-between gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-nav-active)]/75 px-2.5 py-1.75 text-left text-[0.77rem] font-medium text-[var(--text-secondary)] transition-colors outline-none hover:border-[var(--border-strong)] hover:bg-[var(--bg-nav-active)] hover:text-[var(--text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]"
         >
           <span className="flex min-w-0 items-center gap-2">
             <GitCommitHorizontal
@@ -532,23 +548,23 @@ export function AppSidebar({
 
           <span className="flex shrink-0 items-center gap-1.5">
             {COMMIT_LOG_META.latestCommit && (
-              <code className="rounded bg-[var(--bg-surface)] px-1.5 py-px font-mono text-[0.67rem] text-[var(--text-muted)] transition-colors group-hover:text-[var(--accent-text)]">
+              <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-px font-mono text-[0.67rem] text-[var(--text-muted)] transition-colors group-hover:text-[var(--accent-text)]">
                 {COMMIT_LOG_META.latestCommit.shortHash}
               </code>
             )}
             {COMMIT_LOG_META.totalCount > 0 && (
-              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-px text-[0.65rem] leading-tight font-semibold text-[var(--text-secondary)] tabular-nums">
+              <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-px text-[0.65rem] leading-tight font-semibold text-[var(--text-secondary)] tabular-nums">
                 {COMMIT_LOG_META.totalCount}
               </span>
             )}
           </span>
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.75">
           <div
             title="后端健康状态与已注册平台数量"
             className={cn(
-              'inline-flex min-w-0 flex-1 items-center gap-2 rounded-[11px] border px-2.75 py-1.5 text-[0.76rem] whitespace-nowrap text-[var(--text-secondary)]',
+              'inline-flex min-w-0 flex-1 items-center gap-2 rounded-[10px] border px-2.5 py-1.5 text-[0.75rem] whitespace-nowrap text-[var(--text-secondary)]',
               health.pillClass,
             )}
           >
@@ -563,7 +579,7 @@ export function AppSidebar({
             asChild
             variant="ghost"
             size="icon-sm"
-            className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+            className="border border-[var(--border-subtle)] bg-[var(--bg-nav-active)]/75 hover:bg-[var(--bg-nav-active)]"
           >
             <a
               href={GITHUB_REPO_URL}
@@ -583,7 +599,7 @@ export function AppSidebar({
             onClick={toggleTheme}
             aria-label="切换深浅色主题"
             title="切换深色 / 浅色主题"
-            className="border border-[var(--border-subtle)] bg-[var(--bg-subtle)]"
+            className="border border-[var(--border-subtle)] bg-[var(--bg-nav-active)]/75 hover:bg-[var(--bg-nav-active)]"
           >
             {theme === 'dark' ? (
               <Sun className="size-4" />

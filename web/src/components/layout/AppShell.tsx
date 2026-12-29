@@ -92,14 +92,14 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                   alt=""
                   width={30}
                   height={30}
-                  className="size-7.5 shrink-0 rounded-[9px] shadow-[0_6px_16px_-6px_var(--accent-glow)]"
+                  className="size-7.5 shrink-0 rounded-[8.5px] shadow-[0_2px_6px_rgba(15,23,42,0.14)]"
                 />
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span className="truncate text-[0.96rem] font-extrabold tracking-tight text-[var(--text-primary)]">
                     OmniClip
                   </span>
-                  <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-px text-[0.63rem] font-bold text-[var(--accent-text)]">
-                    2.0
+                  <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-badge-neutral)] px-1.5 py-0.5 text-[0.63rem] leading-none font-semibold text-[var(--text-secondary)]">
+                    聚影
                   </span>
                 </div>
               </div>
@@ -172,10 +172,9 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
             </div>
 
             {/* Mobile 3-Domain Switcher Strip */}
-            <div
-              role="navigation"
-              aria-label="三大功能域快捷切换"
-              className="grid grid-cols-3 gap-1.5"
+            <nav
+              aria-label="功能域快捷切换"
+              className="grid grid-cols-3 gap-1.5 rounded-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-1"
             >
               {STUDIO_DOMAINS.map((domain) => {
                 const Icon = domain.icon
@@ -185,17 +184,18 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                     key={domain.view}
                     type="button"
                     onClick={() => navigate(domain.view)}
-                    aria-current={isDomainActive ? 'true' : undefined}
+                    aria-current={isDomainActive ? 'page' : undefined}
                     className={cn(
-                      'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[10px] border px-2 py-1.5 text-xs font-semibold transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
+                      'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-[8px] border px-2 py-1.25 text-xs font-semibold transition-all outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-focus)]',
                       isDomainActive
-                        ? domain.view === 'bili'
-                          ? 'plat-badge-bilibili'
-                          : 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                        ? 'border-[var(--border-nav-active)] bg-[var(--bg-nav-active)] text-[var(--text-primary)] [box-shadow:var(--shadow-nav-active)]'
+                        : 'border-transparent bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
                     )}
                   >
-                    <Icon className="size-3.5 shrink-0" />
+                    <Icon
+                      aria-hidden="true"
+                      className={cn('size-3.5 shrink-0', domain.iconColorClass)}
+                    />
                     <span className="truncate">{domain.shortTitle}</span>
                     {domain.view === 'bili' && activeDownloadsCount > 0 && (
                       <Badge
@@ -215,7 +215,7 @@ export function AppShell({ children, headerBanner, className }: AppShellProps) {
                   </button>
                 )
               })}
-            </div>
+            </nav>
           </header>
 
           {/* Sticky Two-Tier Contextual Sub-Workspace Header */}
